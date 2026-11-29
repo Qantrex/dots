@@ -119,6 +119,16 @@
                                              compactions) and overall. Transcripts are read once and cached in
                                              ~/.cache/agentic/week until they change; silent and security
                                              threads are counted, never quoted or cached as text
+  thread consult [--since DATE] [--until DATE] | --close <decisions.json> | --last | --around "<time>" [--session <id>]
+                                             the data pack for a workflow consult (profile consult), local only:
+                                             ~/.local/share/agentic/consult/<date>.md for the time since the last
+                                             closed consult: headline numbers per day beside the last consult's,
+                                             `thread week`, inbox and main chat counts, the owner's own messages
+                                             verbatim with keyword tags and the main chat's first answer, the last
+                                             consult's decisions with their metric then and now. --close records
+                                             the decisions ({"file", "decisions": [{"text", "metric", "expect",
+                                             "answer"}]}); `atlas queue` shows a consult due 7 days after.
+                                             --around prints the exchange around a time (main chat or a session)
   thread archive <name>...                   finished thread off the lists; state and transcript stay, and
                                              `thread resume`/`thread show` still work
   thread rm <name>                           forget a thread (the transcript stays, but nothing points to it)
