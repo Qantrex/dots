@@ -26,8 +26,13 @@ Only the lead pushes to the shared remote; a pre-push hook refuses every push th
   lead ready --publish --note "<line>"       sign-off of the line itself, pushed under publish_as
   lead gate [--remove]                       install or remove the pre-push hook (an older hook is chained)
   lead pre-push <remote> <url>               the hook's check, refs on stdin
+  lead stopped <thread> <label> <text> [--folder <f>]
+                                             the session hook's question: a building thread of a project with
+                                             a lead stopped (done, idle, paused). Exit 0: the line went into the
+                                             project's stops.log (`lead status` shows it) and not to the main
+                                             chat; exit 1: not a building thread here, the hook goes on as usual
 
-Data: $XDG_DATA_HOME/agentic/projects/<project>/ (project.md, checks/, passed/, ready/, landed.log), never
+Data: $XDG_DATA_HOME/agentic/projects/<project>/ (project.md, checks/, passed/, ready/, landed.log, stops.log), never
 inside the repo. A session is an agent when CLAUDECODE or AGENTIC_ROLE is set; a thread's name is
 AGENTIC_THREAD. `git push --no-verify` is the owner's way around the gate.
 """
@@ -661,6 +666,10 @@ def cmd_status(args):
         landed = open(os.path.join(p.dir, "landed.log")).read().splitlines()[-5:]
     except OSError:
         landed = []
+    try:
+        stops = open(os.path.join(p.dir, "stops.log")).read().splitlines()[-5:]
+    except OSError:
+        stops = []
     ci = os.path.join(STATE, "ci-budget", datetime.now().strftime("%Y-%m-%d") + ".log")
     ci_runs = len(open(ci).read().splitlines()) if os.path.exists(ci) else None
     warnings = []
@@ -677,7 +686,7 @@ def cmd_status(args):
     ahead = git(["rev-list", "--count", base, "^" + line], cwd=p.repo) if line and base else None
     out = {"project": p.name, "file": p.path, "lead": p.lead, "lead_state": (lead or {}).get("state", "not started"),
            "gate": gate_in(p), "base_ahead": int(ahead) if ahead else 0, "branches": rows,
-           "unplanned": unplanned, "threads_without_row": loose, "landed": landed, "ci_today": ci_runs,
+           "unplanned": unplanned, "threads_without_row": loose, "landed": landed, "stops": stops, "ci_today": ci_runs,
            "warnings": warnings}
     if as_json:
         print(json.dumps(out, indent=1))
@@ -696,6 +705,10 @@ def cmd_status(args):
     if landed:
         print("last landings:")
         for x in landed:
+            print("  " + x)
+    if stops:
+        print("last stops of building threads (they don't reach the main chat):")
+        for x in stops:
             print("  " + x)
     if ci_runs is not None:
         print(f"CI today: {ci_runs} run(s) on this machine")
@@ -910,8 +923,29 @@ def cmd_pre_push(args):
     return rc
 
 
+def cmd_stopped(args):
+    args = list(args)
+    folder = opt(args, "--folder") or "."
+    if len(args) < 2:
+        die("lead stopped <thread> <label> <text> [--folder <f>]")
+    thread, label, text = args[0], args[1], " ".join(args[2:])
+    p, _ = find_project(folder)
+    if not p or p.lead == "none" or thread == p.lead or label.split()[0] in ("needs", "questions"):
+        return 1
+    f = os.path.join(p.dir, "stops.log")
+    try:
+        old = open(f).read().splitlines()[-199:]
+    except OSError:
+        old = []
+    with open(f + ".tmp", "w") as fh:
+        fh.write("\n".join(old + [f"{now()} {thread} [{label}] {text}"]) + "\n")
+    os.replace(f + ".tmp", f)
+    return 0
+
+
 COMMANDS = {"start": cmd_start, "init": cmd_init, "project": cmd_project, "status": cmd_status, "check": cmd_check,
-            "land": cmd_land, "ready": cmd_ready, "gate": cmd_gate, "pre-push": cmd_pre_push}
+            "land": cmd_land, "ready": cmd_ready, "gate": cmd_gate, "pre-push": cmd_pre_push,
+            "stopped": cmd_stopped}
 
 
 def main(argv):

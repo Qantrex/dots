@@ -490,6 +490,22 @@ class LeadTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("only demo-lead", r.stderr)
 
+    def test_stops_of_builders_go_to_the_log(self):
+        e = self.e
+        wt = os.path.join(e.dir, "wt")
+        e.git(["worktree", "add", "-q", "-b", "FEAT/s", wt, "integration"])
+        self.assertEqual(e.run("stopped", "demo-ui", "paused 2/5", "built the menu", "--folder", wt).returncode, 0)
+        self.assertEqual(e.run("stopped", "demo-ui", "done", "menu landed").returncode, 0)
+        for who, label in (("demo-lead", "done"), ("demo-ui", "needs"), ("demo-ui", "questions")):
+            self.assertEqual(e.run("stopped", who, label, "x").returncode, 1)
+        other = os.path.join(e.dir, "other")
+        e.git(["init", "-q", other], cwd=e.dir)
+        self.assertEqual(e.run("stopped", "x", "done", "y", "--folder", other).returncode, 1)
+        s = json.loads(e.run("status", "--json").stdout)
+        self.assertEqual(len(s["stops"]), 2)
+        self.assertRegex(s["stops"][0], r"^\d{4}-\d\d-\d\d \d\d:\d\d demo-ui \[paused 2/5\] built the menu$")
+        self.assertIn("last stops of building threads", e.run("status").stdout)
+
     def test_start_calls_thread(self):
         e = self.e
         r = e.run("start", "other", e.repo, "--", "take", "stock")
