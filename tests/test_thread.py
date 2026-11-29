@@ -130,6 +130,57 @@ class LogTest(unittest.TestCase):
         stops = [(x["label"], x["detail"]) for x in self.e.logged() if x["event"] == "stop"]
         self.assertEqual(stops, [("paused", "1/3"), ("done", "3/3")])
 
+    def test_sent_resets_at_a_turn_a_peer_message_started(self):
+        # A SendMessage from another session that wakes the thread is stored as a meta user entry with origin
+        # kind "peer"; it starts a new turn, so a SendMessage to main-chat in the turn before no longer counts.
+        send = {"type": "assistant", "timestamp": iso(5), "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "SendMessage", "input": {"to": "main-chat", "message": "q"}}]}}
+        peer = {"type": "user", "timestamp": iso(9), "isMeta": True,
+                "origin": {"kind": "peer", "name": "main-chat"},       # from main: never a quiet handoff
+                "message": {"role": "user", "content": "<cross-session-message from=\"x\">do it</cross-session-message>"}}
+        tp = self.e.transcript("s-demo", [prompt(0), send, answer(6)])
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[2], "sent\n")
+        tp = self.e.transcript("s-demo", [prompt(0), send, answer(6), peer, answer(12)])
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[2], "\n")
+        meta = dict(peer, origin=None)                                     # other meta entries start no turn
+        tp = self.e.transcript("s-demo", [prompt(0), send, answer(6), meta, answer(12)])
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[2], "sent\n")
+
+    def test_a_paused_or_idle_stop_that_answered_another_thread_is_a_quiet_handoff(self):
+        def peer(sec, who):
+            o = {"kind": "peer", "name": who} if who else {"kind": "peer"}
+            return {"type": "user", "timestamp": iso(sec), "isMeta": True, "origin": o,
+                    "message": {"role": "user", "content": "<cross-session-message>go on</cross-session-message>"}}
+        def tool(sec, name, inp):
+            return {"type": "assistant", "timestamp": iso(sec), "message": {"content": [
+                {"type": "tool_use", "id": f"t{sec}", "name": name, "input": inp}]}}
+        reply = lambda sec, to="other-thread": tool(sec, "SendMessage", {"to": to, "message": "done, see x"})
+        sig = lambda entries, n="demo": self.e.run("signal", n, "--transcript", self.e.transcript("s-" + n, entries))
+        self.e.run("step", "demo", "1/3", "building")
+        self.assertEqual(sig([prompt(0), answer(2), peer(5, "other-thread"), reply(7), answer(8)]),
+                         "paused\t1/3\tpeer\n")                              # answered its sender: no inbox line
+        self.assertEqual(sig([peer(5, "other-thread"), reply(7, "other-thread [3fa9c1]"), answer(8)]),
+                         "paused\t1/3\tpeer\n")
+        # Goes out as before: answered nobody (stalled), answered someone else, touched needs, came from the main
+        # chat, had no sender name, or a typed prompt came after it.
+        self.assertEqual(sig([peer(5, "other-thread"), answer(8)]), "paused\t1/3\t\n")
+        self.assertEqual(sig([peer(5, "other-thread"), reply(7, "third"), answer(8)]), "paused\t1/3\t\n")
+        self.assertEqual(sig([peer(5, "other-thread"), tool(6, "Bash", {"command": "thread needs --clear"}),
+                              reply(7), answer(8)]), "paused\t1/3\t\n")
+        self.assertEqual(sig([peer(5, "main-chat"), reply(7, "main-chat"), answer(8)]), "paused\t1/3\tsent\n")
+        self.assertEqual(sig([peer(5, ""), reply(7, "?"), answer(8)]), "paused\t1/3\t\n")
+        self.assertEqual(sig([peer(0, "other-thread"), reply(1), prompt(5), answer(8)]), "paused\t1/3\t\n")
+        self.e.state("misc", "s-misc")
+        self.assertEqual(sig([peer(5, "other-thread"), reply(7), answer(8)], "misc"), "idle\t\tpeer\n")
+        # done and needs concern the owner: they go out as before, handoff or not.
+        handoff = [peer(5, "other-thread"), reply(7), answer(8)]
+        self.e.run("step", "demo", "3/3", "done")
+        self.assertEqual(sig(handoff), "done\t3/3\t\n")
+        self.e.run("step", "demo", "2/3", "waiting")
+        env = dict(self.e.env, AGENTIC_THREAD="demo")
+        subprocess.run([sys.executable, THREAD, "needs", "run the script"], env=env, capture_output=True)
+        self.assertEqual(sig(handoff), "needs\trun the script\t\n")
+
     def test_misc_between_jobs_is_idle_not_paused(self):
         self.e.state("misc", "s-misc")
         self.assertEqual(self.e.run("signal", "misc"), "idle\t\t\n")           # no steps yet
