@@ -162,9 +162,17 @@ doctor)
     fi
     log="$state/usage.log"
     [[ -e $log ]] && (( $(date +%s) - $(stat -c %Y "$log") > 3 * 86400 )) && echo "no usage readings for 3 days (status line script in claude-config)"
+    [[ -e $log ]] && bad=$(awk 'NF != 5' "$log" | wc -l) && (( bad > 0 )) && echo "usage.log has $bad lines without 5 columns (statusline.sh in claude-config)"
+    # A /model or /effort in any session saves its choice for every session (it happened twice by 11-28).
+    st="$HOME/.claude/settings.json"
+    m=$(jq -r '.model // "unset"' "$st" 2>/dev/null)
+    [[ $m == opus ]] || echo "default model in ~/.claude/settings.json is '$m', not opus (a /model saved it for every session?)"
+    a=$(jq -r '.advisorModel // "unset"' "$st" 2>/dev/null)
+    [[ $a == fable ]] || echo "advisorModel in ~/.claude/settings.json is '$a', not fable"
     "$HOME/.local/bin/ssh-unlock" --check >/dev/null 2>&1 || echo "ssh keys not loaded (ssh-unlock opens the passphrase window)"
     for f in "${XDG_DATA_HOME:-$HOME/.local/share}"/agentic/threads/*.md; do
         [[ -e $f ]] || continue
+        [[ $(head -1 "$f") == --- ]] || continue        # a note a thread saved here, not a thread
         sid=$(awk -F': ' '/^session:/{print $2; exit}' "$f")
         ls "$HOME"/.claude/projects/*/"$sid".jsonl >/dev/null 2>&1 || echo "thread $(basename "$f" .md) has no transcript any more (thread rm)"
     done

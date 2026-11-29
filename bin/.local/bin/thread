@@ -1493,7 +1493,14 @@ def cmd_signal(args):
         sent = "notified"               # `thread ask` already told the main chat: the stop hook sends no line
     label, detail = stop_label(name, fm)
     if label == "needs" and sent != "silent" and detail == told(name):
-        sent = "notified"               # `thread needs` already woke the main chat: the stop only queues its line
+        # Told before and unchanged (2026-11-29: 103 of 173 needs stops since 11-22 repeated the same text, and
+        # prz-save's finished merges all read as "needs"). A thread at its last step still stops as done; any
+        # other stop only queues a line that says the needs text is old.
+        rest = {k: v for k, v in fm.items() if k != "needs"}
+        if stop_label(name, rest)[0] == "done":
+            label, detail = stop_label(name, rest)
+        else:
+            sent = "notified"           # `thread needs` already woke the main chat: the stop only queues its line
     # Only the stop hook passes --transcript: a look by hand is not a stop.
     if tpath:
         log_event(name, "stop", fm, label=label, detail=detail)

@@ -773,6 +773,17 @@ class NeedsTest(unittest.TestCase):
         self.assertEqual(len(self.sent()), 3)
         self.assertEqual(self.e.run("signal", "demo"), "needs\tlaptop is off, power it on\tnotified\n")
 
+    def test_an_unchanged_needs_at_the_last_step_stops_as_done(self):
+        self.needs("play the build once")
+        self.e.run("step", "demo", "5/5", "merged")
+        tp = self.e.transcript("s-demo", [prompt(0), answer(5)])
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "done\t5/5\t\n")
+        self.e.run("step", "demo", "5/6", "one more merge")
+        self.assertEqual(self.e.run("signal", "demo"), "needs\tplay the build once\tnotified\n")
+        self.needs("play the new build")                                                # changed: needs again
+        self.e.run("step", "demo", "6/6", "done")
+        self.assertEqual(self.e.run("signal", "demo"), "done\t6/6\t\n")
+
     def test_set_by_the_main_chat_or_unsent_tells_nobody_and_the_stop_wakes_as_before(self):
         self.needs("demo", "plug in the stick", inside="")                             # the main chat by hand
         self.assertEqual(self.sent(), [])
