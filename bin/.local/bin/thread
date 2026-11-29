@@ -92,9 +92,7 @@
   thread result <name> [--transcript <file>] the thread's result card in ~/Notes/Results from its newest answer
                                              (a done stop writes it by itself): one card per thread session,
                                              newest answer on top, files from /tmp and other short-lived places
-                                             copied to Results/files/<card>/. --backfill [--since YYYY-MM-DD]
-                                             [--dry-run]: once, a card for every session that ended at done
-                                             since then (default 14 days), marked read except today's
+                                             copied to Results/files/<card>/
   thread watch                               for the agentic-watch timer (every 5 min): a thread still in its
                                              turn (working, not idle at its prompt) whose pane, transcript and
                                              subagents stay unchanged 10 min gives one [stalled] inbox line with
@@ -109,7 +107,6 @@
                                              step, and the medians; with a name every step with its time.
                                              From ~/.local/share/agentic/durations.jsonl (one line per start,
                                              resume, step, stop, end, model change) and the transcripts.
-                                             --backfill [--dry-run]: once, from older transcripts
   thread week [--days N | --since DATE] [--until DATE] [--json]
                                              one row per thread active in the window (default the last 7
                                              days): model, effort, advisor, sessions, share of a weekly limit
@@ -2133,27 +2130,8 @@ def write_card(name, fm, tpath, until=None, read_flag=None):
 
 
 def cmd_result(args):
-    if "--backfill" in args:
-        since = args[args.index("--since") + 1] if "--since" in args[:-1] else \
-            datetime.fromtimestamp(time.time() - 14 * 86400).strftime("%Y-%m-%d")
-        cut = datetime.fromisoformat(since).timestamp()
-        last = {}
-        for e in load_events():
-            if e.get("event") == "stop" and e.get("label") == "done" and e["ts"] >= cut and e.get("session"):
-                last[(e["thread"], e["session"])] = e
-        today = datetime.now().strftime("%Y-%m-%d")
-        for (name, session), e in sorted(last.items(), key=lambda kv: kv[1]["ts"]):
-            tp = transcript_of(session)
-            have = find_card(session)
-            print(f"{e['at'][:16]}  {name:28} {'has a card' if have else 'no transcript' if not tp else 'new card'}")
-            if have or not tp or "--dry-run" in args:
-                continue
-            fm = dict(read(name)[0] or {}, session=session)
-            card = write_card(name, fm, tp, until=e["ts"] + 5, read_flag=not e["at"].startswith(today))
-            print(f"{'':18}-> {card.replace(HOME, '~', 1) if card else 'no answer found'}")
-        return
     if not args:
-        sys.exit("thread result <name> [--transcript <file>] | --backfill [--since YYYY-MM-DD] [--dry-run]")
+        sys.exit("thread result <name> [--transcript <file>]")
     name = slug(args[0])
     fm, _ = read(name)
     if fm is None:
@@ -2564,95 +2542,6 @@ def measure(runs, now=None):
     return runs
 
 
-def backfill_thread(name, fm, tpath):
-    """Events for one thread from its transcript: start at its first message, every `thread step` the thread
-    ran itself (only when its output line "<name>: d/t" is in the tool result, so a failed or quoted command
-    doesn't count), and a stop labelled done where the turn with a step total/total ended."""
-    pending, seen, steps, first = {}, set(), [], None
-    out_re = re.compile(rf"^{re.escape(name)}: (\d+)/(\d+) ?(.*)$", re.M)
-    try:
-        f = open(tpath, encoding="utf-8", errors="ignore")
-    except OSError:
-        return []
-    with f:
-        for line in f:
-            if '"timestamp"' not in line:
-                continue
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            t = iso_ts(e.get("timestamp") or "")
-            if t is None or e.get("type") not in ("user", "assistant"):
-                continue
-            if first is None:
-                first = t
-            content = (e.get("message") or {}).get("content")
-            if not isinstance(content, list):
-                continue
-            for b in content:
-                if not isinstance(b, dict):
-                    continue
-                if e["type"] == "assistant" and b.get("type") == "tool_use" and b.get("name") == "Bash" \
-                        and b.get("id") not in seen \
-                        and re.search(r"(^|[;&|(\s])thread\s+step\s+([\w.-]+\s+)?\d+/\d+", str((b.get("input") or {}).get("command", ""))):
-                    seen.add(b.get("id"))
-                    pending[b.get("id")] = t
-                elif e["type"] == "user" and b.get("type") == "tool_result" and b.get("tool_use_id") in pending:
-                    m = out_re.search(entry_text(b.get("content")))
-                    at = pending.pop(b["tool_use_id"])
-                    if m and 0 < int(m.group(2)) and int(m.group(1)) <= int(m.group(2)):
-                        steps.append((at, int(m.group(1)), int(m.group(2)), m.group(3).strip()))
-    if not steps or first is None:
-        return []
-    base = {"thread": name, "session": fm.get("session", ""), "model": fm.get("model", ""), "src": "backfill"}
-    mk = lambda ts, ev, **kw: dict(base, ts=round(ts, 1), at=datetime.fromtimestamp(ts).astimezone()
-                                   .isoformat(timespec="seconds"), event=ev, **kw)
-    events = [mk(first, "start", folder=fm.get("folder", ""))]
-    gaps, prompts = activity(tpath)
-    for at, d, tot, nxt in steps:
-        events.append(mk(at, "step", done=d, total=tot, next=nxt[:120]))
-        if d == tot:
-            nxt_prompt = min([p for p in prompts if p > at] or [float("inf")])
-            ends = [end for end, _ in gaps if at <= end < nxt_prompt]
-            if ends:
-                events.append(mk(max(ends), "stop", label="done", detail=f"{d}/{tot}"))
-    return events
-
-
-def cmd_backfill(dry):
-    """Once, idempotent: events from the transcripts of threads that recorded steps before the log existed.
-    Skips adopted sessions and sessions already backfilled; for a session with live events, only what came
-    before its first live event."""
-    have = load_events()
-    done_sessions = {e.get("session") for e in have if e.get("src") == "backfill"}
-    first_live = {}
-    for e in have:
-        if e.get("src") != "backfill":
-            first_live.setdefault(e.get("session"), e["ts"])
-    add = []
-    for t in all_threads(archived=True):
-        sid = t.get("session", "")
-        if t.get("origin") == "adopted" or not sid or sid in done_sessions:
-            continue
-        tp = transcript_of(sid)
-        evs = [e for e in backfill_thread(t["name"], t, tp) if e["ts"] < first_live.get(sid, float("inf"))] if tp else []
-        if evs:
-            add += evs
-            print(f"{t['name']:33} {len(evs):3} events from {os.path.basename(tp)}")
-    if dry or not add:
-        print(("Would add" if dry else "Added") + f" {len(add)} events.")
-        return
-    add.sort(key=lambda e: e["ts"])
-    os.makedirs(DATA, exist_ok=True)
-    fd = os.open(DURATIONS, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-    try:
-        os.write(fd, "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in add).encode())
-    finally:
-        os.close(fd)
-    print(f"Added {len(add)} events to {DURATIONS}.")
-
-
 def run_json(r):
     keys = ["thread", "session", "model", "start", "end", "finished", "partial", "follow_up", "wall", "work",
             "n_steps", "done", "total", "per_step", "step_list"]
@@ -2660,9 +2549,6 @@ def run_json(r):
 
 
 def cmd_durations(args):
-    if "--backfill" in args:
-        cmd_backfill("--dry-run" in args)
-        return
     names = [slug(a) for a in args if not a.startswith("--")]
     runs = build_runs(load_events())
     if names:

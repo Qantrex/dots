@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for bin/.local/bin/thread: the durations log, `thread durations` and the backfill, `thread send`.
+"""Tests for bin/.local/bin/thread: the durations log, `thread durations`, `thread send`.
 
 Run: python3 tests/test_thread.py
 
@@ -584,51 +584,6 @@ class DurationsTest(unittest.TestCase):
         out = self.e.run("durations", "demo")
         self.assertIn(" 2/2  work   10 min", out)
         self.assertIn("No thread events for nothing-here yet", self.e.run("durations", "nothing-here"))
-
-
-class BackfillTest(unittest.TestCase):
-    def setUp(self):
-        self.e = Env()
-
-    def tearDown(self):
-        self.e.close()
-
-    def test_backfill_from_transcript_once(self):
-        self.e.state("demo", "s1", status="stopped", progress="2/2 done")
-        self.e.state("mine", "s3", status="stopped", origin="adopted")
-        self.e.transcript("s3", [prompt(0), bash(5, "x", "thread step 1/1"), result(6, "x", "mine: 1/1")])
-        self.e.transcript("s1", [
-            prompt(0, "Goal: ... (record with `thread step 0/6 reading the repo`)"),   # the brief's example
-            bash(10, "a", "thread step 0/2 reading 2>&1 | tail -1"), result(11, "a", "demo: 0/2 reading"),
-            bash(20, "b", "echo 'thread step 1/2 quoted'"), result(21, "b", "thread step 1/2 quoted"),
-            bash(30, "c", "cd /x; thread step 1/2 building"), result(31, "c", "demo: 1/2 building"),
-            bash(35, "e", "thread step demo 1/2 'named form'"), result(36, "e", "demo: 1/2 named form"),
-            bash(40, "d", "thread step 2/2 done"), result(41, "d", "demo: 2/2 done"),
-            answer(50, "Summary: built it"),
-            prompt(500, "thanks"), answer(510),
-        ])
-        out = self.e.run("durations", "--backfill")
-        self.assertIn("Added 6 events", out)
-        ev = [(x["event"], x.get("done"), x.get("label"), round(x["ts"] - T0)) for x in self.e.logged()]
-        self.assertEqual(ev, [("start", None, None, 0), ("step", 0, None, 10), ("step", 1, None, 30),
-                              ("step", 1, None, 35), ("step", 2, None, 40), ("stop", None, "done", 50)])
-        self.assertTrue(all(x["src"] == "backfill" for x in self.e.logged()))
-        self.assertIn("Added 0 events", self.e.run("durations", "--backfill"))
-        r = self.e.durations()["finished"][0]
-        self.assertEqual((r["thread"], r["wall"], r["n_steps"]), ("demo", 50, 2))
-
-    def test_backfill_stops_at_the_first_live_event(self):
-        self.e.state("demo", "s1", status="running", progress="1/3")
-        self.e.transcript("s1", [prompt(0), bash(10, "a", "thread step 0/3 a"), result(11, "a", "demo: 0/3 a"),
-                                 bash(20, "b", "thread step 1/3 b"), result(21, "b", "demo: 1/3 b")])
-        self.e.events([{"thread": "demo", "session": "s1", "event": "step", "done": 1, "total": 3, "ts": 20}])
-        self.assertIn("Would add 2 events", self.e.run("durations", "--backfill", "--dry-run"))
-        self.assertEqual(len(self.e.logged()), 1)
-        self.e.run("durations", "--backfill")
-        d = self.e.durations()
-        self.assertEqual(len(d["open"]), 1)
-        self.assertFalse(d["open"][0]["partial"])
-        self.assertEqual(d["open"][0]["start"], T0)
 
 
 # A stand-in tmux for `thread send`: the pane is a file with what is typed in its input line.
@@ -1364,19 +1319,6 @@ class ResultCardTest(unittest.TestCase):
         self.e.run("signal", "demo", "--transcript", tp)
         files = self.card().split("## Files")[1].split("## Thread")[0]
         self.assertEqual(files.strip(), "- [[Area/Plan|Plan]]")
-
-    def test_backfill_writes_one_card_per_session_from_its_last_done(self):
-        tp = self.e.transcript("s-demo", [prompt(0), answer(5, "Round one."), prompt(50), answer(55, "Round two."),
-                                          prompt(200), answer(205, "Later talk, not a result.")])
-        self.e.events([{"ts": 9, "at": iso(9), "thread": "demo", "session": "s-demo", "event": "stop", "label": "done"},
-                       {"ts": 59, "at": iso(59), "thread": "demo", "session": "s-demo", "event": "stop", "label": "done"}])
-        out = self.e.run("result", "--backfill", "--since", "2026-01-01")
-        self.assertIn("new card", out)
-        c = self.card()
-        self.assertIn("Round two.", c)
-        self.assertNotIn("Later talk", c)
-        self.assertIn("read: true", c)                                    # not from today
-        self.assertIn("has a card", self.e.run("result", "--backfill", "--since", "2026-01-01"))
 
     def test_results_lists_unread_first_and_marks_read(self):
         self.e.state("other", "s-other", progress="1/1 done")
