@@ -18,7 +18,8 @@ Only the lead pushes to the shared remote; a pre-push hook refuses every push th
                                              threads without a row, the last landings and stops, today's
                                              CI runs, and the spend: week_percent of `claude-usage session`
                                              summed over the sessions of the lead and every thread whose folder
-                                             is in the repo, since started: (cached by transcript change)
+                                             is in the repo, since started: (cached by transcript change); and
+                                             the machine's budget when the main chat set one (`thread budget`)
   lead check [--all] [--on <ref>]            in a branch's worktree: the checks (land_needs; --all: also
                                              push_needs) without a pass stamp for HEAD's tree, then the land
                                              rules (or the sign-off rules on <on>..HEAD when HEAD is already
@@ -649,6 +650,16 @@ def thread_list():
         return []
 
 
+def machine_budget():
+    """The usage budget for the whole machine (`thread budget`, set by the main chat) as one line, or "".
+    Shown beside the project's budget: but never merged with it: that one is the project's share of a week."""
+    try:
+        return subprocess.run(["thread", "budget", "--line"], capture_output=True, text=True,
+                              timeout=20).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def project_threads(p):
     """The lead and every thread (archived too) whose state file names a folder in the project's repo."""
     names = {p.lead} if p.lead != "none" else set()
@@ -805,7 +816,7 @@ def cmd_status(args):
     out = {"project": p.name, "file": p.path, "lead": p.lead, "lead_state": (lead or {}).get("state", "not started"),
            "gate": gate_in(p), "base_ahead": int(ahead) if ahead else 0, "branches": rows,
            "unplanned": unplanned, "threads_without_row": loose, "landed": landed, "stops": stops, "ci_today": ci_runs,
-           "spend": sp,
+           "spend": sp, "machine_budget": machine_budget() or None,
            "warnings": warnings}
     if as_json:
         print(json.dumps(out, indent=1))
@@ -831,6 +842,8 @@ def cmd_status(args):
             print("  " + x)
     print(f"spend since {sp['since']}: {sp['week_percent']:g} % of a week ({sp['sessions']} sessions)"
           + (f", budget {sp['budget']:g} % ({100 * sp['week_percent'] / sp['budget']:.0f} % of it)" if sp["budget"] else ""))
+    if out["machine_budget"]:
+        print(f"machine budget (thread budget, for all threads, not this project's): {out['machine_budget']}")
     if ci_runs is not None:
         print(f"CI today: {ci_runs} run(s) on this machine")
     for w in warnings:
