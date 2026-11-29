@@ -15,7 +15,7 @@ local M = {}
 local function screens()
     local list = {}
     for _, m in ipairs(hl.get_monitors()) do
-        if m.enabled and not m.is_mirror then
+        if m.enabled and not m.is_mirror and m.name ~= "AGENT" then   -- not the virtual screen (monitors.lua)
             table.insert(list, m)
         end
     end
@@ -79,5 +79,10 @@ if host.is_pc then
         hl.workspace_rule({ workspace = tostring(i + 10), monitor = "desc:AOC 27G2G8",  default = i + 10 == M.claude })
     end
 end
+
+-- The agents' browser lives on the virtual screen AGENT (monitors.lua), on a named workspace so it
+-- never takes a number from the real screens.
+M.agent = "name:agent"
+hl.workspace_rule({ workspace = M.agent, monitor = "AGENT", default = true })
 
 return M

@@ -58,6 +58,16 @@ hl.window_rule({
     workspace = ws.mail .. " silent",
 })
 
+-- Chrome is only the Claude threads' browser (you use Firefox): every Chrome window opens on the
+-- virtual screen (workspaces.lua M.agent), where it keeps rendering without ever showing up.
+-- `desk chrome` brings it to your screen and `desk chrome back` parks it again.
+hl.window_rule({
+    name  = "chrome-to-agent-screen",
+    match = { class = "^(google-chrome|chromium)$" },
+
+    workspace = ws.agent .. " silent",
+})
+
 -- Quick-ask Claude (SUPER+D, ~/.config/scripts/claude-ask.sh): floating and
 -- centred on its own special workspace, so SUPER+D can hide it and bring it back.
 hl.window_rule({

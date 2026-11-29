@@ -43,6 +43,18 @@ else
     })
 end
 
+-- AGENT: a virtual (headless) screen nobody sees, for the browser Claude threads drive. Chrome only draws a
+-- window that is on a shown workspace (on a hidden one: no frames, screenshots time out, clicks get lost;
+-- render_unfocused did not help, 2026-11-29), and a workspace on this screen counts as shown. autostart.lua
+-- creates it; it sits far from the real screens so the pointer can never reach it. `desk chrome` brings
+-- Chrome over when you need it (a login, a captcha).
+hl.monitor({
+    output   = "AGENT",
+    mode     = "1440x900@30",
+    position = "20000x20000",
+    scale    = 1,
+})
+
 -- Catch-all for anything else plugged in. Must stay last.
 hl.monitor({
     output   = "",

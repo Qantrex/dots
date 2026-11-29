@@ -19,6 +19,7 @@ hl.on("hyprland.start", function()
 
     -- Authentication agent, for anything asking for polkit privileges.
     hl.exec_cmd("systemctl --user start hyprpolkitagent")
+    hl.exec_cmd("hyprctl output create headless AGENT")   -- the agents' browser screen (monitors.lua)
 
     -- Hardware lighting off (desktop only; one-shot, nothing keeps running).
     hl.exec_cmd("sh -c 'command -v openrgb >/dev/null && for d in 0 1 2 3 4 5; do openrgb -d $d -m direct -c 000000; done'")
