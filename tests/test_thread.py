@@ -1478,5 +1478,65 @@ class WeekTest(unittest.TestCase):
                          {t["thread"]: t["dollars"] for t in w["threads"]})
 
 
+class ConsultTest(WeekTest):
+    """thread consult: the pack with the owner's words and tags, closing with decisions, the next pack's check."""
+
+    def consult(self, *args):
+        return self.e.run("consult", *args)
+
+    def pack(self, day):
+        with open(os.path.join(self.e.dir, "data", "agentic", "consult", day + ".md")) as f:
+            return f.read()
+
+    def test_pack_close_and_next_pack(self):
+        self.e.state("demo", "s1")
+        with open(os.path.join(self.e.threads, "quiet.md"), "w") as f:
+            f.write("---\nname: quiet\nfolder: /tmp\nmodel: opus\nstatus: running\nreport: none\n"
+                    "session: s2\n---\n\n## Goal\nx\n")
+        self.main_transcript("m1", [
+            prompt(0, "progress?"), usage(5, "m-r1", "Two threads run."),
+            prompt(60, "show me the render"), usage(65, "m-r2", "Opening it."),
+            prompt(120, "[Request interrupted by user]"),
+            prompt(121, "that is the wrong file"), usage(125, "m-r3"),
+            prompt(200, "[test from a thread] just answer ok"),
+        ])
+        self.e.transcript("s1", [prompt(5, "brief (You are thread 'demo')"), usage(6, "r1"),
+                                 prompt(300, "make it blue please"), usage(310, "r2")])
+        self.e.transcript("s2", [prompt(10, "secret words of a silent thread"), usage(20, "q1")])
+        self.e.events([{"thread": "demo", "session": "s1", "event": "start", "ts": 0}])
+        out = self.consult("--since", "2026-01-05", "--until", "2026-01-06")
+        self.assertIn("Local only", out)
+        p = self.pack("2026-01-06")
+        self.assertIn("[progress] progress?", p)
+        self.assertIn("answer: Two threads run.", p)
+        self.assertIn("[show] show me the render", p)
+        self.assertIn("[correction] that is the wrong file", p)          # an interrupt came just before
+        self.assertIn("make it blue please", p)                         # typed in a thread
+        self.assertNotIn("just answer ok", p)                           # a [tagged] line is code
+        self.assertNotIn("secret", p)
+        self.assertIn("this one is the baseline", p)
+        with open(os.path.join(self.e.dir, "decisions.json"), "w") as f:
+            json.dump({"file": "consults/2026-01-06.md", "decisions": [
+                {"text": "push progress", "metric": "progress_asks_per_day", "expect": "down", "answer": "yes"}]}, f)
+        with self.assertRaises(AssertionError):                         # an unknown metric is refused
+            self.consult("--close", os.path.join(self.e.dir, "nope.json"))
+        self.assertIn("1 decision", self.consult("--close", os.path.join(self.e.dir, "decisions.json")))
+        last = json.loads(self.consult("--last"))
+        self.assertEqual(last["decisions"][0]["baseline"], 1.0)         # one progress ask in one day
+        self.consult("--until", "2026-01-07")                           # starts where the last one ended
+        p2 = self.pack("2026-01-07")
+        self.assertIn("Previous consult: 2026-01-06", p2)
+        self.assertIn("push progress (owner: yes). Metric `progress_asks_per_day`: 1.0 then, 0.0 now", p2)
+        self.assertNotIn("progress?", p2)
+
+    def test_around_prints_the_exchange(self):
+        self.main_transcript("m1", [prompt(0, "where is the drone?"), usage(30, "m-r1", "Here it is."),
+                                    prompt(5000, "much later")])
+        out = self.consult("--around", datetime.fromtimestamp(T0 + 10).strftime("%Y-%m-%d %H:%M"))
+        self.assertIn("where is the drone?", out)
+        self.assertIn("Here it is.", out)
+        self.assertNotIn("much later", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

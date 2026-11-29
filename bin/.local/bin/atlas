@@ -10,7 +10,8 @@
                         (Moodle, cached for 6 hours and refreshed in the background together with `moodle
                         sync`; tracker notes marked done or dropped are left out), threads with a `needs:`
                         line or open questions, homelab reports at ALERT or WARN, the open items of a plan
-                        note, and blocked sessions. With a warm cache it answers in about a second.
+                        note, blocked sessions, and a workflow consult when the last one closed more than
+                        7 days ago (`thread consult`; no timer, it just shows up here). With a warm cache it answers in about a second.
 
 Output: ~/.local/share/agentic/atlas/. Settings: ~/.config/agentic/atlas.conf (areas, where repos,
 deadline notes, the homelab note and the homelab agent's host are). A topic whose collector fails is marked "stale" instead
@@ -634,6 +635,22 @@ def thread_items():
     return items
 
 
+CONSULT_EVERY = 7 * 86400
+
+
+def consult_items():
+    """A workflow consult is due when the last closed one (`thread consult --close`) is older than a week."""
+    try:
+        cons = json.load(open(os.path.join(DATA, "consult", "consults.json"), encoding="utf-8"))
+        last = cons[-1] if isinstance(cons, list) and cons else None
+    except (OSError, ValueError):
+        last = None
+    if last and time.time() - float(last.get("until") or 0) < CONSULT_EVERY:
+        return []
+    text = f"workflow consult due (last: {last['date']})" if last else "workflow consult due (none held yet)"
+    return [{"source": "workflow", "level": "todo", "text": text, "detail": "say consult, or `thread start consult`"}]
+
+
 def since_text(text, at):
     """"since Tue 09:50" or "since 2026-11-17" in a report, as "for N days"."""
     m = re.search(r"since (?:(\d{4}-\d\d-\d\d)|(mon|tue|wed|thu|fri|sat|sun)\w*\.?(?: (\d\d?:\d\d))?)", text, re.I)
@@ -723,7 +740,8 @@ def queue(as_json=False):
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=5) as pool:
         futs = [pool.submit(f, *a) for f, a in ((school_items, (c,)), (thread_items, ()), (homelab_items, ()),
-                                                 (plan_items, (c,)), (session_items, ()))]
+                                                 (plan_items, (c,)), (session_items, ()),
+                                                 (consult_items, ()))]
         groups = []
         for f in futs:
             try:
@@ -737,10 +755,10 @@ def queue(as_json=False):
                          ensure_ascii=False))
         return
     titles = {"school": "School", "thread": "Threads", "homelab": "Homelab", "plan": "Plan (waiting on me)",
-              "session": "Sessions"}
+              "session": "Sessions", "workflow": "Workflow"}
     print(f"What waits on the owner ({datetime.now():%a %H:%M}, `atlas queue`):" if items
           else "Nothing waits on the owner (`atlas queue`).")
-    for src in ("school", "thread", "homelab", "plan", "session", "atlas"):
+    for src in ("school", "thread", "homelab", "plan", "session", "workflow", "atlas"):
         g = [i for i in items if i["source"] == src]
         if not g:
             continue

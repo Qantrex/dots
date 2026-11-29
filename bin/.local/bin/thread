@@ -2716,9 +2716,9 @@ CONSULT = os.path.join(DATA, "consult")
 PROJECTS_DIR = os.path.join(HOME, ".claude", "projects")
 MAIN_DIR = os.path.join(DATA, "main")
 SCAN_VERSION = 1
-# Messages typed by code, not by the owner: inbox lines, answer rounds, a profile's start task, slash commands
+# Messages typed by code, not by the owner: inbox lines and other [tagged] lines, answer rounds, a profile's start task, slash commands
 # and other tags, interrupts, and the protocol block of a thread's brief.
-CODE_LINES = ("[inbox", "Answers from the owner", "First: ", "<", "/", "[Request interrupted", "Another Claude session",
+CODE_LINES = ("[", "Answers from the owner", "First: ", "<", "/", "[Request interrupted", "Another Claude session",
               "Caveat:")
 SEND_RE = re.compile(r"(?:^|[;&|(\s])thread\s+send\s+(?:--now\s+)?['\"]?([\w.-]+)['\"]?\s+(.*)", re.S)
 HEREDOC_RE = re.compile(r"^[\"']?\$\(\s*cat\s+<<-?\s*['\"]?\w+['\"]?[^\n]*\n")
@@ -2877,18 +2877,17 @@ def settings_advisor():
 
 def classify(prompts, target, sends, brief_first=False):
     """Who wrote each prompt of a session: "owner", "relay" (a `thread send` or SendMessage from another session,
-    matched by its words and time), "code" or "brief" (the start message). sends: {target: [[t, key, how, sender,
+    matched by its words and time), "code" or "brief" (the first message of a session `thread start` began). sends: {target: [[t, key, how, sender,
     used]]}, shared by all sessions, so one send matches one prompt only."""
-    out, first = [], brief_first
-    for p in prompts:
+    out = []
+    for i, p in enumerate(prompts):
         if p["src"] == "peer":
             out.append("relay")
             continue
         if p.get("code"):
             out.append("code")
             continue
-        if first:
-            first = False
+        if brief_first and i == 0:          # the brief `thread start` typed (newer briefs are code anyway)
             out.append("brief")
             continue
         who = "owner"
@@ -3079,7 +3078,7 @@ def print_week(w):
     print(f"Other sessions (not a thread, not the main chat): {fmt_pct(o['week_percent'])} % in {o['sessions']}.")
     print(f"Total: {fmt_pct(t['week_percent'])} % of a week, threads {fmt_pct(t['threads_percent'])} % in "
           f"{t['threads']} threads, {t['advisor_calls']} advisor calls ({fmt_pct(t['advisor_percent'])} %), "
-          f"stops {fmt_stops(t['stops'])}.")
+          f"stops {fmt_stops(t['stops']) or 'none'}.")
 
 
 def week_window(args, default_days=7):
@@ -3105,6 +3104,322 @@ def cmd_week(args):
         print(json.dumps(week_json(w), ensure_ascii=False, default=str))
     else:
         print_week(w)
+
+
+# A consult: the owner and a `consult` thread look at real numbers and real chats and decide what to change in
+# the workflow. `thread consult` writes the data pack (local only: it quotes the owner); the consult thread writes
+# its findings elsewhere and closes the consult with its decisions, which the next pack checks.
+CONSULTS = os.path.join(CONSULT, "consults.json")
+TAGS = {
+    "progress": re.compile(r"\b(progress|how far|status|eta|still (running|working)|is it done|what is (still )?"
+                           r"(open|unfinished)|in progress)\b", re.I),
+    "show": re.compile(r"\b(show (me|it|the|them)|let me see|i want to see|where is the|look at this|open it)\b", re.I),
+    "correction": re.compile(r"^(no\b|nope\b|not\b|dont\b|don't\b|didnt\b|didn't\b|i didnt\b|i said\b|wrong\b|stop\b|"
+                             r"instead\b|undo\b|revert\b)|\b(i didn'?t say|doesn'?t make (any )?sense|not what i|"
+                             r"that'?s not|thats not)\b", re.I),
+    "complaint": re.compile(r"\b(doesn'?t work|not working|broken|stuck|still not|too slow|takes (so|too) long|"
+                            r"why (is|does|did|do)|annoying|wtf)\b", re.I),
+}
+PASTED = re.compile(r"<pasted_content[^>]*>.*?(</pasted_content>|$)", re.S)
+
+
+def load_consults():
+    try:
+        c = json.load(open(CONSULTS, encoding="utf-8"))
+        return c if isinstance(c, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def short_text(t, n=400):
+    t = PASTED.sub(lambda m: f"[pasted, {len(m.group(0))} chars]", t)
+    t = " ".join(t.split())
+    return t if len(t) <= n else t[:n] + " [...]"
+
+
+def words(t):
+    return {w for w in re.findall(r"[a-z0-9]{3,}", t.lower())}
+
+
+def owner_messages(w):
+    """The owner's own prompts in the window, oldest first: {t, where (main or a thread), text, tags, reply, acts}.
+    A silent or security thread's prompts are never listed."""
+    since, until = w["since"], w["until"]
+    out = []
+    for s in w["_sessions"].values():
+        if not (s["main"] or s["thread"]):
+            continue
+        for p, who in zip(s["scan"]["prompts"], s["who"]):
+            if who == "owner" and in_win(p["t"], since, until) and "text" in p:
+                out.append({"t": p["t"], "where": "main" if s["main"] else s["thread"], "text": p["text"],
+                            "int": p.get("int", False), "reply": p.get("reply", ""), "acts": p.get("acts", []),
+                            "session": s["sid"]})
+    out.sort(key=lambda m: m["t"])
+    seen = []
+    for m in out:
+        tags = [k for k, rx in TAGS.items() if rx.search(m["text"][:600])]
+        if m["int"] and "correction" not in tags:
+            tags.append("correction")
+        ws = words(m["text"][:600])
+        if len(ws) >= 3 and "progress" not in tags and any(len(ws & o) / len(ws | o) >= 0.6 for o in seen[-200:]):
+            tags.append("repeat")
+        seen.append(ws)
+        m["tags"] = tags
+    return out
+
+
+def consult_metrics(w, msgs):
+    """Headline numbers per day, so windows of different length compare."""
+    days = max((w["until"] - w["since"]) / 86400, 0.01)
+    t, m = w["total"], w["main"]
+    main_msgs = [x for x in msgs if x["where"] == "main"]
+    per = lambda x: None if x is None else round(x / days, 2)
+    count = lambda tag, ms: sum(1 for x in ms if tag in x["tags"])
+    starts = sum(1 for e in load_events() if e.get("event") == "start" and in_win(e["ts"], w["since"], w["until"]))
+    return {
+        "days": round(days, 2),
+        "week_percent_per_day": per(t["week_percent"]),
+        "threads_percent_per_day": per(t["threads_percent"]),
+        "main_percent_per_day": per(m["week_percent"]),
+        "advisor_share": round(t["advisor_percent"] / t["week_percent"], 3)
+        if t["advisor_percent"] and t["week_percent"] else None,
+        "advisor_calls_per_day": per(t["advisor_calls"]),
+        "threads_started_per_day": per(starts),
+        "owner_prompts_main_per_day": per(m["owner"]),
+        "owner_prompts_threads_per_day": per(t["owner_in_threads"]),
+        "progress_asks_per_day": per(count("progress", main_msgs)),
+        "show_asks_per_day": per(count("show", main_msgs)),
+        "corrections_per_day": per(count("correction", msgs)),
+        "complaints_per_day": per(count("complaint", msgs)),
+        "repeats_per_day": per(count("repeat", msgs)),
+        "relays_per_day": per(m["relays_out"]),
+        "inbox_lines_per_day": per(sum(m["inbox_lines"].values())),
+        "needs_lines_per_day": per(m["inbox_lines"].get("needs", 0)),
+        "compactions_per_day": per(m["compactions"]),
+    }
+
+
+def inbox_counts(since, until):
+    path_ = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic",
+                         "inbox.jsonl")
+    counts, first = {}, None
+    try:
+        for line in open(path_, encoding="utf-8"):
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            ts = e.get("ts") or 0
+            first = ts if first is None else min(first, ts)
+            if in_win(ts, since, until):
+                k = f"{str(e.get('level', '?')).split()[0]} ({e.get('source', '?')})"
+                counts[k] = counts.get(k, 0) + 1
+    except OSError:
+        pass
+    return counts, first
+
+
+def capture(fn, *a):
+    import io
+    import contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        fn(*a)
+    return buf.getvalue()
+
+
+def hm(ts):
+    return datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
+
+
+def write_pack(since, until, prev):
+    w = week_data(since, until)
+    msgs = owner_messages(w)
+    met = consult_metrics(w, msgs)
+    day = datetime.fromtimestamp(until).strftime("%Y-%m-%d")
+    os.makedirs(CONSULT, exist_ok=True)
+    L = [f"# Workflow consult data, {day}", "",
+         f"Window: {datetime.fromtimestamp(since):%Y-%m-%d %H:%M} to {datetime.fromtimestamp(until):%Y-%m-%d %H:%M} "
+         f"({met['days']} days). Written by `thread consult`; local only, it quotes the owner. "
+         + (f"Previous consult: {prev['date']} ({prev.get('file', '')})." if prev else
+            "No previous consult: this one is the baseline."), "",
+         "Counts are from code, not judgement. Owner prompts are typed messages that no `thread send`, "
+         "SendMessage, inbox line, answer round or brief explains. Tags are keyword guesses: check them in the "
+         "transcript before you quote one as evidence (`thread consult --around \"YYYY-MM-DD HH:MM\"` prints the "
+         "exchange around a time). Times are local.", ""]
+    L += ["## 1. Headline numbers per day", "", "| metric | " + ("previous consult | " if prev else "") + "now |",
+          "|---|" + ("---|" if prev else "") + "---|"]
+    pm = (prev or {}).get("metrics") or {}
+    for k, v in met.items():
+        L.append(f"| {k} | " + (f"{pm.get(k, '-')} | " if prev else "") + f"{'-' if v is None else v} |")
+    L += ["", "## 2. Threads (`thread week` for the window)", "", "```text", capture(print_week, w).rstrip(), "```", ""]
+    ic, first = inbox_counts(since, until)
+    L += ["## 3. Inbox and the main chat", ""]
+    L.append("Inbox lines by level and source (inbox.jsonl keeps the last 500"
+             + (f"; it starts at {hm(first)}, so earlier days are missing" if first and first > since else "") + "): "
+             + (", ".join(f"{k} {v}" for k, v in sorted(ic.items(), key=lambda kv: -kv[1])) or "none") + ".")
+    m = w["main"]
+    L.append(f"Inbox lines typed into the main chat (from its transcripts, full window): "
+             + (", ".join(f"{k} {v}" for k, v in sorted(m["inbox_lines"].items(), key=lambda kv: -kv[1])) or "none")
+             + f". Compactions: {m['compactions']}. Messages from the main chat to threads: {m['relays_out']}.")
+    L += ["", "Main chat sessions in the window:"]
+    for s in sorted((s for s in w["_sessions"].values() if s["main"] and s["reqs"]), key=lambda s: s["first"] or 0):
+        L.append(f"- {hm(s['first'])} to {hm(s['last'])}: {s['owner']} owner prompts, {s['compact']} compactions, "
+                 f"{fmt_pct(s['dollars'] / w['per_percent'] if w['per_percent'] else None)} %: `{s['path']}`")
+    tagc = {k: sum(1 for x in msgs if k in x["tags"]) for k in list(TAGS) + ["repeat"]}
+    main_msgs = [x for x in msgs if x["where"] == "main"]
+    L += ["", f"## 4. The owner's messages to the main chat ({len(main_msgs)}), verbatim", "",
+          "Tags over all owner messages (main chat and threads): " + ", ".join(f"{k} {v}" for k, v in tagc.items())
+          + ". Flagged messages (any tag) show the main chat's first answer and first actions. Long pastes are "
+            "shortened; `--around` shows the full exchange.", ""]
+    day_ = ""
+    for x in main_msgs:
+        d = datetime.fromtimestamp(x["t"]).strftime("%a %Y-%m-%d")
+        if d != day_:
+            L += ["", f"### {d}", ""]
+            day_ = d
+        tags = f" [{', '.join(x['tags'])}]" if x["tags"] else ""
+        L.append(f"- {datetime.fromtimestamp(x['t']):%H:%M}{tags} {short_text(x['text'], 300)}")
+        if x["tags"]:
+            if x["reply"]:
+                L.append(f"  - answer: {short_text(x['reply'], 220)}")
+            if x["acts"]:
+                L.append(f"  - did: {'; '.join(short_text(a, 100) for a in x['acts'][:2])}")
+    th = [x for x in msgs if x["where"] != "main"]
+    L += ["", f"## 5. Messages the owner typed in threads ({len(th)})", ""]
+    for name in sorted({x["where"] for x in th}, key=lambda n: -sum(1 for x in th if x["where"] == n)):
+        L += [f"### {name}", ""]
+        for x in (x for x in th if x["where"] == name):
+            tags = f" [{', '.join(x['tags'])}]" if x["tags"] else ""
+            L.append(f"- {hm(x['t'])}{tags} {short_text(x['text'], 300)}")
+        L.append("")
+    L += ["## 6. The previous consult's decisions", ""]
+    if not prev:
+        L.append("None: this is the first consult. Its decisions become the next consult's check.")
+    for dcs in (prev or {}).get("decisions", []):
+        k = dcs.get("metric") or ""
+        L.append(f"- {dcs.get('text', '')} (owner: {dcs.get('answer', '-')}). Metric `{k or 'none'}`: "
+                 + (f"{dcs.get('baseline', '-')} then, {met.get(k, '-')} now, expected {dcs.get('expect', '-')}."
+                    if k else "no metric; judge it from the messages above."))
+    L += ["", "## 7. Where to look", "",
+          "Threads with the most owner prompts and corrections in the window (transcripts):"]
+    rank = sorted(w["threads"], key=lambda r: -(r["owner"] + 3 * sum(1 for x in th if x["where"] == r["thread"]
+                                                                       and "correction" in x["tags"])))
+    for r in [r for r in rank if r["owner"] and not r["private"]][:10]:
+        L.append(f"- {r['thread']}: {r['owner']} owner prompts, {fmt_pct(r['week_percent'])} %: "
+                 + ", ".join(f"`{p}`" for p in r["transcripts"][:3]))
+    pack = os.path.join(CONSULT, f"{day}.md")
+    with open(pack, "w", encoding="utf-8") as f:
+        f.write("\n".join(L) + "\n")
+    with open(os.path.join(CONSULT, f"{day}.json"), "w", encoding="utf-8") as f:
+        json.dump({"date": day, "since": since, "until": until, "metrics": met, "pack": pack}, f)
+    return pack, met
+
+
+def around(when, session="", before=300, after=900):
+    """The exchange around a time: every message, answer text and tool call from `before` seconds before to
+    `after` seconds after, in the main chat's transcripts (or the session given by an id prefix)."""
+    t0 = parse_when(when)
+    if session:
+        files = glob.glob(os.path.join(PROJECTS_DIR, "*", session + "*.jsonl"))
+    else:
+        files = glob.glob(os.path.join(project_dir(MAIN_DIR), "*.jsonl"))
+    smap = session_threads()
+    fms = {t["name"]: t for t in all_threads(archived=True)}
+    for f in files:
+        th = smap.get(os.path.basename(f)[:-6])
+        if th and private(fms.get(th, {"name": th})):
+            print(f"{th} is a silent or security thread; its transcript is not shown.")
+            continue
+        try:
+            if os.path.getmtime(f) < t0 - before:
+                continue
+        except OSError:
+            continue
+        shown = False
+        for line in open(f, encoding="utf-8", errors="ignore"):
+            if '"timestamp"' not in line or ('"tool_use_id"' in line and '"assistant"' not in line):
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            t = iso_ts(e.get("timestamp") or "")
+            if t is None or not t0 - before <= t <= t0 + after:
+                continue
+            c = (e.get("message") or {}).get("content")
+            if e.get("type") == "user" and not e.get("isMeta") and not isinstance(c, list) or peer_message(e):
+                txt = (e.get("origin") or {}).get("body") if peer_message(e) else entry_text(c)
+                who = "peer" if peer_message(e) else "user"
+            elif e.get("type") == "user" and isinstance(c, list) and not any(
+                    isinstance(b, dict) and b.get("type") == "tool_result" for b in c) and not e.get("isMeta"):
+                txt, who = entry_text(c), "user"
+            elif e.get("type") == "assistant":
+                parts = []
+                for b in c or []:
+                    if isinstance(b, dict) and b.get("type") == "text":
+                        parts.append(" ".join(str(b.get("text", "")).split())[:600])
+                    elif isinstance(b, dict) and b.get("type") == "tool_use":
+                        parts.append("[" + tool_brief(b) + "]")
+                txt, who = " ".join(parts), "claude"
+            else:
+                continue
+            if not txt:
+                continue
+            if not shown:
+                print(f"== {f}")
+                shown = True
+            print(f"{datetime.fromtimestamp(t):%H:%M:%S} {who:6} {short_text(str(txt), 1200)}")
+
+
+def cmd_consult(args):
+    """thread consult [--since DATE] [--until DATE]: write the pack. --close <json>: record the consult's
+    decisions. --around "<time>" [--session <id>]: print the exchange around a time. --last: the last consult."""
+    if "--around" in args:
+        i = args.index("--around")
+        if i + 1 >= len(args):
+            sys.exit('thread consult --around "YYYY-MM-DD HH:MM" [--session <id prefix>]')
+        around(args[i + 1], args[args.index("--session") + 1] if "--session" in args else "")
+        return
+    cons = load_consults()
+    if "--last" in args:
+        print(json.dumps(cons[-1] if cons else {}, ensure_ascii=False, indent=1))
+        return
+    if "--close" in args:
+        i = args.index("--close")
+        try:
+            data = json.load(open(args[i + 1], encoding="utf-8")) if i + 1 < len(args) else json.load(sys.stdin)
+        except (OSError, ValueError, IndexError) as ex:
+            sys.exit(f"thread consult --close <file.json>: {ex}")
+        packs = sorted(glob.glob(os.path.join(CONSULT, "????-??-??.json")))
+        if not packs:
+            sys.exit("thread consult --close: no pack yet; run `thread consult` first.")
+        p = json.load(open(packs[-1], encoding="utf-8"))
+        decisions = []
+        for d in data.get("decisions") or []:
+            k = d.get("metric") or ""
+            if k and k not in p["metrics"]:
+                sys.exit(f"thread consult --close: unknown metric '{k}' (one of: {', '.join(p['metrics'])})")
+            decisions.append(dict(d, baseline=p["metrics"].get(k) if k else None))
+        rec = {"date": p["date"], "since": p["since"], "until": p["until"], "pack": p["pack"],
+               "file": data.get("file", ""), "metrics": p["metrics"], "decisions": decisions,
+               "closed": datetime.now().isoformat(timespec="seconds")}
+        cons = [c for c in cons if c.get("date") != rec["date"]] + [rec]
+        os.makedirs(CONSULT, exist_ok=True)
+        with open(CONSULTS + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(cons, f, ensure_ascii=False, indent=1)
+        os.replace(CONSULTS + ".tmp", CONSULTS)
+        print(f"Closed the consult of {rec['date']} with {len(decisions)} decision(s); the next pack starts at "
+              f"{datetime.fromtimestamp(rec['until']):%Y-%m-%d %H:%M} and checks them.")
+        return
+    prev = cons[-1] if cons else None
+    until = parse_when(args[args.index("--until") + 1]) if "--until" in args else time.time()
+    if "--since" in args:
+        since = parse_when(args[args.index("--since") + 1])
+    else:
+        since = prev["until"] if prev else until - 7 * 86400
+    pack, met = write_pack(since, until, prev)
+    print(f"Pack: {pack} ({met['days']} days, {os.path.getsize(pack) // 1024} kB). Local only: it quotes the owner.")
 
 
 def main():
@@ -3169,6 +3484,8 @@ def main():
         cmd_durations(rest)
     elif cmd == "week":
         cmd_week(rest)
+    elif cmd == "consult":
+        cmd_consult(rest)
     elif cmd == "archive":
         if not rest:
             sys.exit("thread archive <name>...")
