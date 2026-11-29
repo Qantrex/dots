@@ -222,10 +222,10 @@ and every click opens something you can act in instead of another program.
   you (click: switch your terminal to it, `dock show --focus`; middle-click: go to its terminal; right-click:
   dismiss; `claude-jump.sh`, fed by the session hook in claude-config), Claude usage over 70 %, RAM over 85 % (gold),
   In theme `root-agentic` these three Claude items become one agent item (`bar/AgentItem.qml`): a gold
-  count of what needs you (request cards, sessions waiting, threads that need you), else how many threads
-  are at work, plus the usage from 70 %. Click: the agent panel on the tab that needs you first; middle:
-  that tab's terminal; right: dismiss the waiting marks. The shell looks for request cards every 15 s
-  while the panel is closed, and at once when the hook calls in.
+  count of what needs you (sessions waiting, threads that need you), else how many threads are at work,
+  plus the usage from 70 %. Click: your terminal on tmux `main` shows the one that needs you first, else
+  the main chat (`dock show --focus`); middle: the one that waited longest, in its own terminal; right:
+  dismiss the waiting marks.
   caffeine, Do Not Disturb, unread notifications, no or limited network.
 - **Right, status:** network, Bluetooth (only with a device connected), volume,
   battery (percentage only on battery; gold under 30 %, love under 15 %). One
@@ -255,8 +255,8 @@ call launcher open agent`). A typed line goes to the main chat through its inbox
 (typed in when it is idle, queued while it is busy), to the main chat as a thread
 to start, or straight into a running thread (`thread send`, which refuses while
 that thread has a question open or text typed, and then says so in a
-notification). Below that, and alone with nothing typed, the agent panel's tabs:
-Enter opens one. Only Enter in this mode reaches Claude; searching never does.
+notification). Below that, and alone with nothing typed, the main chat and the
+threads: Enter shows one in your terminal on tmux `main` (`dock show --focus`). Only Enter in this mode reaches Claude; searching never does.
 `AGENTIC_BIN` points the mode at stand-ins for `inbox` and `thread` in tests.
 
 Workspaces know their thread in `root-agentic`. A workspace belongs to the
@@ -276,68 +276,14 @@ dismissed. Do Not Disturb keeps critical ones only.
 
 **OSD:** volume (from anywhere), mic mute and brightness, bottom centre.
 
-**Agent panel** (theme `root-agentic` only, `agentic/`, `services/Agentic.qml`):
-the main Claude chat as part of the shell, on the right edge, about 40 % wide,
-over the windows and under the bar (the bar's agent item, the launcher). Tabs across the
-top: `main`, one per thread (marked when it waits for you) and `home` with the
-login brief and the inbox (a badge counts what is new). A tab shows the
-conversation as text you can select, read from the transcript Claude Code
-writes (`agentic-shell feed`), and its input box sends with `thread send`:
-Enter sends, Shift+Enter is a new line. Esc hides the panel, Ctrl+Tab and
-Ctrl+Shift+Tab change the tab, and Ctrl+T (or the button on the top right)
-switches your terminal on tmux `main` to that tab's real Claude Code session
-(`dock show --focus`). The sessions stay ordinary Claude Code in tmux, so the panel
-costs no usage of its own and nothing breaks without it.
-Its text is as large as the terminal's: the theme passes foot's font size
-(`font.mono_size`, in points) as `termFontPt`, while the rest of the shell keeps
-its own smaller pixel sizes.
-
-The panel exists only while the theme renders `agentic.json`; in every other
-theme `Agentic.enabled` is false and nothing of it is loaded. It is a layer
-surface (`qs-agentic`) only while it is open, and its feed process runs only
-then. `shell.qml` loads it with an inline `LazyLoader { active: Agentic.enabled;
-Panel {} }` on purpose: loaded by `source:`, Quickshell 0.3.2 crashed when the
-process ended within about two seconds of a config reload. The price: a syntax
-error in a panel file fails the config load like one in any other shell file, in
-every theme, so read the Quickshell log after editing one. Saving several
-shell files one after the other can leave the running shell half reloaded (its
-IPC then answers "Not ready to accept queries yet"); `shell.sh restart` a few
-seconds later puts that right. To try a change
-without touching the desktop, run a second instance (`qs -p <copy>`) with
-`QS_AGENTIC_CONF=<an agentic.json>` and `QS_AGENTIC_NOFOCUS=1` (it then never
-takes the keyboard).
-
-What waits for an answer shows as a card above the input box of its tab, and
-all of it under "Waiting for you" on `home`; the tab turns gold. A permission
-request has the whole call as text, Allow and Deny. Allow takes a click, never a
-key, and works only after a long request was scrolled to its end; one that is
-too long to show in full can only be denied here. A question dialog has its
-options as rows and a line for an answer of your own, and a thread's question
-round (`thread ask`) shows the same way. The terminal asks the same at the same
-time and the first answer counts: the cards come from a Claude Code
-`PermissionRequest` hook that waits (`agentic-shell hold`, set up outside this
-repo), and Claude Code keeps its own dialog open next to it. So a card never
-holds anything back, a yes in the terminal makes the card go when the call has
-run, and with another theme or without the shell the hook prints nothing. The
-panel only ever sends allow, deny or the answers for that one call: no
-permission rule, no mode change. In auto mode most calls never ask, so cards
-are rare there. Known rough spots: after a yes in the terminal the card of a
-long-running call stays until the call ends (answering it then does nothing),
-and any program running as you could write the answer file, as it could
-already type into the session's terminal.
-
-Notifications from the session hook (a session that finished or needs you,
-while its terminal isn't on screen) go through `agentic-shell notify` in this
-theme. While the panel is shown there is no popup at all, since the panel shows
-the card and the tab's state. Otherwise a permission request gets real buttons:
-Allow (only when the whole request fits on the card, 400 characters), Deny and
-Open; a question or a finished turn gets Open and Terminal. The notification
-closes by itself once the request is answered somewhere else or the session goes
-on. Sessions other than the main chat also leave a line in the main chat's inbox
-(queued without a wake, marked untrusted, because a session's text can quote
-anything it read). Threads never notify; they report to the main chat as before.
-In `root`, and whenever the shell doesn't answer, the hook's own notification
-shows as always.
+**Agentic parts** (theme `root-agentic` only, `services/Agentic.qml`): the
+agent item in the bar, the thread dots on the workspaces and the Claude mode of
+the launcher above. They exist only while the theme renders `agentic.json`; in
+every other theme `Agentic.enabled` is false. The agent panel this theme had
+(the main chat and its threads as tabs on the right edge, with cards to answer
+permission requests) was removed on 2026-11-29: the main chat is always open in
+a terminal, and everything is answered there. Notifications from the session
+hook are the same as in `root` (click: `dock show --focus`).
 
 The theme has its own lock screen, `agentic-lock`: a Quickshell config of its
 own (`quickshell/lock/`), run as a separate process like hyprlock, so that a
@@ -355,29 +301,17 @@ unlocks by itself after N seconds (default 90) for the first try. On the laptop
 idle.sh locks with `agentic-lock`, which uses hyprlock in every other theme; the
 PC keeps hyprlock for now.
 
-Next to the send button sits a microphone, push to talk like `SUPER+CTRL+D`: hold
-it while you speak and let go to send what was said straight to the main chat
-through the inbox, from whichever tab is open (`voice press`, `voice release`). A
-quick tap keeps it listening until the next tap, which is also what happens when
-Hyprland misses the key's release. It is filled while a recording runs (`voice
-status`), and the status line shows the words so far, about once a second: during
-a take `voice` runs a `whisper-server` on 127.0.0.1 with the model loaded and a
-15 s audio window (about 0.5 to 1.2 s per pass on this laptop, several cores busy
-while you speak), and writes `$XDG_RUNTIME_DIR/voice-live.json`. With the panel
-closed the words show in one notification that updates in place. What is sent is
-a fresh `whisper-cli` pass over the whole take, as before (1 to 4 s after release).
-Under the input box, a small row puts things to show Claude into the text where
-the cursor is (`agentic-shell grab`): Window hides the panel, takes a screenshot
-of the focused window into `~/.cache/agentic/shots` (the last 20 are kept),
-brings the panel back and inserts the file's path; Clipboard inserts its text,
-or the path of the image it holds. Nothing is sent until you press Enter.
+`SUPER+CTRL+D` talks to the main chat (`voice`): during a take `voice` runs a
+`whisper-server` on 127.0.0.1 with the model loaded and a 15 s audio window
+(about 0.5 to 1.2 s per pass on this laptop, several cores busy while you speak),
+and the words so far show in one notification that updates in place. What is
+sent is a fresh `whisper-cli` pass over the whole take (1 to 4 s after release).
 
 **IPC** (`qs ipc show` lists all): the scripts call `qs ipc call bar refresh
 <vault|touchpad|powerprofile|ai>` after a change; keybinds use `launcher toggle
 <mode>`, `bar popout <name>`, `osd brightness`; also `notifs dnd`, `caffeine
-toggle`, `homelab refresh` and, in `root-agentic`, `agentic open
-<main|home|thread>`, `toggle`, `hide`, `refresh`, `requests` (the hook's
-"look again") and `status` (`off`, `hidden` or `shown <tab>`).
+toggle`, `homelab refresh` and `agentic refresh` (the theme's enter hook) and
+`agentic status` (`on` or `off`).
 
 Every bar icon has a tooltip (what it is, what the clicks do).
 
@@ -555,14 +489,13 @@ There are three themes:
   highlighting. It is never used as a full-app theme.
 - **root-agentic**: root with the agent as part of the desktop. It has no
   palette of its own (`base = "root"`), so it looks exactly like root. It adds
-  one rendered file, `agentic.json`, which switches on the shell's agent panel
-  (see [Shell](#shell-quickshell)), and two hooks: `enter` hides the terminal
-  panel and tells the shell to look, `leave` gives every request that waits in
-  the panel back to its terminal and closes the agent panel. It starts
+  one rendered file, `agentic.json`, which switches on the shell's agentic parts
+  (see [Shell](#shell-quickshell)), and an `enter` hook that tells the shell to
+  look. It starts
   no units and adds no keybinds. `theme set root` is the way back at any time,
   and `agentic-shell leave-check` (run from root) switches there and back and
   compares what is running before and after: units, layers, keybinds, windows,
-  the shell's processes, and requests or hooks still waiting for the panel. The tag `pre-agentic-os` marks the repo before any
+  the shell's processes. The tag `pre-agentic-os` marks the repo before any
   of this.
 - **nekosec**: neon catgirl opsec. Purple-black (`#0b0710`), hot pink for
   everything that marks "this one", mint and lavender for the rest, and no blue
@@ -827,8 +760,7 @@ MIT — see [LICENSE](LICENSE).
 
 ## Main Claude chat and threads
 
-One Claude chat runs all the time in tmux window `main:1`, which new terminals attach to (in the
-`root-agentic` theme the shell's agent panel shows it too, see [Shell](#shell-quickshell)).
+One Claude chat runs all the time in tmux window `main:1`, which new terminals attach to.
 Work streams run as threads: named Claude sessions in their own tmux windows, started by the chat or by
 hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 
@@ -838,12 +770,9 @@ hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 | `dock show [--focus] [thread]` | switch your terminal on tmux `main` to a thread or the main chat (notification and bar clicks use `--focus`) |
 | `thread start/list/show/stop/resume/model/adopt` | threads (at most 5 run); `cr` reopens what a shutdown left open |
 | `thread send <name\|main> <text>` | type a message into a thread or the main chat and send it; refuses when that session is asking something or has a draft typed |
-| `agentic-shell feed/home/snapshot/leave-check` | what the agent panel reads, as JSON (a conversation, the brief and inbox), and the check that leaving `root-agentic` leaves nothing running |
-| `agentic-shell notify <session> <event> <title> <why> [pane]` | the session hook's notification in `root-agentic` (exit 1: not on, the hook notifies itself): inbox line, nothing while the panel is shown, else buttons that close once settled. `AGENTIC_BIN`/`AGENTIC_SCRIPTS` point it at stand-ins in tests |
+| `agentic-shell snapshot/leave-check` | what a theme could have started, and the check that leaving `root-agentic` leaves nothing running |
 | `agentic-lock [--trial [N]]` | the lock screen of `root-agentic`, with hyprlock as the fallback (see above); `--trial` unlocks by itself after N seconds. Its log: `~/.cache/agentic/lock.log` |
 | `agentic-shell workspaces` / `pin [<ws>] <thread>\|--clear` | which thread belongs to which workspace (JSON: a pin, else the folders of its windows' processes), and pinning one |
-| `agentic-shell grab window\|clipboard` | the panel's desk row: a screenshot of the focused window, or the clipboard, as text for the input box (JSON) |
-| `agentic-shell requests/answer/hold/release` | the panel's request cards: what waits (JSON), answer one (`answer <id> allow\|deny [json]`), the waiting side of the `PermissionRequest` hook, and dropping cards whose call ran or whose turn ended (`release --all`: every card, used when leaving the theme) |
 | `atlas [topic]` | a map of the machine (repos, deadlines, keybinds, tools, packages, services, sessions) |
 | `claude-usage report/calibrate/estimate` | Claude usage from the local transcripts, priced at API rates |
 | `run-logged <cmd>` | run a command as usual and keep a clean log for Claude to read |

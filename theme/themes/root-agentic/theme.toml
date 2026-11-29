@@ -2,7 +2,8 @@
 #
 # Everything about the look comes from root (base = "root"): palette, fonts, sizes, wallpaper
 # and every template. This theme only adds templates/agentic.json, which switches on the
-# shell's agent panel (services/Agentic.qml), and two hooks. `theme set root` is the way back.
+# shell's agentic parts (services/Agentic.qml: one agent item in the bar, thread dots on the
+# workspaces, the launcher's Claude mode), and an enter hook. `theme set root` is the way back.
 
 base = "root"
-description = "root plus the agent panel: main chat, threads, inbox and brief on the right edge"
+description = "root plus the agent in the bar: what needs you, thread dots on workspaces, a Claude launcher mode"

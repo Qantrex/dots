@@ -1,5 +1,5 @@
 #!/bin/sh
-# root-agentic enter (on `theme set root-agentic` and at login): the shell switches its agent panel on by
+# root-agentic enter (on `theme set root-agentic` and at login): the shell switches its agentic parts on by
 # itself when it reads the theme; this only makes sure it reads it again.
 qs ipc call agentic refresh >/dev/null 2>&1
 exit 0

@@ -7,7 +7,7 @@ import qs.components
 
 // The launcher (replaces wofi): apps, clipboard history, emoji, screenshot,
 // wallpaper, theme and power, one search field for all; in theme root-agentic also
-// a Claude mode (the typed line to the main chat or a thread, or a tab of the agent panel). Tab / Shift+Tab switch modes,
+// a Claude mode (the typed line to the main chat or a thread, or a session shown in my terminal). Tab / Shift+Tab switch modes,
 // arrows or Ctrl+J/K move, Enter runs, Esc closes. Apps are ranked by how
 // often they were started (~/.local/state/quickshell/.../launcher.json).
 PanelWindow {
@@ -152,7 +152,7 @@ PanelWindow {
     // in the other modes never does. A typed line: to the main chat through its inbox (typed in when it's
     // idle, queued while it's busy), to the main chat as a thread to start, or straight into a running
     // thread (`thread send`, which refuses while that thread has a question open or text typed). Below
-    // that, and alone with nothing typed: the agent panel's tabs, Enter opens one.
+    // that, and alone with nothing typed: the main chat and the threads, Enter shows one in my terminal.
     // AGENTIC_BIN: a folder with stand-ins for both, for tests.
     readonly property string agentBin: Quickshell.env("AGENTIC_BIN") || Host.home + "/.local/bin"
     readonly property string inboxBin: agentBin + "/inbox"
@@ -166,12 +166,10 @@ PanelWindow {
         const sendTo = (name, sub) => ({
             icon: "󰒊", title: "Send to " + name + (name === here ? " (this workspace)" : ""), subtitle: sub,
             run: () => Quickshell.execDetached(["sh", "-c",
-                '"$0" send "$1" "$2" || notify-send -a Claude "Not sent to $1" "It has a question open or text typed. Try the panel."',
+                '"$0" send "$1" "$2" || notify-send -a Claude "Not sent to $1" "It has a question open or text typed. Answer it in the terminal."',
                 win.threadBin, name, t])
         });
-        // The panel's tabs, plus threads at work the panel hasn't listed yet (it reads them when it opens).
-        const threadNames = Agentic.tabs.filter(n => n !== "home" && n !== "main")
-            .concat(ClaudeThreads.live.map(th => th.name).filter(n => Agentic.tabs.indexOf(n) < 0));
+        const threadNames = ClaudeThreads.live.map(th => th.name);
         if (here && threadNames.indexOf(here) < 0) threadNames.unshift(here);
 
         // "pin <thread>": this workspace belongs to that thread from now on, whatever its folders say.
@@ -179,7 +177,7 @@ PanelWindow {
             const rest = q.slice(3).trim();
             threadNames.filter(n => n !== here || !ClaudeWorkspaces.herePinned).filter(n => !rest || score(rest, n) > 0)
                 .forEach(n => out.push({ icon: "󰐃", title: "Pin workspace " + wsNo + " to " + n,
-                                         subtitle: "The panel key and this list open it first here",
+                                         subtitle: "This list shows it first here",
                                          run: () => ClaudeWorkspaces.pin(n) }));
             if (ClaudeWorkspaces.herePinned)
                 out.push({ icon: "󰤱", title: "Unpin workspace " + wsNo, subtitle: "Pinned to " + here + "; back to its folders",
@@ -194,12 +192,11 @@ PanelWindow {
             ClaudeThreads.live.filter(th => th.name !== here).forEach(th =>
                 out.push(sendTo(th.name, th.state + (th.detail ? " · " + th.detail.slice(0, 60) : ""))));
         }
-        const tabs = (here ? [here] : []).concat(["main"], threadNames.filter(n => n !== here), ["home"]);
-        tabs.filter(n => !q || score(q, n) > 0).forEach(n => {
-            const st = n === "home" ? "" : Agentic.stateOf(n);
-            out.push({ icon: n === "home" ? "󰋜" : (n === "main" ? "󰭹" : "󰒊"),
-                       title: "Open the panel: " + n + (n === here ? " (this workspace)" : ""),
-                       subtitle: st, run: () => Agentic.show(n) });
+        const shown = (here ? [here] : []).concat(["main"], threadNames.filter(n => n !== here));
+        shown.filter(n => !q || score(q, n) > 0).forEach(n => {
+            out.push({ icon: n === "main" ? "󰭹" : "󰒊",
+                       title: "Show in my terminal: " + n + (n === here ? " (this workspace)" : ""),
+                       subtitle: Agentic.stateOf(n), run: () => Agentic.show(n) });
         });
         return out;
     }

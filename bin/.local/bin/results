@@ -6,7 +6,7 @@
   results show <which>              print a card
   results open <which>              open a card in Obsidian and mark it read (no <which>: the Base)
   results read <which>... | --all   mark cards read          results unread <which>...   mark them unread
-  results count                     number of unread cards (the agent panel shows it)
+  results count                     number of unread cards
   results path <which>              the card's file
 
 <which>: the number from the last list (1 = first line of `results`, or of `results --all` for read cards),

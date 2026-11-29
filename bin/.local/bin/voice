@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Talk to the main Claude chat: hold SUPER+CTRL+D (or the panel's mic button) while you speak, or tap it
+# Talk to the main Claude chat: hold SUPER+CTRL+D while you speak, or tap it
 # once to start and once more to send. Speech recognition runs locally (whisper.cpp); while you speak the
-# words so far show in the agent panel, or in a notification when the panel is closed. The answer to a
+# words so far show in a notification. The answer to a
 # spoken question can be read out.
 #   voice press          key or button down: start listening (or send, when a tap left it listening)
 #   voice release        key or button up: send if it was held, keep listening if it was only tapped
@@ -9,9 +9,9 @@
 #   voice say <text>     read text out: the HTTP voice service first, local piper when it can't be reached
 #   voice reply <text>   used by the session hook: reads the main chat's answer when the question was spoken
 #   voice setup          what's missing
-#   voice status         "recording" while it listens, else "idle" (the agent panel's mic button)
-# While it listens, $XDG_RUNTIME_DIR/voice-live.json holds {"state": "listening"|"sending", "text"} for the
-# panel: partial text from a whisper-server on 127.0.0.1 that runs only during the recording.
+#   voice status         "recording" while it listens, else "idle"
+# While it listens, $XDG_RUNTIME_DIR/voice-live.json holds {"state": "listening"|"sending", "text"}:
+# partial text from a whisper-server on 127.0.0.1 that runs only during the recording.
 # Settings: ~/.config/agentic/voice.conf (shell syntax):
 #   WHISPER_MODEL=~/.local/share/whisper/ggml-base.bin    model file for whisper-cli
 #   TTS_URL=https://host:port/speak                       POST {"text","pacing"} -> audio/wav, bearer token
@@ -33,7 +33,6 @@ take_note() {
     local id; id=$(cat "$noteid" 2>/dev/null)
     id=$(notify-send -a Claude -t "${2:-0}" -p ${id:+-r "$id"} "Voice" "$1" 2>/dev/null) && echo "$id" > "$noteid"
 }
-panel_shown() { [[ $(qs ipc call agentic status 2>/dev/null) == shown* ]]; }
 recording() { [[ -f $pidf ]] && kill -0 "$(cat "$pidf")" 2>/dev/null; }
 # The piper speech tool (AUR piper-tts); a plain `piper` may be the mouse configuration tool, so check it.
 piper_bin() {
@@ -76,7 +75,7 @@ start() {
     pw-record --rate 16000 --channels 1 "$rec" >/dev/null 2>&1 &
     echo $! > "$pidf"
     printf '{"state": "listening", "text": ""}\n' > "$live"
-    panel_shown || take_note "Listening …"
+    take_note "Listening …"
     setsid -f "$0" _live </dev/null >/dev/null 2>&1
 }
 
@@ -110,7 +109,7 @@ release)
         finish
     else
         echo latched > "$modef"
-        panel_shown || take_note "Listening … tap again to send"
+        take_note "Listening … tap again to send"
     fi ;;
 talk)
     if recording; then finish; else start; echo latched > "$modef"; fi ;;
@@ -155,9 +154,6 @@ def ask(body):
            (f"\r\n--{k}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{k}--\r\n").encode()
     r = urllib.request.Request(f"http://127.0.0.1:{port}/inference", data=form, headers={"Content-Type": f"multipart/form-data; boundary={k}"})
     return json.loads(urllib.request.urlopen(r, timeout=10).read()).get("text", "").strip()
-def shown():
-    try: return subprocess.run(["qs", "ipc", "call", "agentic", "status"], capture_output=True, text=True, timeout=2).stdout.startswith("shown")
-    except Exception: return False
 last = ""
 while alive():
     time.sleep(0.4)
@@ -175,8 +171,7 @@ while alive():
         tmp = live + ".tmp"
         with open(tmp, "w") as f: json.dump({"state": "listening", "text": text}, f)
         os.replace(tmp, live)
-        if not shown():
-            subprocess.run([me, "_note", text], timeout=3)
+        subprocess.run([me, "_note", text], timeout=3)
 done()
 EOF
     ;;
