@@ -1391,5 +1391,92 @@ class ResultCardTest(unittest.TestCase):
         self.assertEqual(json.loads(self.results("--json"))[0]["thread"], "demo")
 
 
+def usage(sec, rid, text="ok", advisor=False):
+    """An assistant entry with token usage (priced by claude-usage), optionally with one advisor call."""
+    u = {"input_tokens": 1000, "output_tokens": 1000}
+    if advisor:
+        u["iterations"] = [{"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 5000,
+                            "output_tokens": 200}]
+    return {"type": "assistant", "timestamp": iso(sec), "requestId": rid,
+            "message": {"id": rid, "model": "claude-opus-5-5", "usage": u, "content": [{"type": "text", "text": text}]}}
+
+
+class WeekTest(unittest.TestCase):
+    """thread week: per thread its cost, stops, the owner's own prompts and the main chat's relays."""
+
+    def setUp(self):
+        self.e = Env()
+        main = os.path.join(self.e.dir, "data", "agentic", "main")
+        self.main_dir = os.path.join(self.e.dir, ".claude", "projects", re.sub(r"[/.]", "-", main))
+        os.makedirs(self.main_dir)
+
+    def tearDown(self):
+        self.e.close()
+
+    def main_transcript(self, session, entries):
+        with open(os.path.join(self.main_dir, session + ".jsonl"), "w") as f:
+            for x in entries:
+                f.write(json.dumps(x) + "\n")
+
+    def week(self, *extra):
+        return json.loads(self.e.run("week", "--since", "2026-01-05", "--until", "2026-01-06", "--json", *extra))
+
+    def test_owner_relay_brief_and_code_are_told_apart(self):
+        self.e.state("demo", "s1")
+        self.main_transcript("m1", [
+            prompt(0, "build the demo please"),
+            bash(10, "t1", "thread send demo \"Owner, word for word: make it red\""), result(11, "t1", ""),
+            prompt(100, "[inbox, from code] Mon 11:00 [needs] thread: 'demo': needs: look at it"),
+            prompt(200, "progress"),
+            usage(201, "m-r1"),
+        ])
+        self.e.transcript("s1", [
+            prompt(5, "Goal: build the demo. (You are thread 'demo', started by the main chat.)"),
+            usage(6, "r1", advisor=True),
+            prompt(20, "Owner, word for word: make it red"), usage(25, "r2"),
+            prompt(300, "also make it blue"), usage(310, "r3"),
+            prompt(400, "[Request interrupted by user]"),
+            prompt(401, "no, green"), usage(410, "r4"),
+            prompt(420, "Answers from the owner: yes"), usage(430, "r5"),
+        ])
+        self.e.events([
+            {"thread": "demo", "session": "s1", "event": "start", "ts": 0},
+            {"thread": "demo", "session": "s1", "event": "stop", "label": "needs", "ts": 50},
+            {"thread": "demo", "session": "s1", "event": "stop", "label": "paused 1/2", "ts": 450},
+            {"thread": "demo", "session": "s1", "event": "stop", "label": "done", "ts": 500},
+        ])
+        w = self.week()
+        r = {t["thread"]: t for t in w["threads"]}["demo"]
+        self.assertEqual(r["owner"], 2)                       # blue and green; not the brief, relay or answers
+        self.assertEqual(r["relays"], 1)
+        self.assertEqual(r["stops"], {"needs": 1, "paused": 1, "done": 1})
+        self.assertEqual(r["advisor_calls"], 1)
+        self.assertEqual(r["sessions"], 1)
+        self.assertFalse(r["logged"])                         # no effort in the events: the default then
+        self.assertGreater(r["dollars"], 0)
+        self.assertEqual(w["main"]["owner"], 2)               # the ask and "progress", not the inbox line
+        self.assertEqual(w["main"]["inbox_lines"], {"needs": 1})
+        self.assertEqual(w["main"]["relays_out"], 1)
+        self.assertEqual(w["total"]["advisor_calls"], 1)
+        self.assertIn("demo", self.e.run("week", "--since", "2026-01-05", "--until", "2026-01-06"))
+
+    def test_window_and_private_threads(self):
+        with open(os.path.join(self.e.threads, "quiet.md"), "w") as f:
+            f.write("---\nname: quiet\nfolder: /tmp\nmodel: opus\nstatus: running\nreport: none\n"
+                    "session: s2\n---\n\n## Goal\nx\n")
+        self.e.transcript("s2", [prompt(10, "secret words of a silent thread"), usage(20, "q1"),
+                                 prompt(200000, "a later day"), usage(200010, "q2")])
+        w = self.week()
+        r = {t["thread"]: t for t in w["threads"]}["quiet"]
+        self.assertTrue(r["private"])
+        self.assertEqual(r["owner"], 1)                       # only the prompt inside the window
+        cache = os.path.join(self.e.dir, "cache", "agentic", "week")
+        words = "".join(open(os.path.join(cache, f)).read() for f in os.listdir(cache))
+        self.assertNotIn("secret", words)                     # a silent thread's words are never kept
+        again = self.week()                                   # from the cache: the same numbers
+        self.assertEqual({t["thread"]: t["dollars"] for t in again["threads"]},
+                         {t["thread"]: t["dollars"] for t in w["threads"]})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

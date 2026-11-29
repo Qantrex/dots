@@ -110,6 +110,15 @@
                                              From ~/.local/share/agentic/durations.jsonl (one line per start,
                                              resume, step, stop, end, model change) and the transcripts.
                                              --backfill [--dry-run]: once, from older transcripts
+  thread week [--days N | --since DATE] [--until DATE] [--json]
+                                             one row per thread active in the window (default the last 7
+                                             days): model, effort, advisor, sessions, share of a weekly limit
+                                             (claude-usage), working and wall time, stops by label, prompts the
+                                             owner typed in it, messages the main chat sent it, advisor calls;
+                                             totals per area, the main chat (owner prompts, inbox lines,
+                                             compactions) and overall. Transcripts are read once and cached in
+                                             ~/.cache/agentic/week until they change; silent and security
+                                             threads are counted, never quoted or cached as text
   thread archive <name>...                   finished thread off the lists; state and transcript stay, and
                                              `thread resume`/`thread show` still work
   thread rm <name>                           forget a thread (the transcript stays, but nothing points to it)
@@ -2696,6 +2705,408 @@ def cmd_durations(args):
                       f"{dur(s['wall']):>8}  {s['next'][:70]}")
 
 
+# ---- thread week and thread consult: the threads of a week in numbers, and the data for a workflow consult ---
+# One pass per transcript, cached until the file changes (~/.cache/agentic/week/), feeds both: requests priced by
+# claude-usage (its prices and its calibration to the meter, so every tool shows the same numbers), advisor
+# calls, the messages that started turns with the answer that followed, compactions, and who sent what to whom
+# (`thread send`, SendMessage) and which `thread` subcommands a session ran.
+
+WEEK_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agentic", "week")
+CONSULT = os.path.join(DATA, "consult")
+PROJECTS_DIR = os.path.join(HOME, ".claude", "projects")
+MAIN_DIR = os.path.join(DATA, "main")
+SCAN_VERSION = 1
+# Messages typed by code, not by the owner: inbox lines, answer rounds, a profile's start task, slash commands
+# and other tags, interrupts, and the protocol block of a thread's brief.
+CODE_LINES = ("[inbox", "Answers from the owner", "First: ", "<", "/", "[Request interrupted", "Another Claude session",
+              "Caveat:")
+SEND_RE = re.compile(r"(?:^|[;&|(\s])thread\s+send\s+(?:--now\s+)?['\"]?([\w.-]+)['\"]?\s+(.*)", re.S)
+HEREDOC_RE = re.compile(r"^[\"']?\$\(\s*cat\s+<<-?\s*['\"]?\w+['\"]?[^\n]*\n")
+SUB_RE = re.compile(r"(?:^|[;&|(`]|&&|\s)thread\s+([a-z][a-z-]*)\b")
+
+
+def project_dir(folder):
+    """Claude Code's transcript folder for a working folder: every / and . becomes -."""
+    return os.path.join(PROJECTS_DIR, re.sub(r"[/.]", "-", folder))
+
+
+def msg_key(text):
+    """A message compared by its letters and digits only: the same text typed, sent or quoted in a shell."""
+    return re.sub(r"[^a-z0-9]", "", str(text).lower())[:40]
+
+
+def keys_match(a, b):
+    n = min(len(a), len(b))
+    return a == b if n < 12 else a[:n] == b[:n]
+
+
+def tool_brief(b):
+    i = b.get("input") or {}
+    n = b.get("name", "")
+    if n == "Bash":
+        return "$ " + " ".join(str(i.get("command", "")).split())[:140]
+    if n == "SendMessage":
+        return f"SendMessage to {i.get('to', '')}: " + " ".join(str(i.get("message", "")).split())[:120]
+    if n == "AskUserQuestion":
+        return "AskUserQuestion: " + "; ".join(str(q.get("question", ""))[:80] for q in (i.get("questions") or [])
+                                               if isinstance(q, dict))
+    return n
+
+
+def scan(tpath, text=True, full=True):
+    """One transcript for `thread week` and `thread consult`, cached until it changes. reqs: [time, model family,
+    dollars] per API request, an advisor call its own row (family "<model> (advisor)"); gaps: working time as
+    activity() gives it; prompts: the messages that started or joined a turn from outside, each {t, src (typed,
+    queued, peer), from (a peer's name), code (typed by code), text, int (an interrupt came just before), reply
+    (the first answer text), acts (its first tool calls)}; sends: [time, target, key, how] for `thread send` and
+    SendMessage; subs: [time, subcommand] for every `thread` command run; compact: compaction times.
+    text=False keeps no words (silent and security threads); full=False (agents' transcripts) only reqs."""
+    try:
+        st = os.stat(tpath)
+    except OSError:
+        return {"reqs": [], "gaps": [], "prompts": [], "sends": [], "subs": [], "compact": []}
+    cf = os.path.join(WEEK_CACHE, hashlib.sha1(f"{tpath}|{text}|{full}".encode()).hexdigest()[:20] + ".json")
+    try:
+        c = json.load(open(cf, encoding="utf-8"))
+        if c.get("v") == SCAN_VERSION and c.get("size") == st.st_size and c.get("mtime") == st.st_mtime:
+            return c["data"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    cu = usage_module()
+    reqs = [[round(r[0], 1), r[1], round(r[2], 5)] for r in cu.load(0, [tpath])] if cu else []
+    out = {"reqs": reqs, "gaps": [], "prompts": [], "sends": [], "subs": [], "compact": []}
+    if full:
+        out["gaps"] = [[round(e, 1), round(g, 1)] for e, g in activity(tpath)[0]]
+        cur, interrupted = None, False
+        with open(tpath, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                # Tool results are most of a transcript and never needed here: skipped before parsing.
+                if '"timestamp"' not in line or ('"tool_use_id"' in line and '"assistant"' not in line):
+                    continue
+                if not ('"user"' in line or '"assistant"' in line or '"compact_boundary"' in line):
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                t = iso_ts(e.get("timestamp") or "")
+                typ = e.get("type")
+                if t is None:
+                    continue
+                if typ == "system" and e.get("subtype") == "compact_boundary":
+                    out["compact"].append(round(t, 1))
+                elif typ == "assistant":
+                    for b in (e.get("message") or {}).get("content") or []:
+                        if not isinstance(b, dict):
+                            continue
+                        if b.get("type") == "text" and cur is not None and not cur.get("reply") and text:
+                            cur["reply"] = " ".join(str(b.get("text", "")).split())[:400]
+                        elif b.get("type") == "tool_use":
+                            if cur is not None and len(cur.setdefault("acts", [])) < 4 and text:
+                                cur["acts"].append(tool_brief(b))
+                            i = b.get("input") or {}
+                            if b.get("name") == "Bash":
+                                cmd = str(i.get("command", ""))
+                                out["subs"] += [[round(t, 1), m.group(1)] for m in SUB_RE.finditer(cmd)]
+                                out["sends"] += [[round(t, 1), tgt, msg_key(HEREDOC_RE.sub("", body.lstrip())), "send"]
+                                                 for tgt, body in ((m.group(1), m.group(2)) for m in SEND_RE.finditer(cmd))]
+                            elif b.get("name") == "SendMessage":
+                                out["sends"].append([round(t, 1), str(i.get("to", "")), msg_key(i.get("message", "")),
+                                                     "sm"])
+                elif typ == "user":
+                    c = (e.get("message") or {}).get("content")
+                    origin = e.get("origin") or {}
+                    if e.get("isCompactSummary") or origin.get("kind") == "task-notification":
+                        continue
+                    if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+                        continue
+                    peer = peer_message(e)
+                    if e.get("isMeta") and not peer:
+                        continue
+                    txt = str(origin.get("body") or "") if peer else entry_text(c)
+                    if txt.lstrip().startswith("[Request interrupted"):
+                        interrupted = True
+                        continue
+                    if is_notification(txt):
+                        continue
+                    code = not peer and txt.lstrip().startswith(CODE_LINES) or "(You are thread '" in txt
+                    p = {"t": round(t, 1), "src": "peer" if peer else (e.get("promptSource") or "typed"),
+                         "code": bool(code), "int": interrupted}
+                    if peer:
+                        p["from"] = origin.get("name") or ""
+                    if text:
+                        p["text"] = txt.strip()[:3000]
+                        p["key"] = msg_key(txt)
+                    out["prompts"].append(p)
+                    cur, interrupted = p, False
+    try:
+        os.makedirs(WEEK_CACHE, exist_ok=True)
+        with open(cf + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"v": SCAN_VERSION, "size": st.st_size, "mtime": st.st_mtime, "data": out}, f)
+        os.replace(cf + ".tmp", cf)
+    except OSError:
+        pass
+    return out
+
+
+def private(fm):
+    """A thread whose words stay out of every count and pack: silent threads and the security threads (their
+    transcripts are not opened, only their usage counted)."""
+    fm = fm or {}
+    return silent(fm) or "cyber" in (fm.get("profile") or "") or fm.get("name", "").startswith("cyber")
+
+
+def session_threads():
+    """session id -> thread name, from the events and the state files."""
+    m = {}
+    for e in load_events():
+        if e.get("session"):
+            m[e["session"]] = e["thread"]
+    for t in all_threads(archived=True):
+        if t.get("session"):
+            m.setdefault(t["session"], t["name"])
+    return m
+
+
+def settings_advisor():
+    try:
+        return json.load(open(os.path.join(HOME, ".claude/settings.json"))).get("advisorModel") or "off"
+    except (OSError, ValueError, AttributeError):
+        return "?"
+
+
+def classify(prompts, target, sends, brief_first=False):
+    """Who wrote each prompt of a session: "owner", "relay" (a `thread send` or SendMessage from another session,
+    matched by its words and time), "code" or "brief" (the start message). sends: {target: [[t, key, how, sender,
+    used]]}, shared by all sessions, so one send matches one prompt only."""
+    out, first = [], brief_first
+    for p in prompts:
+        if p["src"] == "peer":
+            out.append("relay")
+            continue
+        if p.get("code"):
+            out.append("code")
+            continue
+        if first:
+            first = False
+            out.append("brief")
+            continue
+        who = "owner"
+        if "key" in p:
+            for s in sends.get(target, []):
+                if not s[4] and p["t"] - 6 * 3600 <= s[0] <= p["t"] + 120 and keys_match(s[1], p["key"]) \
+                        and (len(s[1]) >= 12 or abs(p["t"] - s[0]) < 600):
+                    s[4], who = True, "relay"
+                    break
+        out.append(who)
+    return out
+
+
+def in_win(t, since, until):
+    return since <= t <= until
+
+
+def week_data(since, until=None):
+    """The numbers behind `thread week` (and the consult pack): per thread, per area, the main chat, the rest."""
+    until = until or time.time()
+    smap = session_threads()
+    fms = {t["name"]: t for t in all_threads(archived=True)}
+    main_proj = os.path.realpath(project_dir(MAIN_DIR))
+    cu = usage_module()
+    try:
+        ppp = cu.per_percent() if cu else None
+    except Exception:
+        ppp = None
+    sessions = {}
+    for f in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl")):
+        try:
+            if os.path.getmtime(f) < since:
+                continue
+        except OSError:
+            continue
+        sid = os.path.basename(f)[:-6]
+        th = smap.get(sid)
+        top = scan(f, text=not (th and private(fms.get(th, {"name": th}))))
+        agents = [scan(a, full=False) for a in glob.glob(os.path.join(f[:-6], "**", "*.jsonl"), recursive=True)
+                  if os.path.getmtime(a) >= since]
+        reqs = [r for s in [top] + agents for r in s["reqs"] if in_win(r[0], since, until)]
+        sessions[sid] = {"sid": sid, "path": f, "thread": th, "main": os.path.realpath(os.path.dirname(f)) == main_proj,
+                         "scan": top, "reqs": reqs}
+    # Every send in the window and the day before, by target ("main-chat" is the main chat, like "main").
+    sends = {}
+    for s in sessions.values():
+        for t, tgt, key, how in s["scan"]["sends"]:
+            if since - 86400 <= t <= until:
+                tgt = "main" if tgt in ("main", "main-chat") else tgt
+                sends.setdefault(tgt, []).append([t, key, how, "main" if s["main"] else (s["thread"] or s["sid"][:8]),
+                                                  False])
+    started = {e["session"] for e in load_events() if e.get("event") == "start"}
+    for s in sessions.values():
+        tgt = "main" if s["main"] else s["thread"]
+        s["who"] = classify(s["scan"]["prompts"], tgt, sends, brief_first=s["sid"] in started) if tgt else \
+            ["owner" if not p.get("code") and p["src"] != "peer" else "code" for p in s["scan"]["prompts"]]
+        s["dollars"] = sum(r[2] for r in s["reqs"])
+        s["advisor"] = sum(1 for r in s["reqs"] if r[1].endswith("(advisor)"))
+        s["advisor_dollars"] = sum(r[2] for r in s["reqs"] if r[1].endswith("(advisor)"))
+        s["work"] = sum(min(g, e - since) for e, g in s["scan"]["gaps"] if since < e <= until)
+        ts = [r[0] for r in s["reqs"]]
+        s["first"], s["last"] = (min(ts), max(ts)) if ts else (None, None)
+        s["owner"] = sum(1 for p, w in zip(s["scan"]["prompts"], s["who"]) if w == "owner" and in_win(p["t"], since, until))
+        s["compact"] = sum(1 for t in s["scan"]["compact"] if in_win(t, since, until))
+    events = [e for e in load_events() if in_win(e["ts"], since, until)]
+    adv_default = settings_advisor()
+    pct = (lambda d: d / ppp) if ppp else (lambda d: None)
+    rows = []
+    for name in sorted({s["thread"] for s in sessions.values() if s["thread"] and not s["main"]}
+                       | {e["thread"] for e in events}):
+        ss = [s for s in sessions.values() if s["thread"] == name and not s["main"]]
+        evs = [e for e in events if e["thread"] == name]
+        if not any(s["reqs"] for s in ss) and not any(e.get("event") in ("start", "resume", "stop", "step") for e in evs):
+            continue
+        fm = fms.get(name, {})
+        stops = {}
+        for e in evs:
+            if e.get("event") == "stop":
+                lab = str(e.get("label", "?")).split()[0]
+                stops[lab] = stops.get(lab, 0) + 1
+        set_ev = [e for e in evs if e.get("effort")]
+        model = next((e.get("model") for e in reversed(evs) if e.get("model")), fm.get("model", ""))
+        if set_ev:
+            effort, adv, logged = set_ev[-1]["effort"], set_ev[-1].get("advisor") or "settings", True
+        elif fm.get("effort"):
+            effort, adv, logged = fm["effort"], fm.get("advisor") or "settings", True
+        else:
+            effort, adv, logged = "high", "settings", False      # before 2026-11-29 every thread ran high
+        adv = adv_default if adv == "settings" else adv
+        firsts = [s["first"] for s in ss if s["first"]]
+        lasts = [s["last"] for s in ss if s["last"]]
+        relays = sum(1 for x in sends.get(name, []) if x[3] == "main" and in_win(x[0], since, until))
+        d = sum(s["dollars"] for s in ss)
+        rows.append({"thread": name, "area": area_of(fm.get("folder", "")) if fm.get("folder") else "?",
+                     "model": model, "effort": effort, "advisor": adv, "logged": logged,
+                     "private": private(fm or {"name": name}),
+                     "sessions": sum(1 for s in ss if s["reqs"]), "dollars": round(d, 2), "week_percent": pct(d),
+                     "work": sum(s["work"] for s in ss),
+                     "wall": (max(lasts) - min(firsts)) if firsts else 0, "stops": stops,
+                     "owner": sum(s["owner"] for s in ss), "relays": relays,
+                     "advisor_calls": sum(s["advisor"] for s in ss),
+                     "advisor_dollars": round(sum(s["advisor_dollars"] for s in ss), 2),
+                     "compactions": sum(s["compact"] for s in ss),
+                     "transcripts": [s["path"] for s in ss if s["reqs"]]})
+    mains = [s for s in sessions.values() if s["main"]]
+    md = sum(s["dollars"] for s in mains)
+    wakes = {}
+    for s in mains:
+        for p in s["scan"]["prompts"]:
+            if in_win(p["t"], since, until) and str(p.get("text", "")).startswith("[inbox"):
+                m = re.search(r"\[(\w+)(?: [\d/]+)?\]", p["text"][18:])
+                wakes[m.group(1) if m else "?"] = wakes.get(m.group(1) if m else "?", 0) + 1
+    main = {"sessions": sum(1 for s in mains if s["reqs"]), "dollars": round(md, 2), "week_percent": pct(md),
+            "owner": sum(s["owner"] for s in mains), "compactions": sum(s["compact"] for s in mains),
+            "inbox_lines": wakes, "work": sum(s["work"] for s in mains),
+            "advisor_calls": sum(s["advisor"] for s in mains),
+            "relays_out": sum(1 for v in sends.values() for x in v if x[3] == "main" and in_win(x[0], since, until)),
+            "transcripts": [s["path"] for s in mains if s["reqs"]]}
+    rest = [s for s in sessions.values() if not s["main"] and not s["thread"] and s["reqs"]]
+    od = sum(s["dollars"] for s in rest)
+    other = {"sessions": len(rest), "dollars": round(od, 2), "week_percent": pct(od)}
+    areas = {}
+    for r in rows:
+        a = areas.setdefault(r["area"], {"area": r["area"], "threads": 0, "dollars": 0.0, "work": 0, "owner": 0,
+                                         "relays": 0, "advisor_calls": 0, "advisor_dollars": 0.0, "stops": {}})
+        a["threads"] += 1
+        for k in ("dollars", "work", "owner", "relays", "advisor_calls", "advisor_dollars"):
+            a[k] += r[k]
+        for k, v in r["stops"].items():
+            a["stops"][k] = a["stops"].get(k, 0) + v
+    for a in areas.values():
+        a["dollars"] = round(a["dollars"], 2)
+        a["week_percent"] = pct(a["dollars"])
+    td = sum(r["dollars"] for r in rows)
+    total = {"threads": len(rows), "dollars": round(td + md + od, 2), "week_percent": pct(td + md + od),
+             "threads_percent": pct(td), "owner_in_threads": sum(r["owner"] for r in rows),
+             "relays": sum(r["relays"] for r in rows), "advisor_calls": sum(r["advisor_calls"] for r in rows)
+             + main["advisor_calls"], "advisor_percent": pct(sum(s["advisor_dollars"] for s in sessions.values())),
+             "stops": {k: sum(r["stops"].get(k, 0) for r in rows) for k in {k for r in rows for k in r["stops"]}}}
+    return {"since": since, "until": until, "per_percent": ppp, "threads": rows,
+            "areas": sorted(areas.values(), key=lambda a: -a["dollars"]), "main": main, "other": other,
+            "total": total, "_sessions": sessions, "_sends": sends}
+
+
+def parse_when(s):
+    """A date or time from the command line: YYYY-MM-DD, YYYY-MM-DD HH:MM, or an ISO time."""
+    try:
+        return datetime.fromisoformat(s.replace("T", " ")).timestamp()
+    except ValueError:
+        sys.exit(f"Not a date: {s} (YYYY-MM-DD or 'YYYY-MM-DD HH:MM')")
+
+
+def fmt_pct(x):
+    return "?" if x is None else f"{x:.1f}"
+
+
+def fmt_stops(st):
+    order = ["done", "needs", "questions", "paused", "idle"]
+    return " ".join(f"{k[0] if k in order else k}{st[k]}" for k in order + sorted(set(st) - set(order)) if st.get(k))
+
+
+def print_week(w):
+    days = (w["until"] - w["since"]) / 86400
+    rate = f"${w['per_percent']:.2f} per 1 %" if w["per_percent"] else "no calibration"
+    print(f"Threads from {datetime.fromtimestamp(w['since']):%a %m-%d %H:%M} to "
+          f"{datetime.fromtimestamp(w['until']):%a %m-%d %H:%M} ({days:.1f} days). %wk: share of a weekly limit "
+          f"(claude-usage, {rate}); work: time the session was working; wall: first to last request.")
+    print("stops: d done, n needs, q questions, p paused, i idle; owner: prompts the owner typed in the thread; "
+          "relay: messages the main chat sent it; adv: advisor calls. * effort and advisor not logged (the default then).\n")
+    head = (f"{'thread':26} {'area':16} {'model':8} {'effort':7} {'adv':6} {'ses':>3} {'%wk':>5} {'work':>8} "
+            f"{'wall':>8} {'stops':16} {'owner':>5} {'relay':>5} {'adv':>4}")
+    print(head)
+    for r in sorted(w["threads"], key=lambda r: (r["area"], -(r["dollars"]))):
+        star = "" if r["logged"] else "*"
+        print(f"{r['thread'][:26]:26} {r['area'][:16]:16} {r['model'].replace('claude-', '')[:8]:8} {(r['effort'] + star)[:7]:7} "
+              f"{(r['advisor'] + star)[:6]:6} {r['sessions']:>3} {fmt_pct(r['week_percent']):>5} {dur(r['work']):>8} "
+              f"{dur(r['wall']):>8} {fmt_stops(r['stops'])[:16]:16} "
+              + (f"{'-':>5}" if r["private"] else f"{r['owner']:>5}") + f" {r['relays']:>5} {r['advisor_calls']:>4}")
+    print(f"\nPer area\n{'area':26} {'threads':>7} {'%wk':>6} {'work':>8} {'stops':18} {'owner':>5} {'relay':>5} {'adv':>4}")
+    for a in w["areas"]:
+        print(f"{a['area'][:26]:26} {a['threads']:>7} {fmt_pct(a['week_percent']):>6} {dur(a['work']):>8} "
+              f"{fmt_stops(a['stops'])[:18]:18} {a['owner']:>5} {a['relays']:>5} {a['advisor_calls']:>4}")
+    m, o, t = w["main"], w["other"], w["total"]
+    lines = ", ".join(f"{k} {v}" for k, v in sorted(m["inbox_lines"].items(), key=lambda kv: -kv[1]))
+    print(f"\nMain chat: {fmt_pct(m['week_percent'])} % in {m['sessions']} session(s), {m['owner']} owner prompts, "
+          f"{m['relays_out']} messages to threads, {m['compactions']} compactions, "
+          f"{sum(m['inbox_lines'].values())} inbox lines" + (f" ({lines})" if lines else "") + ".")
+    print(f"Other sessions (not a thread, not the main chat): {fmt_pct(o['week_percent'])} % in {o['sessions']}.")
+    print(f"Total: {fmt_pct(t['week_percent'])} % of a week, threads {fmt_pct(t['threads_percent'])} % in "
+          f"{t['threads']} threads, {t['advisor_calls']} advisor calls ({fmt_pct(t['advisor_percent'])} %), "
+          f"stops {fmt_stops(t['stops'])}.")
+
+
+def week_window(args, default_days=7):
+    days = default_days
+    if "--days" in args:
+        try:
+            days = float(args[args.index("--days") + 1])
+        except (IndexError, ValueError):
+            sys.exit("thread week [--days N | --since DATE] [--json]")
+    until = parse_when(args[args.index("--until") + 1]) if "--until" in args else time.time()
+    since = parse_when(args[args.index("--since") + 1]) if "--since" in args else until - days * 86400
+    return since, until
+
+
+def week_json(w):
+    return {k: v for k, v in w.items() if not k.startswith("_")}
+
+
+def cmd_week(args):
+    since, until = week_window(args)
+    w = week_data(since, until)
+    if "--json" in args:
+        print(json.dumps(week_json(w), ensure_ascii=False, default=str))
+    else:
+        print_week(w)
+
+
 def main():
     a = sys.argv[1:]
     if not a or a[0] in ("-h", "--help", "help"):
@@ -2756,6 +3167,8 @@ def main():
         cmd_watch(rest)
     elif cmd == "durations":
         cmd_durations(rest)
+    elif cmd == "week":
+        cmd_week(rest)
     elif cmd == "archive":
         if not rest:
             sys.exit("thread archive <name>...")
