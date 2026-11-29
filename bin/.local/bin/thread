@@ -1494,40 +1494,68 @@ def peer_message(e):
     return e.get("type") == "user" and (e.get("origin") or {}).get("kind") == "peer"
 
 
+PEER_HEAD = re.compile(r'^\s*<cross-session-message from="([^"]*)" from-name="([^"]*)"')
+
+
 def last_turn(tpath):
     """(sent, handoff) of the thread's last turn, since the last real prompt or delivered message. sent: it sent
     SendMessage to main-chat. handoff: another thread's SendMessage started it (not main-chat's, not one without a
-    sender name), the thread sent a SendMessage back to that thread and did not run `thread needs`: work passed
-    between threads that the sender hears about itself."""
+    sender name), the thread sent a SendMessage back to that thread, nobody else wrote to it during the turn (a
+    typed line, main-chat or a third session) and it did not run `thread needs`: work passed between threads that
+    the sender hears about itself. A reply names its target by name or, as sessions are told to, by the uds:
+    address in the message's from=, so both count; the addresses come from the messages in the transcript."""
     try:
         with open(tpath, encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()[-400:]
+            lines = f.readlines()
     except OSError:
         return False, False
-    sent, peer, replied, needs = False, "", False, False
-    for line in lines:
+    turn, addr = [], {}                 # the parsed tail, and every sender address seen: uds:... -> its name
+    for k, line in enumerate(lines):
+        if k < len(lines) - 400 and "cross-session-message from=" not in line:
+            continue
         try:
             e = json.loads(line)
         except ValueError:
             continue
+        o = e.get("origin") or {}
+        if peer_message(e) and o.get("from") and o.get("name"):
+            addr[str(o["from"])] = str(o["name"])
+        a = e.get("attachment") or {}
+        m = PEER_HEAD.match(str(a.get("prompt") or "")) if a.get("type") == "queued_command" else None
+        if m and m.group(2):
+            addr[m.group(1)] = m.group(2)
+        if k >= len(lines) - 400:
+            turn.append(e)
+
+    def target(to):                     # "main-chat", "x [3fa9c1]" or "uds:/run/...": the session's name
+        to = str(to).split(" [")[0]
+        return addr.get(to, to)
+
+    sent, peer, replied, other, needs = False, "", False, False, False
+    for e in turn:
         if e.get("type") == "user" and (not e.get("isMeta") or peer_message(e)) and "toolUseResult" not in e:
             c = (e.get("message") or {}).get("content")
             if isinstance(c, str) or (isinstance(c, list) and not any(b.get("type") == "tool_result" for b in c)):
-                sent, replied, needs = False, False, False
+                sent, replied, other, needs = False, False, False, False
                 peer = str((e.get("origin") or {}).get("name") or "") if peer_message(e) else ""
+        elif e.get("type") == "attachment" and (e.get("attachment") or {}).get("type") == "queued_command":
+            text = str(e["attachment"].get("prompt") or "")
+            if not is_notification(text):
+                m = PEER_HEAD.match(text)
+                if not (m and peer and m.group(2) == peer):
+                    other = True        # a typed line, main-chat or a third session spoke during the turn
         elif e.get("type") == "assistant":
             for b in (e.get("message") or {}).get("content") or []:
                 if b.get("type") != "tool_use":
                     continue
                 inp = b.get("input") or {}
-                to = str(inp.get("to", ""))
-                if b.get("name") == "SendMessage" and to.startswith("main-chat"):
-                    sent = True
-                if b.get("name") == "SendMessage" and peer and to.split(" [")[0] == peer:
-                    replied = True
+                if b.get("name") == "SendMessage":
+                    who = target(inp.get("to", ""))
+                    sent = sent or who.startswith("main-chat")
+                    replied = replied or (bool(peer) and who == peer)
                 if b.get("name") == "Bash" and "thread needs" in str(inp.get("command", "")):
                     needs = True
-    return sent, bool(peer) and not peer.startswith("main-chat") and replied and not needs
+    return sent, bool(peer) and not peer.startswith("main-chat") and replied and not other and not needs
 
 
 def stop_label(name, fm):

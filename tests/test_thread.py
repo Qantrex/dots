@@ -170,6 +170,30 @@ class LogTest(unittest.TestCase):
         self.assertEqual(sig([peer(5, "main-chat"), reply(7, "main-chat"), answer(8)]), "paused\t1/3\tsent\n")
         self.assertEqual(sig([peer(5, ""), reply(7, "?"), answer(8)]), "paused\t1/3\t\n")
         self.assertEqual(sig([peer(0, "other-thread"), reply(1), prompt(5), answer(8)]), "paused\t1/3\t\n")
+        # Sessions reply to the uds: address in from=, which the transcript maps to the sender's name.
+        def peer_at(sec, who, addr):
+            e = peer(sec, who)
+            e["origin"]["from"] = addr
+            return e
+        def queued(sec, text):
+            return {"type": "attachment", "timestamp": iso(sec),
+                    "attachment": {"type": "queued_command", "prompt": text}}
+        msg = lambda addr, who: f'<cross-session-message from="{addr}" from-name="{who}">x</cross-session-message>'
+        A, M = "uds:/run/user/1000/cc-socks/11.sock", "uds:/run/user/1000/cc-socks/22.sock"
+        main_before = [peer_at(0, "main-chat", M), answer(1)]
+        self.assertEqual(sig([peer_at(5, "other-thread", A), reply(7, A), answer(8)]), "paused\t1/3\tpeer\n")
+        self.assertEqual(sig(main_before + [prompt(3), reply(4, M), answer(5)]), "paused\t1/3\tsent\n")
+        self.assertEqual(sig([queued(3, msg(M, "main-chat")), prompt(4), reply(5, M), answer(6)]),
+                         "paused\t1/3\tsent\n")                              # address learnt from a queued one
+        # Anyone else speaking during the turn (main-chat, a typed line, a third session) keeps the stop loud;
+        # more from the same sender and background notifications don't.
+        start = [peer_at(5, "other-thread", A)]
+        self.assertEqual(sig(start + [queued(6, msg(M, "main-chat")), reply(7, A), answer(8)]), "paused\t1/3\t\n")
+        self.assertEqual(sig(start + [queued(6, "Answers from the owner: yes"), reply(7, A), answer(8)]),
+                         "paused\t1/3\t\n")
+        self.assertEqual(sig(start + [queued(6, msg("uds:x", "third")), reply(7, A), answer(8)]), "paused\t1/3\t\n")
+        self.assertEqual(sig(start + [queued(6, msg(A, "other-thread")), queued(6, "<task-notification>x"),
+                                      reply(7, A), answer(8)]), "paused\t1/3\tpeer\n")
         self.e.state("misc", "s-misc")
         self.assertEqual(sig([peer(5, "other-thread"), reply(7), answer(8)], "misc"), "idle\t\tpeer\n")
         # done and needs concern the owner: they go out as before, handoff or not.
