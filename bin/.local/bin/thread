@@ -56,6 +56,19 @@
                                              done (4/7, 57 %), last action, its share of the weekly limit.
                                              A turn ended with Esc runs no Stop hook: list, progress and watch
                                              read the thread's screen and record that stop themselves
+  thread budget [stop|spend|off ...]         the usage budget for the whole machine, set by the main chat from
+                                             the owner's words (never by a thread): `stop <X|+X> [5h] [--until
+                                             <when>]` caps the weekly meter (5h: the 5-hour one) at X % (+X:
+                                             X points above now), until midnight unless --until; `spend <X|+X>
+                                             [5h] --until <when>` is a target to use by then; `off`. --note
+                                             keeps the owner's words. Read from the meters in usage.log (the
+                                             status line writes them). Past a cap or a reached target, each
+                                             thread gets one warning line at its next `thread step` and the
+                                             main chat one [needs] line per crossing; under a spend target
+                                             the main chat hears once when 3 points or more are left in the
+                                             last hour (at most the last quarter) before the deadline.
+                                             `thread progress` and the status line show it; --line, --json.
+                                             A project's share is `lead`'s budget:, separate
   thread step [<name>] <done>/<total> [next] a thread records how far it is (inside a thread the name comes
                                              from $AGENTIC_THREAD), e.g. `thread step 4/7 parser tests`;
                                              <total>/<total> is the done signal. Items under "Next" that start
@@ -147,7 +160,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 HOME = os.path.expanduser("~")
 DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "agentic")
@@ -1174,6 +1187,9 @@ def cmd_step(args):
         clear_needs(name)       # done: the owner's part is over (2026-11-29: prz-3d showed "needs you" when done)
     log_event(name, "step", fm, done=int(m.group(1)), total=int(m.group(2)), next=" ".join(rest[1:])[:120])
     print(f"{name}: {fm['progress']}" + (f" ({moved} finished item(s) moved to {history_path(name)})" if moved else ""))
+    warn = budget_check(name)
+    if warn:
+        print(warn)
 
 
 def history_path(name):
@@ -1278,12 +1294,16 @@ def cmd_progress(args):
         if st == "waiting":
             state = "needs you"
         rows.append((p.get("at", 0), t["name"], state, p.get("since"), p.get("detail", ""), t.get("model", ""), t))
+    b = load_budget()
+    budget = ("Budget " + budget_line(b, meter())) if b else ""
     if not rows:
-        print("No thread is running." if "--brief" not in args else "")
+        print(budget if budget else "No thread is running." if "--brief" not in args else "")
         return
     rows.sort(reverse=True)
     if "--brief" in args:
         rows = [r for r in rows if r[2] != "idle" or (r[0] and time.time() - r[0] < 3600)]
+        if budget:
+            print(budget)
         if not rows:
             return
         print("Threads right now (from code): " + "; ".join(
@@ -1296,9 +1316,11 @@ def cmd_progress(args):
         lim = json.load(open(os.path.join(HOME, ".cache/claude-usage.json")))
         fmt = lambda k, f: (f"{lim[k]['used']} % (resets {datetime.fromtimestamp(lim[k]['resets_at']).strftime(f)})"
                             if (lim.get(k) or {}).get("resets_at") else "0 % (new window)")
-        print(f"Limits: 5 h {fmt('five_hour', '%H:%M')}, week {fmt('seven_day', '%a %H:%M')}\n")
+        print(f"Limits: 5 h {fmt('five_hour', '%H:%M')}, week {fmt('seven_day', '%a %H:%M')}" + ("" if budget else "\n"))
     except (OSError, ValueError, KeyError, TypeError):
         pass
+    if budget:
+        print(budget + "\n")
     cu = usage_module()
     for at, n, s, since, d, m, t in rows:
         if silent(t):           # name and state only
@@ -1322,6 +1344,244 @@ def cmd_progress(args):
         print(f"{n:33} {s:10} {('for ' + ago(since)) if since else '':14} {m:6} {how}{cost}")
         if d:
             print(f"{'':33} last: {d[:100]}")
+
+
+# The usage budget for the whole machine, set by the main chat from the owner's words (consult 2026-11-29,
+# finding 2: caps went to every thread as messages and lived only in the main chat's context). One cap or spend
+# target in one file, measured against the plan's own meters, which the status line appends to usage.log
+# ("<time> <5h %> <5h reset> <7d %> <7d reset>"). A project's share of a week is `lead`'s budget:, kept apart.
+STATE_DIR = os.path.dirname(PROGRESS)
+BUDGET = os.path.join(STATE_DIR, "budget.json")
+BUDGET_TOLD = os.path.join(STATE_DIR, "budget-told.json")
+BUDGET_LOG = os.path.join(STATE_DIR, "budget.log")
+USAGE_LOG = os.path.join(STATE_DIR, "usage.log")
+METERS = {"week": "the week", "5h": "the 5-hour window"}
+ROOM_MIN = 3            # points left under a spend target that are worth telling the main chat
+ROOM_BEFORE = 3600      # told at most this long before the deadline, and only in the last quarter of the span
+BUDGET_USAGE = ('thread budget                                      the budget and the meters\n'
+                'thread budget stop <X|+X> [5h] [--until <when>] [--note "<owner\'s words>"]\n'
+                'thread budget spend <X|+X> [5h] --until <when> [--note "<owner\'s words>"]\n'
+                'thread budget off\n'
+                '  X: % of the weekly meter (5h: of the 5-hour one); +X: X points above the reading now.\n'
+                '  when: HH:MM (the next one), YYYY-MM-DD [HH:MM], midnight, or reset (the meter\'s reset).\n'
+                '  A cap ends at midnight unless --until says otherwise.')
+
+
+def meter(now=None):
+    """{"week", "5h", "week_at", "5h_at", "at"} from the last complete line of usage.log; a window whose reset
+    time has passed reads 0 (the status line writes only when a number changes). None without a reading."""
+    now = now or time.time()
+    try:
+        with open(USAGE_LOG, "rb") as f:
+            f.seek(0, 2)
+            cut = f.tell() > 4096           # then the first line read may be cut off
+            f.seek(max(0, f.tell() - 4096))
+            lines = f.read().decode(errors="replace").splitlines()[1 if cut else 0:]
+        ts, five, five_at, week, week_at = next(map(float, l.split()) for l in reversed(lines) if len(l.split()) == 5)
+    except (OSError, StopIteration, ValueError):
+        return None
+    return {"week": 0.0 if now >= week_at else week, "5h": 0.0 if now >= five_at else five,
+            "week_at": week_at, "5h_at": five_at, "at": ts}
+
+
+def midnight(now):
+    d = datetime.fromtimestamp(now)
+    return (datetime(d.year, d.month, d.day) + timedelta(days=1)).timestamp()
+
+
+def budget_until(s, now, m, which):
+    """An end time from the main chat's words: HH:MM (the next one), YYYY-MM-DD [HH:MM], midnight, reset."""
+    s = s.strip().lower()
+    if s in ("midnight", "24:00"):
+        return midnight(now)
+    if s == "reset":
+        if not m:
+            sys.exit("No meter reading in usage.log, so no reset time.")
+        return m[which + "_at"]
+    mt = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    if mt and int(mt.group(1)) < 24 and int(mt.group(2)) < 60:
+        d = datetime.fromtimestamp(now).replace(hour=int(mt.group(1)), minute=int(mt.group(2)), second=0,
+                                                microsecond=0).timestamp()
+        return d if d > now else d + 86400
+    for f in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, f).timestamp()
+        except ValueError:
+            pass
+    sys.exit(f"Unknown time '{s}'.\n" + BUDGET_USAGE)
+
+
+def load_budget(now=None):
+    """The budget in force, or None (none set, or its time is over)."""
+    try:
+        b = json.load(open(BUDGET, encoding="utf-8"))
+        return b if b["until"] > (now or time.time()) and b["kind"] in ("stop", "spend") else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def when_text(ts, now):
+    if abs(ts - midnight(now)) < 60:
+        return "midnight"
+    return datetime.fromtimestamp(ts).strftime("%H:%M" if ts - now < 86400 - 60 else "%a %H:%M")
+
+
+def budget_line(b, m, now=None):
+    """One line: what the budget is and how close the meter is."""
+    now = now or time.time()
+    what = (f"cap: stop at {b['percent']:g} % of {METERS[b['meter']]} until {when_text(b['until'], now)}"
+            if b["kind"] == "stop" else
+            f"spend: up to {b['percent']:g} % of {METERS[b['meter']]} by {when_text(b['until'], now)}")
+    if m:
+        used = m[b["meter"]]
+        gap = b["percent"] - used
+        what += f", now {used:g} %" + (f" ({gap:g} points left)" if gap > 0 else " (reached)" if gap == 0
+                                         else f" (past it by {-gap:g})")
+        if b["kind"] == "spend" and gap > 0:
+            left = int(b["until"] - now) // 60
+            what += f", {left} min to go" if left < 60 else f", {left // 60} h {left % 60} min to go"
+    else:
+        what += ", no meter reading"
+    return what + (f'; owner: "{b["note"]}"' if b.get("note") else "")
+
+
+def budget_tell(text):
+    """One [needs] line that wakes the main chat. True when the inbox took it."""
+    cmd = [os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "needs", "budget", text[:300]]
+    try:
+        return os.access(cmd[0], os.X_OK) and subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=20).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def budget_check(name="", now=None):
+    """At `thread step` (name: the thread) and `thread watch`: once the meter passes the budget (a cap, or a
+    spend target reached), one [needs] line to the main chat per crossing and, for the thread, the warning to
+    print, once per thread and crossing. Under a spend target, one line to the main chat when room is left near
+    the deadline. The meter dropping under the budget again (a reset) makes the next crossing news again.
+    Returns the warning for the thread, or None. Never fails the command that runs it."""
+    try:
+        import fcntl
+        now = now or time.time()
+        b, m = load_budget(now), meter(now)
+        if not b or not m:
+            return None
+        used = m[b["meter"]]
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(BUDGET_TOLD + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                told = json.load(open(BUDGET_TOLD, encoding="utf-8"))
+            except (OSError, ValueError):
+                told = {}
+            if told.get("id") != b.get("id"):
+                told = {"id": b.get("id"), "main": False, "threads": [], "room": False}
+            warn, line = None, budget_line(b, m, now)
+            if used < b["percent"]:
+                told["main"], told["threads"] = False, []
+                left = b["until"] - now
+                if b["kind"] == "spend" and not told["room"] and b["percent"] - used >= ROOM_MIN \
+                        and left <= min(ROOM_BEFORE, (b["until"] - b["set"]) / 4):
+                    told["room"] = budget_tell(f"room left under the spend target: {line}")
+            else:
+                if not told["main"]:
+                    told["main"] = budget_tell(("cap passed" if b["kind"] == "stop" else "spend target reached")
+                                               + f": {line}. Threads are warned at their next `thread step`.")
+                if name and name not in told["threads"]:
+                    told["threads"].append(name)
+                    warn = (f"Budget: {'the owner' + chr(39) + 's cap' if b['kind'] == 'stop' else 'the spend target'}"
+                            f" is passed ({line}). Finish or park this step, update your state file, and stop with "
+                            f"a one-line summary that says the budget stopped you. The main chat knows.")
+            with open(BUDGET_TOLD + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(told, f)
+            os.replace(BUDGET_TOLD + ".tmp", BUDGET_TOLD)
+        return warn
+    except Exception:
+        return None
+
+
+def cmd_budget(args):
+    now = time.time()
+    m = meter(now)
+    if not args or args[0] in ("--line", "--json"):
+        b = load_budget(now)
+        if args and args[0] == "--json":
+            print(json.dumps({"budget": b, "meter": m, "line": budget_line(b, m, now) if b else None}))
+        elif args:
+            print(budget_line(b, m, now) if b else "", end="\n" if b else "")
+        else:
+            print(("Budget " + budget_line(b, m, now)) if b else "No budget set.")
+            if m:
+                print(f"Meters: week {m['week']:g} % (resets {datetime.fromtimestamp(m['week_at']):%a %H:%M}), "
+                      f"5 h {m['5h']:g} % (resets {datetime.fromtimestamp(m['5h_at']):%H:%M})")
+            else:
+                print("No meter reading in usage.log (the status line writes it).")
+        return
+    if os.environ.get("AGENTIC_THREAD"):
+        sys.exit("Only the main chat sets the budget, from the owner's words. Tell it (SendMessage main-chat).")
+    kind, rest = args[0], args[1:]
+    if kind == "off":
+        if os.path.exists(BUDGET):
+            os.remove(BUDGET)
+        _budget_log({"event": "off"})
+        print("No budget any more.")
+        return
+    note, until, which, pct = "", None, "week", None
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("--note", "--until") and i + 1 < len(rest):
+            if a == "--note":
+                note = " ".join(rest[i + 1].split())[:200]
+            else:
+                until = rest[i + 1]
+            i += 2
+            continue
+        if a in ("5h", "week"):
+            which = a
+        elif pct is None and re.fullmatch(r"\+?\d+(\.\d+)?%?", a):
+            pct = a.rstrip("%")
+        else:
+            sys.exit(BUDGET_USAGE)
+        i += 1
+    if kind not in ("stop", "spend") or pct is None or (kind == "spend" and not until):
+        sys.exit(BUDGET_USAGE)
+    if pct.startswith("+"):
+        if not m:
+            sys.exit("+X needs a meter reading, and usage.log has none.")
+        pct = m[which] + float(pct)
+    pct = float(pct)
+    if not 0 < pct <= 100:
+        sys.exit("The budget is a percentage of the meter, above 0 and at most 100.")
+    end = budget_until(until, now, m, which) if until else midnight(now)
+    b = {"kind": kind, "meter": which, "percent": round(pct, 1), "until": round(end), "set": round(now),
+         "id": uuid.uuid4().hex[:8]}
+    if note:
+        b["note"] = note
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(BUDGET + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(b, f)
+    os.replace(BUDGET + ".tmp", BUDGET)
+    _budget_log(dict(b, event="set"))
+    passed = m and m[which] >= b["percent"]
+    if passed:            # the main chat sets it and reads this: no inbox line for this crossing
+        with open(BUDGET_TOLD, "w", encoding="utf-8") as f:
+            json.dump({"id": b["id"], "main": True, "threads": [], "room": False}, f)
+    print("Budget " + budget_line(b, m, now)
+          + (". Already passed: each thread is warned at its next step." if passed else
+             ". Threads are warned at their next step once it is passed; you get one inbox line." if kind == "stop"
+             else ". You get one inbox line if room is left near the deadline, and threads are warned if it is "
+                  "reached."))
+
+
+def _budget_log(e):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(BUDGET_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(dict({"at": datetime.now().astimezone().isoformat(timespec="seconds")}, **e)) + "\n")
+    except OSError:
+        pass
 
 
 def cmd_model(args):
@@ -2337,6 +2597,7 @@ def cmd_watch(args):
     ag, wins = agents(), windows()
     now = time.time()
     settle(ag, wins, now)
+    budget_check(now=now)       # a cap passed while no thread steps, or room left near a spend deadline
     if retire_finished(ag, wins, now):
         wins = windows()
     seen = set()
@@ -3421,6 +3682,8 @@ def main():
         cmd_resume(rest)
     elif cmd == "model":
         cmd_model(rest)
+    elif cmd == "budget":
+        cmd_budget(rest)
     elif cmd == "step":
         cmd_step(rest)
     elif cmd == "present":

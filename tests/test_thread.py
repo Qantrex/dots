@@ -1507,5 +1507,125 @@ class ConsultTest(WeekTest):
         self.assertNotIn("much later", out)
 
 
+class BudgetTest(WatchBase):
+    """`thread budget`: one cap or spend target for the whole machine, set by the main chat from the owner's
+    words (consult 2026-11-29, finding 2), measured against a stub usage.log and enforced by code."""
+
+    def setUp(self):
+        super().setUp()
+        for n in ("a", "b"):
+            self.e.state(n, "s-" + n, progress="1/4 working")
+        self.usage = os.path.join(self.e.dir, "state", "agentic", "usage.log")
+        os.makedirs(os.path.dirname(self.usage), exist_ok=True)
+        self.file = os.path.join(self.e.dir, "state", "agentic", "budget.json")
+
+    def meter(self, week, five=10, week_reset=400000, five_reset=9000):
+        """One more status line reading: weekly and 5-hour %, resets that many seconds from now."""
+        now = int(time.time())
+        with open(self.usage, "a") as f:
+            f.write(f"{now} {five} {now + five_reset} {week} {now + week_reset}\n")
+
+    def step(self, name, n="2/4"):
+        r = subprocess.run([sys.executable, THREAD, "step", n, "next"], capture_output=True, text=True,
+                           env=dict(self.e.env, AGENTIC_THREAD=name))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def inbox(self):
+        try:
+            return open(self.added).read().splitlines()
+        except OSError:
+            return []
+
+    def test_a_cap_warns_each_thread_once_and_the_main_chat_once_per_crossing(self):
+        self.meter(13)
+        out = self.e.run("budget", "stop", "20", "--note", "set usage cap to 20% for today")
+        self.assertIn("stop at 20 % of the week until midnight, now 13 % (7 points left)", out)
+        b = json.load(open(self.file))
+        self.assertEqual(b["until"], (datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+                                      .timestamp() + 86400))              # a cap ends at midnight by default
+        self.assertNotIn("Budget", self.step("a"))                         # under the cap: nothing
+        self.assertEqual(self.inbox(), [])
+        self.meter(21)
+        warn = self.step("a")
+        self.assertIn("Budget: the owner's cap is passed", warn)
+        self.assertIn("now 21 % (past it by 1)", warn)
+        self.assertNotIn("Budget", self.step("a", "3/4"))                  # no repeat on every step
+        self.assertIn("Budget", self.step("b"))                            # each thread hears it once
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertTrue(self.inbox()[0].startswith("add --wake needs budget cap passed: "), self.inbox())
+        self.meter(5, week_reset=-1)                                       # the week reset: under it again
+        self.meter(5, week_reset=-1)
+        self.assertNotIn("Budget", self.step("a"))
+        self.meter(22)                                                     # a new crossing is news again
+        self.assertIn("Budget", self.step("a"))
+        self.assertEqual(len(self.inbox()), 2)
+
+    def test_a_cap_set_below_the_meter_warns_threads_but_tells_the_main_chat_nothing_more(self):
+        self.meter(13)
+        self.assertIn("Already passed", self.e.run("budget", "stop", "10"))
+        self.assertIn("Budget", self.step("a"))
+        self.assertEqual(self.inbox(), [])
+
+    def test_relative_caps_5h_meter_expiry_and_off(self):
+        self.meter(13, five=40)
+        self.e.run("budget", "stop", "+5")
+        self.assertEqual(json.load(open(self.file))["percent"], 18)
+        self.e.run("budget", "stop", "5h", "50", "--until", "reset")
+        b = json.load(open(self.file))
+        self.assertEqual((b["meter"], b["percent"]), ("5h", 50))
+        self.assertAlmostEqual(b["until"], time.time() + 9000, delta=5)
+        self.meter(13, five=55)
+        self.assertIn("5-hour window", self.step("a"))
+        b["until"] = time.time() - 1                                       # its time is over: no budget
+        json.dump(b, open(self.file, "w"))
+        self.assertEqual(self.e.run("budget", "--line"), "")
+        self.assertIn("No budget set", self.e.run("budget"))
+        self.assertNotIn("Budget", self.step("b"))
+        self.e.run("budget", "stop", "30")
+        self.e.run("budget", "off")
+        self.assertFalse(os.path.exists(self.file))
+        events = [json.loads(l)["event"] for l in open(os.path.join(self.e.dir, "state", "agentic", "budget.log"))]
+        self.assertEqual(events, ["set", "set", "set", "off"])
+
+    def test_only_the_main_chat_sets_it(self):
+        self.meter(13)
+        r = subprocess.run([sys.executable, THREAD, "budget", "stop", "20"], capture_output=True, text=True,
+                           env=dict(self.e.env, AGENTIC_THREAD="a"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(self.file))
+        for bad in (["stop"], ["stop", "0"], ["stop", "120"], ["spend", "90"], ["stop", "20", "--until", "soon"]):
+            r = subprocess.run([sys.executable, THREAD, "budget", *bad], capture_output=True, text=True,
+                               env=self.e.env)
+            self.assertNotEqual(r.returncode, 0, bad)
+
+    def test_a_spend_target_tells_the_main_chat_once_when_room_is_left_near_the_deadline(self):
+        self.meter(40)
+        self.e.run("budget", "spend", "90", "--until", "23:59")
+        b = json.load(open(self.file))
+        b["set"], b["until"] = time.time() - 7200, time.time() + 4000      # 2 h in, over an hour to go
+        json.dump(b, open(self.file, "w"))
+        self.e.run("watch")
+        self.assertEqual(self.inbox(), [])
+        b["until"] = time.time() + 1200                                    # 20 min to go, 50 points left
+        json.dump(b, open(self.file, "w"))
+        self.e.run("watch")
+        self.e.run("watch")
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertIn("room left under the spend target: spend: up to 90 % of the week", self.inbox()[0])
+        self.assertNotIn("Budget", self.step("a"))
+        self.meter(91)                                                     # reached: it works like a cap
+        self.assertIn("the spend target is passed", self.step("a"))
+        self.assertIn("spend target reached", self.inbox()[-1])
+
+    def test_progress_and_its_brief_form_show_it(self):
+        self.meter(13)
+        self.assertEqual(self.e.run("progress", "--brief"), "\n")         # no budget, no thread: as before
+        self.e.run("budget", "stop", "20")
+        self.assertIn("Budget cap: stop at 20 % of the week", self.e.run("progress", "--brief"))
+        self.assertIn("Budget cap: stop at 20 % of the week", self.e.run("progress"))
+        self.assertTrue(self.e.run("budget", "--line").startswith("cap: stop at 20 %"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
