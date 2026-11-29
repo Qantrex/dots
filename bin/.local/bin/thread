@@ -3127,6 +3127,8 @@ TAGS = {
     "correction": re.compile(r"^(no\b|nope\b|not\b|dont\b|don't\b|didnt\b|didn't\b|i didnt\b|i said\b|wrong\b|stop\b|"
                              r"instead\b|undo\b|revert\b)|\b(i didn'?t say|doesn'?t make (any )?sense|not what i|"
                              r"that'?s not|thats not)\b", re.I),
+    "usage": re.compile(r"\b(weekly (limit|usage)|session limit|5.?hour|usage cap|cap (at|to)|use (it )?up|"
+                        r"limit (till|until|before)|the limit\b|usage)\b", re.I),
     "complaint": re.compile(r"\b(doesn'?t work|not working|broken|stuck|still not|too slow|takes (so|too) long|"
                             r"why (is|does|did|do)|annoying|wtf)\b", re.I),
 }
@@ -3185,6 +3187,7 @@ def consult_metrics(w, msgs):
     main_msgs = [x for x in msgs if x["where"] == "main"]
     per = lambda x: None if x is None else round(x / days, 2)
     count = lambda tag, ms: sum(1 for x in ms if tag in x["tags"])
+    share = lambda n, ms: round(n / len(ms), 3) if ms else None
     starts = sum(1 for e in load_events() if e.get("event") == "start" and in_win(e["ts"], w["since"], w["until"]))
     return {
         "days": round(days, 2),
@@ -3202,6 +3205,13 @@ def consult_metrics(w, msgs):
         "corrections_per_day": per(count("correction", msgs)),
         "complaints_per_day": per(count("complaint", msgs)),
         "repeats_per_day": per(count("repeat", msgs)),
+        "usage_asks_per_day": per(count("usage", main_msgs)),
+        # Shares of the owner's main chat prompts: they compare across busy and quiet windows.
+        "progress_share": share(count("progress", main_msgs), main_msgs),
+        "show_share": share(count("show", main_msgs), main_msgs),
+        "correction_share": share(count("correction", main_msgs), main_msgs),
+        "usage_share": share(count("usage", main_msgs), main_msgs),
+        "owner_prompts_per_thread_started": round((m["owner"] + t["owner_in_threads"]) / starts, 2) if starts else None,
         "relays_per_day": per(m["relays_out"]),
         "inbox_lines_per_day": per(sum(m["inbox_lines"].values())),
         "needs_lines_per_day": per(m["inbox_lines"].get("needs", 0)),
