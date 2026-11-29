@@ -5,6 +5,8 @@
 #   desk focus <match>                   focus that window
 #   desk move <match> <workspace>        move that window to a workspace (number or special:name)
 #   desk ws <n>                          go to workspace n
+#   desk chrome [back]                   bring the agents' Chrome from its virtual screen to yours (a login, a
+#                                        captcha) and focus it; `back` parks it there again without focus
 #   desk open <file|url> [ws <n>]        open with the default app, optionally on workspace n first
 #   desk media play-pause|next|previous|status
 #   desk volume <+5|-5|40|mute>          default output, in percent
@@ -20,21 +22,43 @@ find_window() {   # address of the first window whose class or title matches
     hyprctl clients -j | jq -r --arg m "$1" \
         'first(.[] | select((.class | test($m; "i")) or (.title | test($m; "i")))) | .address // empty'
 }
+on_agent() {   # is this window on the virtual screen AGENT (Hyprland monitors.lua)?
+    local m; m=$(hyprctl monitors -j | jq -r '.[] | select(.name == "AGENT") | .id')
+    [[ -n $m ]] && hyprctl clients -j | jq -e --arg a "$1" --argjson m "$m" 'any(.[]; .address == $a and .monitor == $m)' >/dev/null
+}
+chrome_windows() { hyprctl clients -j | jq -r '.[] | select(.class | test("^(google-chrome|chromium)$")) | .address'; }
 need() { local a; a=$(find_window "$1"); [[ -n $a ]] || { echo "no window matches '$1'" >&2; exit 1; }; echo "$a"; }
 
 case ${1:-} in
 windows)
     hyprctl clients -j | jq -r '.[] | "\(.class)\tws \(.workspace.name)\t\(.title)"' | column -t -s $'\t' ;;
 focus)
-    a=$(need "${2:?desk focus <match>}"); dsp "hl.dsp.focus({ window = \"address:$a\" })" ;;
+    a=$(need "${2:?desk focus <match>}")
+    # Focus on the invisible screen would leave the keyboard on a window nobody sees.
+    on_agent "$a" && { echo "that window is on the virtual screen AGENT; desk chrome brings Chrome here" >&2; exit 1; }
+    dsp "hl.dsp.focus({ window = \"address:$a\" })" ;;
 move)
     a=$(need "${2:?desk move <match> <workspace>}"); w=${3:?workspace}
+    on_agent "$a" && { echo "that window is on the virtual screen AGENT; desk chrome brings Chrome here" >&2; exit 1; }
     [[ $w =~ ^[0-9]+$ ]] || w="\"$w\""
     dsp "hl.dsp.focus({ window = \"address:$a\" })"
     dsp "hl.dsp.window.move({ workspace = $w })" ;;
 ws)
     n=${2:?desk ws <n>}; [[ $n =~ ^[0-9]+$ ]] || { echo "workspace number" >&2; exit 1; }
     dsp "hl.dsp.focus({ workspace = $n })" ;;
+chrome)
+    hyprctl monitors -j | jq -e 'any(.[]; .name == "AGENT")' >/dev/null || hyprctl output create headless AGENT >/dev/null
+    mapfile -t ws < <(chrome_windows)
+    (( ${#ws[@]} )) || { echo "Chrome isn't running" >&2; exit 1; }
+    if [[ ${2:-} == back ]]; then
+        for a in "${ws[@]}"; do dsp "hl.dsp.window.move({ workspace = \"name:agent\", follow = false, window = \"address:$a\" })"; done
+        echo "Chrome is back on the virtual screen"
+    else
+        cur=$(hyprctl activeworkspace -j | jq -r .id)
+        for a in "${ws[@]}"; do dsp "hl.dsp.window.move({ workspace = $cur, follow = false, window = \"address:$a\" })"; done
+        dsp "hl.dsp.focus({ window = \"address:${ws[0]}\" })"
+        echo "Chrome is on workspace $cur; desk chrome back parks it again"
+    fi ;;
 open)
     t=${2:?desk open <file|url> [ws n]}
     if [[ ${3:-} == ws && -n ${4:-} ]]; then dsp "hl.dsp.focus({ workspace = $4 })"; fi
@@ -70,5 +94,5 @@ theme)
 notify)
     shift; notify-send -a Claude "Claude" "$*" ;;
 *)
-    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
