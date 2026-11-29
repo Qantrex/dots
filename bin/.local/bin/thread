@@ -2682,7 +2682,12 @@ def main():
     elif cmd == "rm":
         if rest and os.path.exists(path(slug(rest[0]))):
             os.remove(path(slug(rest[0])))
-            for f in (keep_path(slug(rest[0])), told_path(slug(rest[0]))):
+            n = slug(rest[0])
+            st = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic")
+            clear_progress(n)
+            # The run script and the stop hook's markers too: nothing that names the thread is left.
+            for f in (keep_path(n), told_path(n), os.path.join(RUN, n + ".sh"),
+                      os.path.join(st, "last-stop", n), os.path.join(st, "paused-wake", n)):
                 try:
                     os.remove(f)
                 except OSError:
