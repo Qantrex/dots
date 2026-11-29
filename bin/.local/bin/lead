@@ -15,7 +15,10 @@ Only the lead pushes to the shared remote; a pre-push hook refuses every push th
                                              project {"project": null, "common"}; not a git folder {}
   lead status [--json]                       the project, its lead, the gate, base against the line, the
                                              state of every planned branch (from git), unplanned branches,
-                                             threads without a row, the last landings, today's CI runs
+                                             threads without a row, the last landings and stops, today's
+                                             CI runs, and the spend: week_percent of `claude-usage session`
+                                             summed over the sessions of the lead and every thread whose folder
+                                             is in the repo, since started: (cached by transcript change)
   lead check [--all] [--on <ref>]            in a branch's worktree: the checks (land_needs; --all: also
                                              push_needs) without a pass stamp for HEAD's tree, then the land
                                              rules (or the sign-off rules on <on>..HEAD when HEAD is already
@@ -30,9 +33,11 @@ Only the lead pushes to the shared remote; a pre-push hook refuses every push th
                                              the session hook's question: a building thread of a project with
                                              a lead stopped (done, idle, paused). Exit 0: the line went into the
                                              project's stops.log (`lead status` shows it) and not to the main
-                                             chat; exit 1: not a building thread here, the hook goes on as usual
+                                             chat; exit 1: not a building thread here, the hook goes on as usual.
+                                             Any stop in a project with budget: also checks the spend: crossing
+                                             50, 80 or 100 % of it sends one [needs] line per threshold
 
-Data: $XDG_DATA_HOME/agentic/projects/<project>/ (project.md, checks/, passed/, ready/, landed.log, stops.log), never
+Data: $XDG_DATA_HOME/agentic/projects/<project>/ (project.md, checks/, passed/, ready/, landed.log, stops.log, spend.json, budget-told), never
 inside the repo. A session is an agent when CLAUDECODE or AGENTIC_ROLE is set; a thread's name is
 AGENTIC_THREAD. `git push --no-verify` is the owner's way around the gate.
 """
@@ -41,6 +46,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -66,6 +72,8 @@ TEMPLATE = """---
 project: {project}{pad_p}# short, lower case; threads are <name>-<module>, the lead is <name>-lead
 repo: {repo}{pad_r}# the main checkout; its worktrees count as the same repo
 lead: {lead}{pad_l}# none: no lead thread, only the push gate (then push: any)
+started: {started}{pad_s}# spend in `lead status` counts sessions from here
+budget:                      # optional: % of a weekly limit for the project; the main chat hears at 50, 80, 100 %
 remote: origin               # the shared remote
 base: main                   # the branch pull requests go to
 integration: integration     # local branch every building thread rebases on; checked out in no worktree
@@ -562,7 +570,7 @@ def cmd_init(args):
         with open(f, "w", encoding="utf-8") as fh:
             fh.write(TEMPLATE.format(project=name, repo=repo, lead=lead, title=name.capitalize(),
                                      pad_p=pad("project: " + name), pad_r=pad("repo: " + repo),
-                                     pad_l=pad("lead: " + lead)))
+                                     pad_l=pad("lead: " + lead), started=now(), pad_s=pad("started: " + now())))
         print(f"wrote {f}")
     gate(Project(f))
     p = Project(f)
@@ -641,6 +649,113 @@ def thread_list():
         return []
 
 
+def project_threads(p):
+    """The lead and every thread (archived too) whose state file names a folder in the project's repo."""
+    names = {p.lead} if p.lead != "none" else set()
+    for f in glob.glob(os.path.join(DATA, "threads", "*.md")):
+        try:
+            head = open(f, encoding="utf-8").read(2000)
+        except OSError:
+            continue
+        m = re.search(r"^folder: (.+)$", head, re.M)
+        if m and common_dir(os.path.expanduser(m.group(1).strip())) == p.common:
+            names.add(os.path.basename(f)[:-3])
+    return names
+
+
+def project_since(p):
+    """When the project started: its started: key, else when its folder was made (checks/ rarely changes)."""
+    v = p.f.get("started", "")
+    try:
+        return datetime.strptime(v, "%Y-%m-%d %H:%M").timestamp(), v
+    except ValueError:
+        t = min(os.stat(x).st_mtime for x in (p.path, os.path.join(p.dir, "checks")) if os.path.exists(x))
+        return t, datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")
+
+
+def spend(p):
+    """{"week_percent", "sessions", "since", "budget"}: the sessions of the project's threads with an event
+    since it started, each priced by `claude-usage session <id> --json`. A session whose transcript has not
+    changed since the last look comes from spend.json."""
+    since, since_s = project_since(p)
+    names = project_threads(p)
+    sessions = []
+    try:
+        with open(os.path.join(DATA, "durations.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get("thread") in names and e.get("ts", 0) >= since and e.get("session") \
+                        and e["session"] not in sessions:
+                    sessions.append(e["session"])
+    except OSError:
+        pass
+    cache_f = os.path.join(p.dir, "spend.json")
+    try:
+        cache = json.load(open(cache_f))
+    except (OSError, ValueError):
+        cache = {}
+    total, changed = 0.0, False
+    for sid in sessions:
+        t = glob.glob(os.path.join(HOME, ".claude", "projects", "*", sid + ".jsonl"))
+        mtime = max((os.path.getmtime(x) for x in t), default=0)
+        c = cache.get(sid)
+        if not c or c.get("mtime") != mtime:
+            try:
+                out = subprocess.run(["claude-usage", "session", sid, "--json"], capture_output=True, text=True,
+                                     timeout=60).stdout
+                pct = float(json.loads(out).get("week_percent") or 0)
+            except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+                pct = (c or {}).get("week_percent", 0)
+            c, changed = {"mtime": mtime, "week_percent": pct}, True
+            cache[sid] = c
+        total += c["week_percent"]
+    if changed:
+        with open(cache_f + ".tmp", "w") as f:
+            json.dump(cache, f)
+        os.replace(cache_f + ".tmp", cache_f)
+    try:
+        budget = float(p.f.get("budget") or 0) or None
+    except ValueError:
+        budget = None
+    return {"week_percent": round(total, 1), "sessions": len(sessions), "since": since_s, "budget": budget}
+
+
+def check_budget(p):
+    """Crossing 50, 80 or 100 % of the budget: one [needs] line to the main chat per threshold (a new budget
+    starts the count again). Returns the line sent, or None."""
+    try:
+        budget = float(p.f.get("budget") or 0)
+    except ValueError:
+        return None
+    if budget <= 0:
+        return None
+    sp = spend(p)["week_percent"]
+    f = os.path.join(p.dir, "budget-told")
+    try:
+        told = json.load(open(f))
+    except (OSError, ValueError):
+        told = {}
+    if told.get("budget") != budget:
+        told = {"budget": budget, "told": []}
+    due = [t for t in (50, 80, 100) if sp >= budget * t / 100 and t not in told["told"]]
+    if not due:
+        return None
+    text = f"{p.name}: {sp:g} % of a week spent, budget {budget:g} %"
+    inbox = shutil.which("inbox") or os.path.join(HOME, ".local/bin/inbox")
+    try:
+        subprocess.run([inbox, "add", "--wake", "needs", "lead", text], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    told["told"] += due
+    with open(f, "w") as fh:
+        json.dump(told, fh)
+    return text
+
+
 def cmd_status(args):
     p = need_project()
     as_json = "--json" in args
@@ -673,6 +788,9 @@ def cmd_status(args):
     ci = os.path.join(STATE, "ci-budget", datetime.now().strftime("%Y-%m-%d") + ".log")
     ci_runs = len(open(ci).read().splitlines()) if os.path.exists(ci) else None
     warnings = []
+    sp = spend(p)
+    if sp["budget"] and sp["week_percent"] >= sp["budget"]:
+        warnings.append(f"over budget: {sp['week_percent']:g} % of a week spent, budget {sp['budget']:g} %")
     n = len(open(p.path).read().splitlines())
     if n > 120:
         warnings.append(f"the project file has {n} lines (keep it under 100)")
@@ -687,6 +805,7 @@ def cmd_status(args):
     out = {"project": p.name, "file": p.path, "lead": p.lead, "lead_state": (lead or {}).get("state", "not started"),
            "gate": gate_in(p), "base_ahead": int(ahead) if ahead else 0, "branches": rows,
            "unplanned": unplanned, "threads_without_row": loose, "landed": landed, "stops": stops, "ci_today": ci_runs,
+           "spend": sp,
            "warnings": warnings}
     if as_json:
         print(json.dumps(out, indent=1))
@@ -710,6 +829,8 @@ def cmd_status(args):
         print("last stops of building threads (they don't reach the main chat):")
         for x in stops:
             print("  " + x)
+    print(f"spend since {sp['since']}: {sp['week_percent']:g} % of a week ({sp['sessions']} sessions)"
+          + (f", budget {sp['budget']:g} % ({100 * sp['week_percent'] / sp['budget']:.0f} % of it)" if sp["budget"] else ""))
     if ci_runs is not None:
         print(f"CI today: {ci_runs} run(s) on this machine")
     for w in warnings:
@@ -930,6 +1051,8 @@ def cmd_stopped(args):
         die("lead stopped <thread> <label> <text> [--folder <f>]")
     thread, label, text = args[0], args[1], " ".join(args[2:])
     p, _ = find_project(folder)
+    if p:
+        check_budget(p)             # any stop in the project, the lead's too: the cheapest regular moment
     if not p or p.lead == "none" or thread == p.lead or label.split()[0] in ("needs", "questions"):
         return 1
     f = os.path.join(p.dir, "stops.log")

@@ -8,6 +8,8 @@ Everything runs in a throwaway HOME and XDG folders with temp git repos and a ba
 are `git push --dry-run`, which runs the pre-push hook. `thread` is a stand-in script on PATH.
 """
 import json
+import re
+from datetime import datetime
 import os
 import shutil
 import subprocess
@@ -489,6 +491,88 @@ class LeadTest(unittest.TestCase):
                            text=True, env=dict(e.env, **THREAD, AGENTIC_THREAD="demo-ui"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("only demo-lead", r.stderr)
+
+    def spend_setup(self, usage):
+        """claude-usage and inbox stubs, three threads (two in this repo) and their events."""
+        e = self.e
+        for tool, body in (("claude-usage", 'echo "$2" >> "$(dirname "$0")/usage.log"\n'
+                                            'python3 -c "import json,sys; print(json.dumps({\'week_percent\': '
+                                            'json.load(open(sys.argv[1])).get(sys.argv[2], 0)}))" '
+                                            '"$(dirname "$0")/usage.json" "$2"\n'),
+                           ("inbox", 'printf "%s|" "$@" >> "$(dirname "$0")/inbox.log"; echo >> "$(dirname "$0")/inbox.log"\n')):
+            with open(os.path.join(e.bin, tool), "w") as f:
+                f.write("#!/bin/sh\n" + body)
+            os.chmod(os.path.join(e.bin, tool), 0o755)
+        self.usage(usage)
+        threads = os.path.join(e.dir, "data", "agentic", "threads")
+        os.makedirs(threads, exist_ok=True)
+        for name, folder in (("demo-lead", e.repo), ("demo-ui", os.path.join(e.repo, "src")), ("other", e.dir)):
+            open(os.path.join(threads, name + ".md"), "w").write(f"---\nname: {name}\nfolder: {folder}\n---\n")
+        start = datetime.strptime(re.search(r"^started: (\S+ \S+)", e.text(), re.M).group(1), "%Y-%m-%d %H:%M").timestamp()
+        ev = [("demo-lead", "s-lead", start + 60), ("demo-ui", "s-ui", start + 120), ("demo-ui", "s-ui", start + 180),
+              ("demo-ui", "s-old", start - 3600), ("other", "s-other", start + 60)]
+        with open(os.path.join(e.dir, "data", "agentic", "durations.jsonl"), "w") as f:
+            for t, sid, ts in ev:
+                f.write(json.dumps({"ts": ts, "thread": t, "session": sid, "event": "step"}) + "\n")
+
+    def usage(self, d):
+        json.dump(d, open(os.path.join(self.e.bin, "usage.json"), "w"))
+
+    def logged(self, name):
+        try:
+            return open(os.path.join(self.e.bin, name)).read().split("\n")[:-1]
+        except OSError:
+            return []
+
+    def test_spend_sums_the_project_sessions_since_it_started_and_caches(self):
+        e = self.e
+        self.spend_setup({"s-lead": 2.5, "s-ui": 4, "s-old": 50, "s-other": 50})
+        sp = json.loads(e.run("status", "--json").stdout)["spend"]
+        self.assertEqual((sp["week_percent"], sp["sessions"], sp["budget"]), (6.5, 2, None))
+        self.assertEqual(sorted(self.logged("usage.log")), ["s-lead", "s-ui"])
+        self.assertIn("spend since ", e.run("status").stdout)
+        self.assertEqual(len(self.logged("usage.log")), 2)             # unchanged transcripts: from the cache
+        t = os.path.join(e.dir, ".claude", "projects", "x")
+        os.makedirs(t)
+        open(os.path.join(t, "s-ui.jsonl"), "w").write("{}\n")       # s-ui ran on
+        self.usage({"s-lead": 2.5, "s-ui": 7})
+        self.assertEqual(json.loads(e.run("status", "--json").stdout)["spend"]["week_percent"], 9.5)
+        self.assertEqual(self.logged("usage.log")[2:], ["s-ui"])
+        e.set("budget", "10")
+        out = e.run("status").stdout
+        self.assertIn("budget 10 % (95 % of it)", out)
+        self.assertNotIn("over budget", out)
+
+    def test_budget_thresholds_reach_the_main_chat_once_each(self):
+        e = self.e
+        e.set("budget", "10")
+        self.spend_setup({"s-lead": 1, "s-ui": 3})
+        t = os.path.join(e.dir, ".claude", "projects", "x")
+        os.makedirs(t)
+        tr = os.path.join(t, "s-ui.jsonl")
+        steps = []
+        for pct, n in ((3, 0), (5, 1), (6, 1), (12, 2)):
+            self.usage({"s-lead": 1, "s-ui": pct - 1})
+            open(tr, "a").write("{}\n")
+            os.utime(tr, (n + pct, n + pct))
+            e.run("stopped", "demo-lead", "done", "x")                  # the lead's stop checks too
+            steps.append(self.logged("inbox.log"))
+        self.assertEqual([len(x) for x in steps], [0, 1, 1, 2])
+        self.assertEqual(steps[1][0], "add|--wake|needs|lead|demo: 5 % of a week spent, budget 10 %|")
+        self.assertEqual(steps[3][1], "add|--wake|needs|lead|demo: 12 % of a week spent, budget 10 %|")  # 80 and 100: one line
+        self.assertIn("over budget: 12 % of a week spent", e.run("status").stdout)
+        e.set("budget", "30")                                            # a new budget counts again
+        e.run("stopped", "demo-ui", "paused 1/2", "x")
+        self.assertEqual(len(self.logged("inbox.log")), 2)
+        self.usage({"s-lead": 1, "s-ui": 15})
+        open(tr, "a").write("{}\n")
+        e.run("stopped", "demo-ui", "paused 1/2", "x")
+        self.assertEqual(self.logged("inbox.log")[2], "add|--wake|needs|lead|demo: 16 % of a week spent, budget 30 %|")
+
+    def test_without_a_budget_a_stop_prices_nothing(self):
+        self.spend_setup({"s-lead": 1})
+        self.e.run("stopped", "demo-ui", "done", "x")
+        self.assertEqual(self.logged("usage.log"), [])
 
     def test_stops_of_builders_go_to_the_log(self):
         e = self.e
