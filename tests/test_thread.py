@@ -936,6 +936,30 @@ class ProfileTest(unittest.TestCase):
         self.assertNotIn("ADVISOR", run("plain"))
         self.assertNotIn("--settings", self.launched("plain"))
 
+    def test_plain_start_takes_effort_and_advisor_keeps_them_on_resume_and_logs_them(self):
+        run = lambda n: open(os.path.join(self.e.threads, ".run", n + ".sh")).read()
+        self.e.run("start", "--effort", "medium", "merger", self.e.dir, "opus", "--advisor", "off", "--", "merge")
+        args = self.launched("merger")
+        self.assertEqual(args[args.index("--effort") + 1], "medium")
+        self.assertEqual(args[args.index("--model") + 1], "opus")
+        self.assertIn(" CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 ", run("merger"))
+        self.e.run("stop", "merger")
+        self.e.run("resume", "merger")
+        args = self.launched("merger")
+        self.assertEqual(args[args.index("--effort") + 1], "medium")
+        self.assertIn(" CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 ", run("merger"))
+        self.e.run("start", "planner", self.e.dir, "fable", "--advisor", "sonnet")
+        args = self.launched("planner")
+        self.assertEqual(args[args.index("--effort") + 1], "high")                  # the default
+        self.assertEqual(json.loads(args[args.index("--settings") + 1]), {"advisorModel": "sonnet"})
+        ev = [json.loads(l) for l in open(self.e.log)]
+        starts = [(e["thread"], e["event"], e.get("effort"), e.get("advisor")) for e in ev if e["event"] in ("start", "resume")]
+        self.assertIn(("merger", "start", "medium", "off"), starts)
+        self.assertIn(("merger", "resume", "medium", "off"), starts)
+        self.assertIn(("planner", "start", "high", "sonnet"), starts)
+        self.assertNotEqual(self.run_rc("start", "x", self.e.dir, "--effort", "huge").returncode, 0)
+        self.assertNotEqual(self.run_rc("start", "x", self.e.dir, "--advisor", "gpt").returncode, 0)
+
     def test_a_state_file_rewritten_without_front_matter_gets_it_back(self):
         """2026-11-26: a profile thread wrote its state file anew without the front matter, and the next
         `thread step` kept only `updated:`; the thread lost its profile, model and silence."""
