@@ -119,6 +119,52 @@ class LogTest(unittest.TestCase):
         self.assertEqual({x["thread"] for x in ev} | {x["session"] for x in ev} | {x["model"] for x in ev},
                          {"demo", "s-demo", "opus"})
 
+    def test_step_moves_finished_next_items_to_the_history(self):
+        st = os.path.join(self.e.threads, "demo.md")
+        with open(st, "a") as f:
+            f.write("\n## Now\n- Done 10:00: stays, it is under Now\n\n## Next\n- Done 10:05: wrote the parser\n"
+                    "  with a second line\n- write the tests\n- [x] old item\n- ~~dropped~~\n\n## Decisions\n- none\n")
+        out = self.e.run("step", "demo", "2/4", "tests")
+        self.assertIn("3 finished item(s) moved", out)
+        body = open(st).read()
+        self.assertIn("## Next\n- write the tests\n\n## Decisions\n- none\n", body)
+        self.assertIn("- Done 10:00: stays", body)
+        self.assertIn("progress: 2/4 tests", body)
+        hist = open(os.path.join(self.e.threads, "demo.history")).read()
+        self.assertRegex(hist, r"## Moved \d{4}-\d\d-\d\d \d\d:\d\d\n- Done 10:05: wrote the parser\n  with a second line\n"
+                               r"- \[x\] old item\n- ~~dropped~~\n$")
+        self.assertNotIn("moved", self.e.run("step", "demo", "3/4", "more"))     # nothing left to move
+        self.assertIn("(finished items: ", self.e.run("show", "demo"))
+        self.e.run("rm", "demo")
+        self.assertFalse(os.path.exists(os.path.join(self.e.threads, "demo.history")))
+
+    def test_present_notifies_or_opens_now_and_logs(self):
+        bin_ = os.path.join(self.e.dir, "bin")
+        os.makedirs(bin_)
+        calls = os.path.join(self.e.dir, "calls")
+        for tool, line in (("desk", 'echo "desk $*" >> ' + calls), ("notify-send", 'echo "notify $*" >> ' + calls + "; echo open")):
+            with open(os.path.join(bin_, tool), "w") as f:
+                f.write("#!/bin/sh\n" + line + "\n")
+            os.chmod(os.path.join(bin_, tool), 0o755)
+        env = dict(self.e.env, PATH=bin_ + ":" + os.environ["PATH"], AGENTIC_THREAD="demo")
+        pic = os.path.join(self.e.dir, "shot.png")
+        open(pic, "w").write("png")
+        run = lambda *a: subprocess.run([sys.executable, THREAD, "present", *a], capture_output=True, text=True, env=env)
+        self.assertIn("Opened", run(pic, "--now").stdout)
+        self.assertIn("notification", run("https://example.org/page").stdout)
+        for _ in range(50):
+            if os.path.exists(calls) and "open https" in open(calls).read():
+                break
+            time.sleep(0.1)
+        c = open(calls).read()
+        self.assertIn(f"desk open {pic}\n", c)
+        self.assertIn("notify -a Claude --action=open=Open --wait -- 'demo' has something to show page\n", c)
+        self.assertIn("desk open https://example.org/page\n", c)                 # the owner pressed Open
+        self.assertEqual(run("/nope/missing.png").returncode, 1)
+        ev = [x for x in self.e.logged() if x["event"] == "present"]
+        self.assertEqual([(x["target"], x["now"], x["session"]) for x in ev],
+                         [(pic, True, "s-demo"), ("https://example.org/page", False, "s-demo")])
+
     def test_signal_logs_only_for_the_stop_hook_and_keeps_its_output(self):
         self.e.run("step", "demo", "1/3", "building")
         self.assertEqual(self.e.run("signal", "demo"), "paused\t1/3\t\n")
@@ -362,8 +408,8 @@ class SettleTest(WatchBase):
         brief = self.e.run("progress", "--brief")
         self.assertIn("inter idle", brief)
         self.assertNotIn("inter working", brief)
-        line = open(os.path.join(self.e.dir, "cache", "agentic-threads.line")).read()
-        self.assertIn("○ inter", line)
+        bar = {p["name"]: p for p in json.load(open(os.path.join(self.e.dir, "cache", "agentic-threads.json")))}
+        self.assertEqual(bar["inter"]["state"], "idle")
         self.assertFalse(os.path.exists(self.added))                    # the owner stopped it: no inbox line
         stops = [json.loads(l) for l in open(self.e.log) if '"stop"' in l]
         self.assertEqual(sorted((e["thread"], e["label"], e.get("by")) for e in stops),
@@ -1257,6 +1303,18 @@ class ResultCardTest(unittest.TestCase):
         self.assertNotIn(f"`{self.pdf}`\n", c.split("## Files")[0])
         self.assertIn(f"(file://{os.path.abspath(THREAD)})", c)           # durable, outside the vault: linked
         self.assertEqual(self.results("count").strip(), "1")
+
+    def test_what_the_thread_showed_the_owner_is_on_its_card(self):
+        env = dict(self.e.env, PATH=self.scratch + ":" + os.environ["PATH"])
+        open(os.path.join(self.scratch, "notify-send"), "w").write("#!/bin/sh\n")
+        os.chmod(os.path.join(self.scratch, "notify-send"), 0o755)
+        for t in (self.pdf, "https://example.org/x"):
+            subprocess.run([sys.executable, THREAD, "present", "demo", t], capture_output=True, env=env, check=True)
+        tp = self.e.transcript("s-demo", [prompt(0), answer(60, "Done: see the report.")])
+        self.e.run("signal", "demo", "--transcript", tp)
+        files = self.card().split("## Files")[1]
+        self.assertRegex(files, r"\[\[Results/files/[^|]+/report.pdf\|report.pdf\]\] \(copied from `[^`]+`\) \(shown to the owner\)")
+        self.assertIn("- [https://example.org/x](https://example.org/x) (shown to the owner)", files)
 
     def test_a_pause_or_a_look_by_hand_writes_no_card(self):
         tp = self.e.transcript("s-demo", [prompt(0), answer(5, "half way")])

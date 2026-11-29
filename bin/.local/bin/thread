@@ -57,8 +57,15 @@
                                              A turn ended with Esc runs no Stop hook: list, progress and watch
                                              read the thread's screen and record that stop themselves
   thread step [<name>] <done>/<total> [next] a thread records how far it is (inside a thread the name comes
-                                             from $AGENTIC_THREAD), e.g. `thread step 4/7 panel QML`;
-                                             <total>/<total> is the done signal
+                                             from $AGENTIC_THREAD), e.g. `thread step 4/7 parser tests`;
+                                             <total>/<total> is the done signal. Items under "Next" that start
+                                             with "Done" (or [x], ~~) move to <name>.history beside the state
+                                             file, so the state file stays short
+  thread present [<name>] <file|url> [--now]
+                                             show the owner an image, clip or page: a desktop notification
+                                             whose Open button opens it on their screen (`desk open`); --now
+                                             opens it at once, only when the owner asked to see it. Logged
+                                             (event present) and listed in the thread's result card
   thread needs [<name>] "<what the owner has to do>" | --clear
                                              the thread waits for the owner: front matter `needs:` and a line
                                              under "Open for the owner"; run by the thread itself, a new text
@@ -387,7 +394,7 @@ def stop(name):
 
 
 def clear_progress(name):
-    """Drop a stopped thread from the progress files (panel line, bar), rebuilt like the session hook does."""
+    """Drop a stopped thread from the progress files (the bar's JSON), rebuilt like the session hook does."""
     try:
         os.remove(os.path.join(PROGRESS, name + ".json"))
     except OSError:
@@ -396,7 +403,7 @@ def clear_progress(name):
 
 
 def rebuild_progress():
-    """The panel line and the bar's JSON from the progress files, as the session hook writes them."""
+    """The bar's JSON from the progress files, as the session hook writes it."""
     items = []
     for f in glob.glob(os.path.join(PROGRESS, "*.json")):
         try:
@@ -408,10 +415,6 @@ def rebuild_progress():
     os.makedirs(cache, exist_ok=True)
     with open(os.path.join(cache, "agentic-threads.json"), "w") as f:
         json.dump(items, f)
-    mark = {"working": "● ", "needs you": "! "}
-    with open(os.path.join(cache, "agentic-threads.line"), "w") as f:
-        f.write("   ".join(mark.get(p.get("state"), "○ ") + p["name"] + " " + time.strftime("%H:%M", time.localtime(p.get("since", 0)))
-                           + (": " + p.get("detail", "")[:70] if p.get("detail") else "") for p in items) + "\n")
 
 
 def empty_prompt(target):
@@ -436,7 +439,7 @@ def input_empty(screen_e):
 
 def cmd_send(args):
     """Type TEXT into a session's input line and press Enter. One way in for everything that
-    sends for me (the agent panel), with one rule: never type into a dialog or over a draft."""
+    sends for me (the launcher's Claude mode), with one rule: never type into a dialog or over a draft."""
     now = args[:1] == ["--now"]
     args = args[1:] if now else args
     if len(args) < 2:
@@ -595,7 +598,8 @@ def protocol(name, report="normal"):
                 f"terminal window (tmux {SESSION}:{name}). Your state file is {path(name)}: keep its Goal (the "
                 "current task), Now, Next, Decisions, Where things are and Open for the owner current, facts only; "
                 "change those sections with Edit and leave the block between the --- lines at the top as it is "
-                "(`thread` keeps it). "
+                "(`thread` keeps it). Start a finished item under Next with `Done <HH:MM>:`; `thread step` moves it out to "
+                f"{history_path(name)}. To show the owner an image, clip or page: `thread present <file|url>`. "
                 "You are silent: nothing you do reaches the main chat, and it must stay that way. Never message "
                 "the main chat (no `thread send main`, no SendMessage) and never use `thread ask`; when you need "
                 "a decision, ask the owner here with AskUserQuestion. When the owner has to do something, say it "
@@ -609,7 +613,9 @@ def protocol(name, report="normal"):
     return (f"You are thread '{name}', started by the main chat. Your state file is {path(name)}: keep its "
                   "Goal, Now, Next, Decisions, Where things are and Open for the owner current, facts only; change "
                   "those sections with Edit and leave the block between the --- lines at the top as it is (`thread` "
-                  "keeps it). Split the work "
+                  "keeps it). Start a finished item under Next with `Done <HH:MM>:`; `thread step` moves it out to "
+                  f"{history_path(name)}. To show the owner an image, clip or page, `thread present <file|url>` (a "
+                  "notification with Open; `--now` only when the owner asked to see it). Split the work "
                   "into steps once you know them and record how far you are with `thread step <done>/<total> <next "
                   "step>` (e.g. `thread step 0/6 reading the repo`, then after each finished step; change the total "
                   "when the plan changes; <total>/<total> only when done and checked: that is the done signal, "
@@ -1138,14 +1144,90 @@ def cmd_step(args):
     rest = args[1:] if args and "/" not in args[0] else args
     m = re.fullmatch(r"(\d+)/(\d+)", rest[0]) if rest else None
     if not name or not m or not 0 <= int(m.group(1)) <= int(m.group(2)) or not 0 < int(m.group(2)) <= 50:
-        sys.exit("thread step [<name>] <done>/<total> [next step]   (e.g. thread step 4/7 panel QML; total 1-50)")
+        sys.exit("thread step [<name>] <done>/<total> [next step]   (e.g. thread step 4/7 parser tests; total 1-50)")
     fm, body = read(name)
     if fm is None:
         sys.exit(f"No thread '{name}'.")
     fm["progress"] = " ".join([f"{int(m.group(1))}/{int(m.group(2))}"] + rest[1:])[:120]
+    body, moved = move_done(name, body)
     write(name, fm, body)
     log_event(name, "step", fm, done=int(m.group(1)), total=int(m.group(2)), next=" ".join(rest[1:])[:120])
-    print(f"{name}: {fm['progress']}")
+    print(f"{name}: {fm['progress']}" + (f" ({moved} finished item(s) moved to {history_path(name)})" if moved else ""))
+
+
+def history_path(name):
+    """Finished Next items, moved out of the state file. No .md, so nothing takes it for a thread."""
+    return os.path.join(DIR, name + ".history")
+
+
+def move_done(name, body):
+    """Bullets under "## Next" marked finished ("- Done 20:50: ...", "- [x] ...", "- ~~...") go, with their
+    indented lines, to the end of <name>.history under the time they moved. Returns (body, how many)."""
+    m = re.search(r"^## Next\n(.*?)(?=^## |\Z)", body, re.S | re.M)
+    if not m:
+        return body, 0
+    keep, moved, cur = [], [], None
+    for line in m.group(1).splitlines(keepends=True):
+        if line.startswith("- "):
+            cur = moved if re.match(r"- (\[x\]|~~|done\b)", line, re.I) else keep
+        elif not line.startswith((" ", "\t")) or not line.strip():
+            cur = keep
+        (cur if cur is not None else keep).append(line)
+    if not moved:
+        return body, 0
+    with open(history_path(name), "a", encoding="utf-8") as f:
+        f.write(f"\n## Moved {datetime.now():%Y-%m-%d %H:%M}\n" + "".join(moved).rstrip("\n") + "\n")
+    return body[:m.start(1)] + "".join(keep) + body[m.end(1):], sum(l.startswith("- ") for l in moved)
+
+
+def cmd_present(args):
+    """Put a file or page on the owner's screen: a notification with Open, or at once with --now (only when
+    the owner asked to watch). Logged with the session, so the result card lists it."""
+    now = "--now" in args
+    args = [a for a in args if a != "--now"]
+    name, rest = own_name(args, 1)
+    if not name or len(rest) != 1:
+        sys.exit("thread present [<name>] <file|url> [--now]")
+    target = rest[0]
+    if not re.match(r"https?://", target):
+        target = os.path.abspath(os.path.expanduser(target))
+        if not os.path.exists(target):
+            sys.exit(f"No file {target}.")
+    fm = read(name)[0]
+    if fm is None:
+        sys.exit(f"No thread '{name}'.")
+    log_event(name, "present", fm, target=target, now=now)
+    desk = shutil.which("desk") or os.path.join(HOME, ".local/bin/desk")
+    if now:
+        subprocess.run([desk, "open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"Opened {target} on the owner's screen.")
+        return
+    title = f"'{name}' has something to show"
+    subprocess.Popen(["bash", "-c", 'a=$(timeout 3600 notify-send -a Claude --action=open=Open --wait -- "$1" "$2" '
+                      '2>/dev/null); [[ $a == open ]] && exec "$3" open "$4"', "_", title,
+                      os.path.basename(target.rstrip("/")) or target, desk, target],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    print(f"The owner got a notification for {target}; Open shows it on their screen.")
+
+
+def shown(session):
+    """What a thread session showed the owner with `thread present`, in order (from durations.jsonl)."""
+    out = []
+    try:
+        with open(DURATIONS, encoding="utf-8") as f:
+            for line in f:
+                if '"present"' not in line or session not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get("event") == "present" and e.get("session") == session and e.get("target") not in out:
+                    out.append(e.get("target"))
+    except OSError:
+        pass
+    return out
 
 
 def usage_module():
@@ -1884,7 +1966,7 @@ def copy_into(src, folder):
     return dest
 
 
-def collect_files(text, body, tpath, stem):
+def collect_files(text, body, tpath, stem, session=""):
     """What the result points to: files named in the answer or under "Where things are", and vault notes the
     session wrote. Short-lived files are copied next to the card (Results/files/<card>/). Returns (rewrites
     {path as written: link}, lines for the Files section)."""
@@ -1894,6 +1976,8 @@ def collect_files(text, body, tpath, stem):
     found += [(r, p) for r, p in mentioned_paths(where_section(body)) if in_vault(p) or short_lived(p)]
     found += [(p, p) for p in written_files(tpath) if in_vault(p) and os.path.isfile(p)
               and os.path.splitext(p)[1].lower() in NOTE_EXT]
+    seen = shown(session) if session else []
+    found += [(p, p) for p in seen if os.path.isfile(p) and (p, p) not in found]
     rewrites, entries, done = {}, [], {}
     for raw, real in found:
         if not result_file(real):
@@ -1916,9 +2000,12 @@ def collect_files(text, body, tpath, stem):
                 entries.append(f"- {link} (copied from `{real}`)")
         else:
             entries.append(f"- [{os.path.basename(real)}](file://{real.replace(' ', '%20')}) `{real.replace(HOME, '~', 1)}`")
+        if real in seen:
+            entries[-1] += " (shown to the owner)"
         done[real] = link
         if link:
             rewrites[raw] = link
+    entries += [f"- [{u}]({u}) (shown to the owner)" for u in seen if re.match(r"https?://", u)]
     return rewrites, entries
 
 
@@ -1984,7 +2071,7 @@ def write_card(name, fm, tpath, until=None, read_flag=None):
         card = os.path.join(RESULTS, stem + ".md")
     stem = os.path.basename(card)[:-3]
     body = read(name)[1] or ""
-    rewrites, entries = collect_files(text, body, tpath, stem)
+    rewrites, entries = collect_files(text, body, tpath, stem, session)
     entry = {"at": when.isoformat(timespec="minutes"), "hash": h, "text": relink(text, rewrites), "files": entries}
     if fresh:
         rec["results"].append(entry)
@@ -2626,6 +2713,8 @@ def main():
         if fm is None:
             sys.exit("thread show <name>")
         print(open(path(slug(rest[0]))).read())
+        if os.path.exists(history_path(slug(rest[0]))):
+            print(f"(finished items: {history_path(slug(rest[0]))})")
     elif cmd == "stop":
         if rest and rest[0] == "--all":
             # Only threads started by `thread`; adopted sessions are mine and stay.
@@ -2643,6 +2732,8 @@ def main():
         cmd_model(rest)
     elif cmd == "step":
         cmd_step(rest)
+    elif cmd == "present":
+        cmd_present(rest)
     elif cmd == "progress":
         cmd_progress(rest)
     elif cmd == "send":
@@ -2686,7 +2777,7 @@ def main():
             st = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic")
             clear_progress(n)
             # The run script and the stop hook's markers too: nothing that names the thread is left.
-            for f in (keep_path(n), told_path(n), os.path.join(RUN, n + ".sh"),
+            for f in (keep_path(n), told_path(n), history_path(n), os.path.join(RUN, n + ".sh"),
                       os.path.join(st, "last-stop", n), os.path.join(st, "paused-wake", n)):
                 try:
                     os.remove(f)
