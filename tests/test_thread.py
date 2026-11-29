@@ -1068,6 +1068,138 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(self.e.run("signal", "quiet"), "idle\t\tsilent\n")
 
 
+
+class ProjectTest(ProfileTest):
+    """Role profiles (`--profile`) and projects with a lead: the project paragraph, the cap and the note.
+    `lead` is a stand-in that prints $LEAD_JSON's file; `claude agents` lists the sessions in agents.json."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.e.dir, "repo")
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        self.common = os.path.realpath(os.path.join(self.repo, ".git"))
+        self.lead_json = os.path.join(self.e.dir, "lead.json")
+        self.agents = os.path.join(self.e.dir, "agents.json")
+        self.set_project(None)
+        with open(self.agents, "w") as f:
+            f.write("[]")
+        for tool, body in (("lead", f'cat "{self.lead_json}"'), ("claude", f'cat "{self.agents}"')):
+            with open(os.path.join(self.bin, tool), "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(self.bin, tool), 0o755)
+        self.profile("lead", "model: opus\nfolder: ~\neffort: high\nadvisor: off\nstart: Run lead status.",
+                     "You are the lead thread of one project.")
+
+    def set_project(self, name, max_threads=5):
+        data = ({"project": name, "file": "/x/projects/demo/project.md", "lead": f"{name}-lead",
+                 "integration": "integration", "max_threads": max_threads, "push": "lead", "common": self.common}
+                if name else {"project": None, "common": self.common})
+        with open(self.lead_json, "w") as f:
+            json.dump(data, f)
+
+    def live(self, *names, folder=None):
+        """State files for running threads in the repo, listed as idle sessions by `claude agents`."""
+        rows = []
+        for n in names:
+            self.e.state(n, "s-" + n)
+            self.move(n, folder or self.repo)
+            rows.append({"sessionId": "s-" + n, "state": "idle"})
+        with open(self.agents, "w") as f:
+            json.dump(rows, f)
+
+    def move(self, name, folder):
+        st = os.path.join(self.e.threads, name + ".md")
+        text = open(st).read().replace("folder: /tmp", f"folder: {folder}")
+        with open(st, "w") as f:
+            f.write(text)
+
+    def fm(self, name):
+        text = open(os.path.join(self.e.threads, name + ".md")).read().split("---\n")[1]
+        return dict(l.split(": ", 1) for l in text.splitlines() if ": " in l)
+
+    def test_role_profile_start_and_resume(self):
+        r = self.run_rc("start", "demo-lead", self.repo, "--profile", "lead", "--", "take stock")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fm = self.fm("demo-lead")
+        self.assertEqual((fm["profile"], fm["model"], fm["effort"], fm["folder"]),
+                         ("lead", "opus", "high", self.repo))
+        args = self.launched("demo-lead")
+        self.assertEqual(args[0], "First: Run lead status. Then: take stock")
+        prompt = args[args.index("--append-system-prompt") + 1]
+        self.assertIn("You are the lead thread of one project.", prompt)
+        self.assertIn("You are thread 'demo-lead'", prompt)
+        self.assertIn("demo-lead not started".replace(" not started", ""), self.run_rc("profiles").stdout)
+        self.e.run("stop", "demo-lead")
+        self.e.run("resume", "demo-lead")
+        args = self.launched("demo-lead")
+        self.assertIn("You are the lead thread", args[args.index("--append-system-prompt") + 1])
+        self.assertEqual(args[args.index("--model") + 1], "opus")
+        self.assertIn("CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1", open(os.path.join(self.e.threads, ".run",
+                                                                             "demo-lead.sh")).read())
+        r = self.run_rc("start", "x-lead", self.repo, "--profile", "lead", "--effort", "low")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("come from", r.stderr)
+        self.assertNotEqual(self.run_rc("start", "x", self.repo, "--profile", "nosuch").returncode, 0)
+
+    def test_project_paragraph_for_builders_not_the_lead(self):
+        self.set_project("demo")
+        self.e.run("start", "demo-ui", self.repo, "haiku", "--", "build the menu")
+        brief = self.launched("demo-ui")[0]
+        self.assertTrue(brief.startswith("build the menu"))
+        self.assertTrue(brief.endswith("The owner's decisions still go through `thread ask`."), brief[-200:])
+        self.assertIn("run by the lead thread 'demo-lead'", brief)
+        self.assertIn("SendMessage to its thread name", brief)
+        self.e.run("stop", "demo-ui")
+        self.e.run("resume", "demo-ui")
+        args = self.launched("demo-ui")
+        self.assertIn("run by the lead thread", args[args.index("--append-system-prompt") + 1])
+        self.e.run("start", "demo-lead", self.repo, "--profile", "lead")
+        args = self.launched("demo-lead")
+        self.assertNotIn("run by the lead thread", " ".join(args))
+        self.set_project(None)
+        self.e.run("start", "other", self.repo, "haiku", "--", "plain work")
+        self.assertNotIn("run by the lead thread", " ".join(self.launched("other")))
+
+    def test_cap_refuses_the_sixth_builder(self):
+        self.set_project("demo")
+        self.live("demo-a", "demo-b", "demo-c", "demo-d", "demo-e", "demo-lead")
+        r = self.run_rc("start", "demo-f", self.repo, "haiku", "--", "x")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("5 building threads already run in project demo", r.stderr)
+        self.assertIn("--force on the owner's word", r.stderr)
+        r = self.run_rc("start", "demo-f", self.repo, "haiku", "--force", "--", "x")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.set_project("demo", max_threads=6)
+        self.e.state("demo-g", "s-demo-g", status="stopped")
+        self.move("demo-g", self.repo)
+        self.set_project("demo", max_threads=5)
+        r = self.run_rc("resume", "demo-g")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.run_rc("resume", "demo-g", "--force").returncode, 0)
+
+    def test_note_on_the_third_thread_without_a_lead(self):
+        self.live("one")
+        r = self.run_rc("start", "two", self.repo, "haiku", "--", "x")
+        self.assertNotIn("Note:", r.stdout)
+        self.live("one", "two")
+        r = self.run_rc("start", "three", self.repo, "haiku", "--", "x")
+        self.assertIn("Note: 3 threads now work in " + self.repo, r.stdout)
+        self.assertIn("lead start <project>", r.stdout)
+        plain = os.path.join(self.e.dir, "plain")
+        os.makedirs(plain)
+        with open(self.lead_json, "w") as f:
+            f.write("{}")
+        self.live("p1", "p2", folder=plain)
+        r = self.run_rc("start", "p3", plain, "haiku", "--", "x")
+        self.assertNotIn("Note:", r.stdout)
+
+
+
+# ProjectTest reuses ProfileTest's setup and helpers, not its tests.
+for _n in [n for n in vars(ProfileTest) if n.startswith("test_")]:
+    setattr(ProjectTest, _n, None)
+
+
 RESULTS_BIN = os.path.join(os.path.dirname(THREAD), "results")
 
 

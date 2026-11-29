@@ -21,7 +21,16 @@
                                              shows only its state; when it stops the owner gets a desktop
                                              notification that says "done" or "waiting for you". Profile
                                              threads are never archived by `thread watch` unless archive: auto
-  thread profiles                            every profile with its settings and state, and its problems
+  thread start <name> <folder> --profile <p> [-- brief]
+                                             a thread of its own name and folder on profile <p> (a role
+                                             profile, e.g. lead: its prompt, model, effort, advisor and start:)
+                                             In a project of `lead` (lead project <folder>), every thread but
+                                             the lead gets the project's rules after the thread rules; start and
+                                             resume refuse a building thread past its max_threads (--force on
+                                             the owner's word). Outside a project, a start that makes three or
+                                             more live threads in one git repo prints a note to start a lead.
+  thread profiles                            every profile with its settings and state (or the threads that run
+                                             on it under other names), and its problems
                                              (unknown model or field, missing folder, no prompt); exit 1 then.
                                              Folder: $AGENTIC_PROFILES or ~/.local/share/agentic/profiles;
                                              files starting with _ (the template) and README.md are skipped
@@ -624,6 +633,74 @@ def protocol(name, report="normal"):
                   "`thread needs` within a minute with what broke, then look for the cause.")
 
 
+def lead_project(folder):
+    """`lead project <folder> --json`: the project the folder belongs to ({"project": None, "common"} outside
+    one, {} outside git), or {} when `lead` is missing or fails."""
+    try:
+        out = subprocess.run(["lead", "project", folder, "--json"], capture_output=True, text=True, timeout=20)
+        return json.loads(out.stdout or "{}") if out.returncode == 0 else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def project_paragraph(name, proj):
+    """The rules for a building thread in a project with a lead (lead-thread-plan.md section 6); "" for the
+    lead itself and outside a project."""
+    if not proj.get("project") or proj.get("lead") in (None, "", "none") or name == proj["lead"]:
+        return ""
+    lead, integ = proj["lead"], proj.get("integration") or "integration"
+    return (f"This repo is project '{proj['project']}', run by the lead thread '{lead}'. Read the project file "
+            f"{proj['file']} before your first change; it is local and never goes into the repo. Your work is a row "
+            "in its Branches table (branch, module, what done means). If there is no row for it, ask the lead "
+            "before you build. Work in your own worktree on your own branch, cut from the local branch "
+            f"`{integ}`, and stay inside your module's paths; when you need a change in another module's files or "
+            "in a shared file, ask its owner or the lead instead of making it. When the work is done: `git rebase "
+            f"{integ}`, `lead check`, `lead land`, then tell the lead in one message (branch, commit, what a "
+            "teammate should know). Never push, never start CI, never merge into another thread's branch: only "
+            "the lead pushes. Messages about the code go to the lead or the owning thread directly, with "
+            "SendMessage to its thread name as for any thread (`thread send` only for code, the owner's approvals, "
+            "--now and threads that are stopped), not through the main chat. The owner's decisions still go "
+            "through `thread ask`.")
+
+
+def git_common(folder):
+    try:
+        out = subprocess.run(["git", "-C", folder, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return os.path.realpath(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+
+
+def repo_threads(common, ag, wins, skip=()):
+    """Live threads (not stopped, not left open, not silent) whose folder is in the git repo `common`."""
+    return [t["name"] for t in all_threads() if t["name"] not in skip and not silent(t)
+            and live_state(t, ag, wins) not in ("stopped", "left open")
+            and git_common(t.get("folder") or "/nonexistent") == common]
+
+
+def check_cap(name, proj, ag, wins, force):
+    """In a project: refuse a building thread past max_threads (the lead not counted), unless --force."""
+    if not proj.get("project") or force or name == proj.get("lead"):
+        return
+    names = repo_threads(proj.get("common"), ag, wins, skip=(name, proj.get("lead")))
+    cap = int(proj.get("max_threads") or 5)
+    if len(names) >= cap:
+        sys.exit(f"{len(names)} building threads already run in project {proj['project']}: hand the work to one "
+                 f"of them ({', '.join(names)}), or --force on the owner's word")
+
+
+def lead_note(name, folder, proj, ag, wins):
+    """Outside a project: a note when this start makes three or more live threads in one git repo."""
+    if proj.get("project") or not proj.get("common"):
+        return
+    names = repo_threads(proj["common"], ag, wins, skip=(name,)) + [name]
+    if len(names) >= 3:
+        repo = os.path.dirname(proj["common"]) if proj["common"].endswith("/.git") else folder
+        print(f"Note: {len(names)} threads now work in {repo} ({', '.join(names)}) and it has no lead. More than "
+              f"two get a lead first: lead start <project> {repo}")
+
+
 def parse_profile(file):
     """(fields, prompt, problems) of a profile file. A value may end in a `# comment`; the body is the
     standing prompt, with <!-- comments --> left out."""
@@ -694,14 +771,14 @@ def advisor_launch(advisor, settings=None):
     return (["--settings", json.dumps(settings)] if settings else []), env
 
 
-def profile_launch(name, p):
+def profile_launch(name, p, extra=""):
     """(claude arguments, environment) that make a session a profile thread: the standing prompt and the thread
     rules in the system prompt (passed on every start and resume: after a compaction Claude Code renders the
     system prompt again from the launch flags), for a silent thread no SendMessage and AGENTIC_SILENT, and the
     advisor: off sets Claude Code's own switch CLAUDE_CODE_DISABLE_ADVISOR_TOOL, so the session has no advisor
     tool at all (checked in its debug log: no "[AdvisorTool]" line; advisorModel "off" only works as an invalid
     name and "" falls back to the main model); a model name overrides advisorModel for this session."""
-    args = ["--append-system-prompt", p["prompt"] + "\n\n" + protocol(name, p["report"])]
+    args = ["--append-system-prompt", p["prompt"] + "\n\n" + protocol(name, p["report"]) + ("\n\n" + extra if extra else "")]
     env = {}
     if p.get("advisor") == "off":
         env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] = "1"
@@ -732,17 +809,21 @@ def add_where(body, line):
     return head + "## Where things are" + sec.rstrip("\n") + f"\n- {line}\n" + rest
 
 
-def start_profile(p, brief):
+def start_profile(p, brief, name=None, folder=None, force=False):
     """Start the profile thread p in a new session. Its state file stays across sessions: an existing one keeps
-    its text, and the earlier session is noted under "Where things are"."""
-    name = p["name"]
+    its text, and the earlier session is noted under "Where things are". name and folder: a role profile
+    (`thread start <name> <folder> --profile <p>`), a thread of its own name and folder on that profile."""
+    name, folder = name or p["name"], folder or p["folder"]
+    p = dict(p, folder=folder)
     if p["problems"]:
-        sys.exit(f"Profile '{name}' ({p['file']}) has problems:\n- " + "\n- ".join(p["problems"]))
+        sys.exit(f"Profile '{p['name']}' ({p['file']}) has problems:\n- " + "\n- ".join(p["problems"]))
     ag, wins = agents(), windows()
+    proj = lead_project(folder)
+    check_cap(name, proj, ag, wins, force)
     old, body = read(name)
     if old and live_state(old, ag, wins) not in ("stopped", "left open"):
         sys.exit(f"Thread '{name}' already runs (dock show {name}).")
-    if name in wins:
+    if name in wins or name == "main":
         sys.exit(f"A tmux window called '{name}' already exists; close it first.")
     if name not in UNCOUNTED:
         make_room(ag, wins)
@@ -755,20 +836,22 @@ def start_profile(p, brief):
     else:
         body = body_template(p["description"] or p["prompt"].split("\n")[0][:300], p["folder"])
     sid = str(uuid.uuid4())
-    fm = {"name": name, "folder": p["folder"], "model": p["model"], "status": "running", "profile": name,
+    fm = {"name": name, "folder": p["folder"], "model": p["model"], "status": "running", "profile": p["name"],
           "report": p["report"], "archive": p["archive"], "session": sid,
           "started": datetime.now().strftime("%Y-%m-%d %H:%M"), "effort": p["effort"]}
     if p.get("advisor"):
         fm["advisor"] = p["advisor"]
     write(name, fm, body)
-    log_event(name, "start", fm, folder=p["folder"], profile=name)
-    pargs, env = profile_launch(name, p)
+    log_event(name, "start", fm, folder=p["folder"], profile=p["name"])
+    pargs, env = profile_launch(name, p, project_paragraph(name, proj))
     # The start task and the brief are the first message; without either the thread waits at its prompt.
     launch(name, p["folder"], first_message(p, brief) + pargs +
            ["-n", name, "--session-id", sid, "--model", p["model"], "--effort", p["effort"], "--autocompact", AUTOCOMPACT],
            env)
-    print(f"Thread '{name}' started from its profile ({p['model']}{', silent' if p['report'] == 'none' else ''}) "
+    print(f"Thread '{name}' started from " + ("its profile" if name == p["name"] else f"profile '{p['name']}'") +
+          f" ({p['model']}{', silent' if p['report'] == 'none' else ''}) "
           f"in {p['folder']}: tmux window {SESSION}:{name}, `dock show {name}`.")
+    lead_note(name, p["folder"], proj, ag, wins)
 
 
 def cmd_profiles(args):
@@ -784,6 +867,9 @@ def cmd_profiles(args):
         p = load_profile(n)
         fm, _ = read(n)
         state = live_state(fm, ag, wins) if fm and fm.get("profile") == n else "not started"
+        users = [t for t in all_threads() if t.get("profile") == n and t["name"] != n]
+        if users and state == "not started":
+            state = ", ".join(f"{t['name']} {live_state(t, ag, wins)}" for t in users)
         print(f"{n:20} {p['model']:16} {p['folder'].replace(HOME, '~', 1):30} report {p['report']:7} "
               f"archive {p['archive']:6} effort {p['effort']:6} " + (f"advisor {p['advisor']} " if p["advisor"] else "") + state)
         if p["description"]:
@@ -802,16 +888,29 @@ def cmd_start(args):
         i = args.index("--")
         brief, args = " ".join(args[i + 1:]), args[:i]
     # --effort and --advisor, anywhere before the brief (2026-11-29: the main chat picks them per thread).
-    opts, rest = {}, []
+    opts, rest, force = {}, [], False
     while args:
         a = args.pop(0)
-        if a in ("--effort", "--advisor"):
+        if a == "--force":
+            force = True
+        elif a in ("--effort", "--advisor", "--profile"):
             if not args:
                 sys.exit(f"thread start: {a} needs a value")
             opts[a[2:]] = args.pop(0)
         else:
             rest.append(a)
     args = rest
+    if "profile" in opts:
+        role = load_profile(slug(opts["profile"]))
+        if not role:
+            sys.exit(f"No profile '{opts['profile']}' in {PROFILES} (thread profiles)")
+        if len(args) != 2 or "effort" in opts or "advisor" in opts:
+            sys.exit(f"thread start <name> <folder> --profile {role['name']} [-- brief]: the model, effort and "
+                     f"advisor come from {role['file']}")
+        folder = os.path.abspath(os.path.expanduser(args[1]))
+        if not os.path.isdir(folder):
+            sys.exit(f"No folder {folder}")
+        return start_profile(role, brief, name=slug(args[0]), folder=folder, force=force)
     effort, advisor = opts.get("effort", "high"), opts.get("advisor", "")
     if effort not in EFFORTS:
         sys.exit(f"--effort: one of {', '.join(EFFORTS)}")
@@ -839,6 +938,8 @@ def cmd_start(args):
         sys.exit(f"Thread '{name}' already runs (dock show {name}).")
     if name in wins or name == "main":
         sys.exit(f"A tmux window called '{name}' already exists; pick another name.")
+    proj = lead_project(folder)
+    check_cap(name, proj, ag, wins, force)
     if name not in UNCOUNTED:
         make_room(ag, wins)
     sid = str(uuid.uuid4())
@@ -848,14 +949,17 @@ def cmd_start(args):
         fm["advisor"] = advisor
     write(name, fm, body_template(brief.split("\n")[0][:300], folder))
     log_event(name, "start", fm, folder=folder)
-    prompt = []
+    prompt, para = [], project_paragraph(name, proj)
     if brief:
-        prompt = [brief + "\n\n(" + protocol(name) + ")"]
+        prompt = [brief + "\n\n(" + protocol(name) + ")" + ("\n\n" + para if para else "")]
     # Effort high and the settings' advisor unless --effort / --advisor say otherwise; both stay for resumes.
     aargs, aenv = advisor_launch(advisor)
+    # Without a brief the project's rules go into the system prompt (on resume always: see cmd_resume).
+    aargs += ["--append-system-prompt", para] if para and not brief else []
     launch(name, folder, prompt + ["-n", name, "--session-id", sid, "--model", model, "--effort", effort,
                                    "--autocompact", AUTOCOMPACT] + aargs, aenv)
     print(f"Thread '{name}' started ({model}, effort {effort}, advisor {advisor or 'from settings'}) in {folder}: tmux window {SESSION}:{name}, `dock show {name}`.")
+    lead_note(name, folder, proj, ag, wins)
 
 
 def cmd_resume(args):
@@ -867,8 +971,10 @@ def cmd_resume(args):
         for n in left:
             cmd_resume([n])
         return
+    force = "--force" in args
+    args = [a for a in args if a != "--force"]
     if not args:
-        sys.exit("thread resume <name> | --open")
+        sys.exit("thread resume <name> [--force] | --open")
     name = slug(args[0])
     fm, body = read(name)
     if fm is None:
@@ -877,11 +983,14 @@ def cmd_resume(args):
     if live_state(fm, ag, wins) not in ("stopped", "left open"):
         print(f"'{name}' is running: dock show {name}")
         return
-    if name not in UNCOUNTED:
-        make_room(ag, wins)
     folder = fm.get("folder") or HOME
     if not os.path.isdir(folder):
         folder = os.path.join(DATA, "..", "claude-hub")
+    proj = lead_project(folder)
+    check_cap(name, proj, ag, wins, force)
+    para = project_paragraph(name, proj)
+    if name not in UNCOUNTED:
+        make_room(ag, wins)
     # Never written to (no transcript yet): start it fresh under the same session id.
     fresh = not glob.glob(os.path.join(HOME, ".claude/projects/*", fm.get("session", "x") + ".jsonl"))
     # Hub sessions had all of ~; through settings, because --add-dir asks for trust in every session.
@@ -892,13 +1001,15 @@ def cmd_resume(args):
         p = load_profile(fm["profile"])
         if p:
             fm["report"], fm["archive"] = p["report"], p["archive"]
-            pargs, env = profile_launch(name, p)
+            pargs, env = profile_launch(name, p, para)
             first = first_message(p)             # its start task, again on every resume
             effort = p["effort"]
             extra, aenv = advisor_launch("", hub)
         else:
             print(f"Profile '{fm['profile']}' is gone ({PROFILES}); resuming without its standing prompt.",
                   file=sys.stderr)
+    if para and not fm.get("profile"):
+        pargs = ["--append-system-prompt", para]
     launch(name, folder, first + ["--session-id" if fresh else "--resume", fm["session"], "-n", name,
                           "--model", fm.get("model", "opus"), "--effort", effort, "--autocompact", AUTOCOMPACT]
            + extra + pargs, {**aenv, **env})
