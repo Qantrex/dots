@@ -70,7 +70,9 @@
                                              the thread waits for the owner: front matter `needs:` and a line
                                              under "Open for the owner"; run by the thread itself, a new text
                                              also wakes the main chat at once ([needs] inbox line; a silent
-                                             thread: a desktop notification) while it keeps working
+                                             thread: a desktop notification) while it keeps working.
+                                             --clear as soon as the owner's answer arrives; a final done
+                                             (step N/N, or a done stop) clears a needs set before its turn began
   thread ask [<name>] [file]                 questions for the owner as JSON (stdin or file), in the shape
                                              AskUserQuestion takes: {"questions": [{question, header, options:
                                              [{label, description, preview?}], multiSelect?}]}, at most 4;
@@ -620,7 +622,7 @@ def protocol(name, report="normal"):
                 "the main chat (no `thread send main`, no SendMessage) and never use `thread ask`; when you need "
                 "a decision, ask the owner here with AskUserQuestion. When the owner has to do something, say it "
                 "plainly in your answer and record it with `thread needs \"<what>\"` (`thread needs --clear` "
-                "once done; it sends the owner a desktop notification at once). When something the owner is "
+                "as soon as the owner answers; it sends the owner a desktop notification at once). When something the owner is "
                 "waiting on breaks (a connection, a running transfer, a device), run `thread needs` within a "
                 "minute with what broke, then look for the cause. When you stop, the owner gets a desktop notification that says only 'done' or "
                 "'waiting for you'. Keep commands, code and findings in this conversation and in files in the "
@@ -650,7 +652,8 @@ def protocol(name, report="normal"):
                   "recommendation first), carry on with whatever does not depend on the answers, and end your "
                   "turn. The answers arrive as a message starting with \"Answers from the owner:\". When the "
                   "owner has to do something else (run a script, say promote), `thread needs \"<what>\"`, and "
-                  "`thread needs --clear` once it is done; the main chat hears a new needs line at once. When "
+                  "`thread needs --clear` as soon as the owner's answer or OK arrives (a final done clears an older one by "
+                  "itself); the main chat hears a new needs line at once. When "
                   "something the owner is waiting on breaks (a connection, a running transfer, a device), run "
                   "`thread needs` within a minute with what broke, then look for the cause.")
 
@@ -1167,6 +1170,8 @@ def cmd_step(args):
     fm["progress"] = " ".join([f"{int(m.group(1))}/{int(m.group(2))}"] + rest[1:])[:120]
     body, moved = move_done(name, body)
     write(name, fm, body)
+    if m.group(1) == m.group(2) and fm.get("needs") and not needs_from_this_turn(name, fm):
+        clear_needs(name)       # done: the owner's part is over (2026-11-29: prz-3d showed "needs you" when done)
     log_event(name, "step", fm, done=int(m.group(1)), total=int(m.group(2)), next=" ".join(rest[1:])[:120])
     print(f"{name}: {fm['progress']}" + (f" ({moved} finished item(s) moved to {history_path(name)})" if moved else ""))
 
@@ -1448,6 +1453,62 @@ def set_needs(name, text):
     else:
         fm.pop("needs", None)
     write(name, fm, body)
+    try:
+        if text:
+            os.makedirs(RUN, exist_ok=True)
+            with open(needs_at_path(name), "w") as f:
+                f.write(str(time.time()))
+        else:
+            os.remove(needs_at_path(name))
+    except OSError:
+        pass
+
+
+def needs_at_path(name):
+    """When the needs line was last set (a final done clears only one set before its turn began)."""
+    return os.path.join(RUN, name + ".needs-at")
+
+
+def turn_start(tpath):
+    """Unix time of the last prompt or delivered message that began a turn in the transcript, or None."""
+    start = None
+    try:
+        with open(tpath, encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()[-400:]
+    except OSError:
+        return None
+    for line in lines:
+        if '"user"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") != "user" or (e.get("isMeta") and not peer_message(e)) or "toolUseResult" in e:
+            continue
+        c = (e.get("message") or {}).get("content")
+        if isinstance(c, str) or (isinstance(c, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)):
+            start = iso_ts(e.get("timestamp", "")) or start
+    return start
+
+
+def needs_from_this_turn(name, fm, tpath=""):
+    """The needs line was set in the running turn: after its first prompt. Unknown either way: kept."""
+    try:
+        at = float(open(needs_at_path(name)).read())
+    except (OSError, ValueError):
+        return False
+    start = turn_start(tpath or transcript_of(fm.get("session", "")))
+    return start is None or at >= start
+
+
+def clear_needs(name):
+    """Drop the needs line and its told marker (the owner answered, or the thread finished)."""
+    set_needs(name, "")
+    try:
+        os.remove(told_path(name))
+    except OSError:
+        pass
 
 
 def told_path(name):
@@ -1494,11 +1555,7 @@ def cmd_needs(args):
     if fm is None:
         sys.exit(f"No thread '{name}'.")
     if rest == ["--clear"]:
-        set_needs(name, "")
-        try:
-            os.remove(told_path(name))          # the same thing breaking again is news again
-        except OSError:
-            pass
+        clear_needs(name)                       # the same thing breaking again is news again
         print(f"{name}: nothing open for the owner")
     else:
         text = " ".join(" ".join(rest).split())[:200]
@@ -1800,15 +1857,17 @@ def cmd_signal(args):
     if r and r.get("notified"):
         sent = "notified"               # `thread ask` already told the main chat: the stop hook sends no line
     label, detail = stop_label(name, fm)
-    if label == "needs" and sent != "silent" and detail == told(name):
-        # Told before and unchanged (2026-11-29: 103 of 173 needs stops since 11-22 repeated the same text, and
-        # prz-save's finished merges all read as "needs"). A thread at its last step still stops as done; any
-        # other stop only queues a line that says the needs text is old.
-        rest = {k: v for k, v in fm.items() if k != "needs"}
-        if stop_label(name, rest)[0] == "done":
-            label, detail = stop_label(name, rest)
-        else:
-            sent = "notified"           # `thread needs` already woke the main chat: the stop only queues its line
+    rest = {k: v for k, v in fm.items() if k != "needs"}
+    if label == "needs" and stop_label(name, rest)[0] == "done" and not needs_from_this_turn(name, fm, tpath):
+        # Done, with a needs from before this turn: the owner's part is over (2026-11-29: prz-3d was done but
+        # still showed "needs you" for an OK given two minutes earlier). Cleared, and the stop is a plain done.
+        clear_needs(name)
+        fm.pop("needs", None)
+        label, detail = stop_label(name, rest)
+    elif label == "needs" and sent != "silent" and detail == told(name):
+        # Told before and unchanged (2026-11-29: 103 of 173 needs stops since 11-22 repeated the same text):
+        # the stop only queues a line that says the needs text is old.
+        sent = "notified"           # `thread needs` already woke the main chat: the stop only queues its line
     if label in ("paused", "idle") and sent != "silent" and handoff:
         # A handoff between threads (last_turn), not news for the owner: the stop hook writes no inbox line and
         # wakes nobody. done, needs and questions still go, and so does a stop that answered nobody (plan step 4).
@@ -3413,7 +3472,7 @@ def main():
             st = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic")
             clear_progress(n)
             # The run script and the stop hook's markers too: nothing that names the thread is left.
-            for f in (keep_path(n), told_path(n), history_path(n), os.path.join(RUN, n + ".sh"),
+            for f in (keep_path(n), told_path(n), needs_at_path(n), history_path(n), os.path.join(RUN, n + ".sh"),
                       os.path.join(st, "last-stop", n), os.path.join(st, "paused-wake", n)):
                 try:
                     os.remove(f)

@@ -849,16 +849,43 @@ class NeedsTest(unittest.TestCase):
         self.assertEqual(len(self.sent()), 3)
         self.assertEqual(self.e.run("signal", "demo"), "needs\tlaptop is off, power it on\tnotified\n")
 
-    def test_an_unchanged_needs_at_the_last_step_stops_as_done(self):
-        self.needs("play the build once")
+    def turn(self, ago):
+        """A transcript whose last prompt came `ago` seconds from now (negative: in the future)."""
+        return self.e.transcript("s-demo", [prompt(time.time() - T0 - ago), answer(time.time() - T0 - ago + 1)])
+
+    def fm(self):
+        return open(os.path.join(self.e.threads, "demo.md")).read().split("\n---\n")[0]
+
+    def test_a_final_done_clears_a_needs_from_an_earlier_turn(self):
+        self.needs("give the OK for the merge")
+        tp = self.turn(-5)                                  # the owner's OK started a later turn
         self.e.run("step", "demo", "5/5", "merged")
-        tp = self.e.transcript("s-demo", [prompt(0), answer(5)])
         self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "done\t5/5\t\n")
-        self.e.run("step", "demo", "5/6", "one more merge")
-        self.assertEqual(self.e.run("signal", "demo"), "needs\tplay the build once\tnotified\n")
-        self.needs("play the new build")                                                # changed: needs again
+        self.assertNotIn("needs:", self.fm())
+        self.assertNotIn("give the OK", open(os.path.join(self.e.threads, "demo.md")).read())
+        self.assertFalse(os.path.exists(os.path.join(self.e.threads, ".run", "demo.needs-told")))
+
+    def test_the_last_step_clears_an_old_needs_itself(self):
+        self.needs("give the OK for the merge")
+        self.turn(-5)                                       # its transcript, found by session
+        self.e.run("step", "demo", "4/5", "merging")
+        self.assertIn("needs: give the OK", self.fm())     # not the last step: kept
+        self.e.run("step", "demo", "5/5", "merged")
+        self.assertNotIn("needs:", self.fm())
+
+    def test_a_needs_set_in_the_finishing_turn_is_kept_and_reported(self):
+        tp = self.turn(5)                                   # the turn began 5 s ago
+        self.needs("play the new build")
         self.e.run("step", "demo", "6/6", "done")
-        self.assertEqual(self.e.run("signal", "demo"), "done\t6/6\t\n")
+        self.assertIn("needs: play the new build", self.fm())
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "needs\tplay the new build\tnotified\n")
+        self.assertIn("needs: play the new build", self.fm())
+
+    def test_clear_empties_it_at_any_step(self):
+        self.needs("plug in the stick")
+        self.needs("--clear")
+        self.assertNotIn("needs:", self.fm())
+        self.assertEqual(self.e.run("signal", "demo"), "paused\t2/5\t\n")
 
     def test_set_by_the_main_chat_or_unsent_tells_nobody_and_the_stop_wakes_as_before(self):
         self.needs("demo", "plug in the stick", inside="")                             # the main chat by hand
