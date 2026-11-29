@@ -1,0 +1,925 @@
+#!/usr/bin/env python3
+"""lead: one lead thread per git repo that several Claude threads build in.
+
+The lead owns a short local project file (modules, who owns what, one row per feature branch, the pull
+requests in merge order). Building threads work on their own branches, rebase on one local integration
+branch and land there themselves with `lead land`, after the project's checks and the team-ready rules.
+Only the lead pushes to the shared remote; a pre-push hook refuses every push that has not passed.
+
+  lead start <project> <repo> [-- brief]     init if new, then the lead thread:
+                                             thread start <project>-lead <repo> --profile lead -- <brief>
+  lead init <project> <repo>                 the project folder and file (template below, never overwritten)
+                                             and the push gate; creates no branch
+  lead project [folder] --json               the project of a folder: {"project", "file", "lead",
+                                             "integration", "max_threads", "push", "common"}; outside a
+                                             project {"project": null, "common"}; not a git folder {}
+  lead status [--json]                       the project, its lead, the gate, base against the line, the
+                                             state of every planned branch (from git), unplanned branches,
+                                             threads without a row, the last landings, today's CI runs
+  lead check [--all] [--on <ref>]            in a branch's worktree: the checks (land_needs; --all: also
+                                             push_needs) without a pass stamp for HEAD's tree, then the land
+                                             rules (or the sign-off rules on <on>..HEAD when HEAD is already
+                                             on the line)
+  lead land [branch]                         the land rules, then a fast-forward of the integration branch
+  lead ready <branch> [--on <ref>] --note "<line>" [--rewrite]
+                                             sign-off of a pull request branch (the lead, or by hand)
+  lead ready --publish --note "<line>"       sign-off of the line itself, pushed under publish_as
+  lead gate [--remove]                       install or remove the pre-push hook (an older hook is chained)
+  lead pre-push <remote> <url>               the hook's check, refs on stdin
+
+Data: $XDG_DATA_HOME/agentic/projects/<project>/ (project.md, checks/, passed/, ready/, landed.log), never
+inside the repo. A session is an agent when CLAUDECODE or AGENTIC_ROLE is set; a thread's name is
+AGENTIC_THREAD. `git push --no-verify` is the owner's way around the gate.
+"""
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "agentic")
+PROJECTS = os.path.join(DATA, "projects")
+STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state")
+ZERO = "0" * 40
+GATE_MARK = "lead-gate"
+WAIVABLE = ("size", "ask_first", "docs", "top_level", "stray")
+LIST_FIELDS = ("branches", "never_push", "stray", "top_level", "docs", "ask_first", "pairs", "land_needs",
+               "push_needs")
+LAND_RULES = ("planned", "owner", "name", "never_push", "attribution", "subject", "stray", "top_level", "docs",
+              "ask_first", "pairs", "size", "checks", "ff")
+SIGNOFF_RULES = ("planned", "name", "never_push", "attribution", "subject", "stray", "top_level", "docs",
+                 "ask_first", "pairs", "size", "checks", "on_line", "base")
+PUBLISH_SKIPS = ("planned", "size", "docs", "top_level", "on_line", "name")
+HAND_PUSH_RULES = ("name", "never_push", "attribution", "stray", "top_level", "docs", "ask_first", "pairs", "size")
+LEAD_PUSH_RULES = ("name", "signed", "never_push", "attribution")
+
+TEMPLATE = """---
+project: {project}{pad_p}# short, lower case; threads are <name>-<module>, the lead is <name>-lead
+repo: {repo}{pad_r}# the main checkout; its worktrees count as the same repo
+lead: {lead}{pad_l}# none: no lead thread, only the push gate (then push: any)
+remote: origin               # the shared remote
+base: main                   # the branch pull requests go to
+integration: integration     # local branch every building thread rebases on; checked out in no worktree
+publish_as:                  # optional: remote branch name the line is pushed under (playtests, the day's CI build)
+push: lead                   # lead: only the lead thread pushes; any: every session, after the check
+max_threads: 5               # building threads at once in this repo, the lead not counted
+branches: FEAT/*, FIX/*      # names a pushed branch may have
+subject: ^(FEAT|FIX|CHORE|DOCS|REFACTOR|TEST): \\S
+author:                      # optional: the only author e-mail allowed in pushed commits
+never_push:                  # paths that must never be in a pushed commit (local rule files, plans, harnesses)
+stray: *.log, *.bak, *.orig, *~, *.tmp, *Temp*, *scratch*
+top_level:                   # new files or folders at the repo root that are allowed (empty: none)
+docs: README.md              # where a new .md may appear (a bare name: any folder, under that name)
+max_new_docs: 1              # new .md files per branch
+ask_first: .github/**        # a change here needs the owner's yes, noted in the branch's Allow cell
+pairs:                       # optional, e.g. "Assets: .meta": every file added there has its partner file
+max_files: 150               # changed files per branch and per pull request, partner files not counted
+land_needs:                  # names of the checks a branch needs before it lands
+push_needs:                  # names of the checks a pull request or publish needs on top
+# check.<name>: <command>    one line per check; runs in the branch's worktree, exit 0 passes
+---
+# {title}: project file
+
+Local working file of the lead thread. It never goes into the repo. Keep it under 100 lines: what happened
+is in `lead status` and the landing log, not here.
+
+## Modules
+| Module | Paths | Thread | What it is |
+|---|---|---|---|
+
+## Shared files
+Files several modules touch. One rule each: who edits, and how (append only, one at a time, lead only).
+| Path | Rule | Owner |
+|---|---|---|
+
+## Branches
+One row per feature, in landing order. A branch without a row cannot land or be pushed. Rows of merged
+pull requests are removed.
+| Branch | Module | Thread | Done means | Depends on | Allow |
+|---|---|---|---|---|---|
+
+## Pull requests
+The line cut into pull requests, in merge order.
+| # | Branch (cut) | On top of | State | Link |
+|---|---|---|---|---|
+
+## Team-ready means
+`lead check` covers the mechanical half. The other half is judgment, answered for every pull request:
+1. A teammate can tell from the title and description what changed and how to try it.
+2. It extends the code through the existing extension points; edits to teammates' files are few and named.
+3. Nothing in it duplicates something the repo already has (searched before adding a manager, helper or tool).
+4. New files sit where the existing tree puts that kind of file, with the repo's naming.
+5. Generators and tools that only produced assets are left out, or sit in one folder the team agreed to.
+6. One short README entry for the feature; no walkthroughs, plans or logs.
+
+## Decisions
+"""
+
+GATE = """#!/bin/sh
+# lead-gate: local team-ready check before a push. Written by `lead gate`, not part of the repo.
+# Remove with `lead gate --remove`.
+refs=$(cat)
+lead=$HOME/.local/bin/lead; [ -x "$lead" ] || lead=$(command -v lead)
+[ -n "$lead" ] || { echo "lead-gate: lead not found, push refused (lead gate --remove takes the gate out)" >&2; exit 1; }
+printf '%s\\n' "$refs" | "$lead" pre-push "$@" || exit 1
+orig=$(dirname "$0")/pre-push.before-lead-gate
+if [ -x "$orig" ]; then printf '%s\\n' "$refs" | "$orig" "$@" || exit $?; fi
+exit 0
+"""
+
+
+def die(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def git(args, cwd=None, check=False):
+    r = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode:
+        die(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def git_ok(args, cwd=None):
+    return subprocess.run(["git"] + args, cwd=cwd, capture_output=True).returncode == 0
+
+
+def common_dir(folder):
+    if not os.path.isdir(folder):
+        return None
+    d = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=folder)
+    return os.path.realpath(d) if d else None
+
+
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+# ---- the project file ---------------------------------------------------------------------------------------
+
+def parse_file(path):
+    """(fields, tables) of a project file. Front matter as in thread profiles: `key: value`, a value may end in
+    ` # comment`, lists comma separated. Tables: {section heading: [row dicts]}."""
+    text = open(path, encoding="utf-8").read()
+    m = re.match(r"---\n(.*?)\n---\n?(.*)", text, re.S)
+    if not m:
+        die(f"{path}: no front matter (a block between two --- lines at the top)")
+    fields = {}
+    for line in m.group(1).splitlines():
+        line = re.sub(r"(^|\s)#.*$", "", line).strip()
+        if ":" in line:
+            k, v = (x.strip() for x in line.split(":", 1))
+            fields[k] = v
+    for k in LIST_FIELDS:
+        fields[k] = [x.strip() for x in fields.get(k, "").split(",") if x.strip()]
+    tables, section, head = {}, None, None
+    for line in m.group(2).splitlines():
+        if line.startswith("## "):
+            section, head = line[3:].strip(), None
+            tables[section] = []
+        elif section and line.strip().startswith("|"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if head is None:
+                head = cells
+            elif not all(re.fullmatch(r":?-+:?", c) for c in cells if c):
+                tables[section].append(dict(zip(head, cells + [""] * (len(head) - len(cells)))))
+    return fields, tables
+
+
+class Project:
+    def __init__(self, path):
+        self.path = path
+        self.dir = os.path.dirname(path)
+        self.f, self.tables = parse_file(path)
+        self.name = self.f.get("project") or os.path.basename(self.dir)
+        self.repo = os.path.expanduser(self.f.get("repo", ""))
+        self.lead = self.f.get("lead") or f"{self.name}-lead"
+        self.remote = self.f.get("remote") or "origin"
+        self.base = self.f.get("base") or "main"
+        self.integration = self.f.get("integration") or "integration"
+        self.push = self.f.get("push") or ("any" if self.lead == "none" else "lead")
+        self.common = common_dir(self.repo)
+
+    def int_f(self, key, default):
+        try:
+            return int(self.f.get(key) or default)
+        except ValueError:
+            return default
+
+    def rows(self):
+        return self.tables.get("Branches", [])
+
+    def row(self, branch):
+        return next((r for r in self.rows() if r.get("Branch", "").strip("` ") == branch), None)
+
+    def base_ref(self):
+        return f"refs/remotes/{self.remote}/{self.base}"
+
+    def rev(self, ref):
+        return git(["rev-parse", "--verify", "-q", ref + "^{commit}"], cwd=self.repo)
+
+    def checks(self):
+        return {k[6:]: v for k, v in self.f.items() if k.startswith("check.")}
+
+    def json(self):
+        return {"project": self.name, "file": self.path, "lead": self.lead, "integration": self.integration,
+                "max_threads": self.int_f("max_threads", 5), "push": self.push, "common": self.common}
+
+
+def all_projects():
+    out = []
+    for p in sorted(glob.glob(os.path.join(PROJECTS, "*", "project.md"))):
+        try:
+            out.append(Project(p))
+        except SystemExit:
+            pass
+    return out
+
+
+def find_project(folder="."):
+    c = common_dir(folder)
+    if not c:
+        return None, None
+    return next((p for p in all_projects() if p.common == c), None), c
+
+
+def need_project(folder="."):
+    p, c = find_project(folder)
+    if not p:
+        die("lead: this folder is in no project (lead start <project> <repo> makes one)" if c else
+            "lead: not a git folder")
+    return p
+
+
+# ---- globs and paths ----------------------------------------------------------------------------------------
+
+def glob_re(pat):
+    out, i = "", 0
+    while i < len(pat):
+        if pat.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pat.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pat[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pat[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pat[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def matches(path, pats):
+    """`**` crosses folders, `*` does not; a pattern without / matches a name in any folder. A pattern also
+    matches everything inside a folder it matches."""
+    parts = path.strip("/").split("/")
+    for pat in pats:
+        pat = pat.strip().rstrip("/")
+        if not pat:
+            continue
+        rx = glob_re(pat)
+        if "/" not in pat:
+            if any(rx.match(x) for x in parts):
+                return True
+        elif any(rx.match("/".join(parts[:n])) for n in range(1, len(parts) + 1)):
+            return True
+    return False
+
+
+def in_module(path, paths):
+    return matches(path, paths) or any(path.startswith(p.rstrip("/") + "/") for p in paths if p)
+
+
+def split_cell(cell):
+    return [x.strip().strip("`") for x in re.split(r"[,;]", cell or "") if x.strip().strip("`")]
+
+
+# ---- the rule engine ----------------------------------------------------------------------------------------
+
+def is_agent():
+    return bool(os.environ.get("CLAUDECODE") or os.environ.get("AGENTIC_ROLE"))
+
+
+def me():
+    return os.environ.get("AGENTIC_THREAD", "")
+
+
+def range_commits(p, revs):
+    """[(sha, email, message, [paths], is_merge)] of `git log <revs>`."""
+    # \x01 and \x02 as separators: Python's strip() counts \x1c-\x1f as whitespace
+    out = git(["log", "--format=%x01%H%x02%P%x02%ae%x02%B%x02", "--name-only", "--no-renames"] + revs, cwd=p.repo)
+    res = []
+    for rec in (out or "").split("\x01")[1:]:
+        sha, parents, email, body, files = rec.split("\x02", 4)
+        res.append((sha, email, body.strip(), [x for x in files.split("\n") if x.strip()], len(parents.split()) > 1))
+    return res
+
+
+def net_diff(p, lower, tip):
+    """{path: status} from the merge base of lower and tip to tip."""
+    mb = git(["merge-base", lower, tip], cwd=p.repo) if lower else None
+    if not mb:
+        return {}, None
+    out = git(["diff", "--name-status", "--no-renames", mb, tip], cwd=p.repo) or ""
+    return {ln.split("\t", 1)[1]: ln[0] for ln in out.splitlines() if "\t" in ln}, mb
+
+
+def tree_of(p, rev):
+    return git(["rev-parse", rev + "^{tree}"], cwd=p.repo)
+
+
+def pair_partner(path, pairs):
+    """The partner path an added file needs ('' when the file is not under a pair's root)."""
+    for root, suf in pairs:
+        if path.startswith(root.rstrip("/") + "/"):
+            return path[: -len(suf)] if path.endswith(suf) else path + suf
+    return ""
+
+
+def parse_pairs(p):
+    out = []
+    for x in p.f["pairs"]:
+        if ":" in x:
+            root, suf = (y.strip() for y in x.split(":", 1))
+            if root and suf:
+                out.append((root, suf))
+    return out
+
+
+def run_rules(p, rules, branch, tip, lower=None, revs=None, row=None, needs=(), allow="", on=None,
+              remote_sha=None, pushed_name=None):
+    """(failures, warnings, waived) for one tip. lower: the range's lower end for the net diff; revs: the
+    commits to look at (default tip ^lower)."""
+    fails, warns, waived = [], [], []
+    revs = revs or ([tip, "^" + lower] if lower else [tip])
+    commits = range_commits(p, revs)
+    diff, mb = net_diff(p, lower, tip) if lower else ({}, None)
+    pairs = parse_pairs(p)
+
+    def fail(rule, what, fix, paths=()):
+        paths = list(paths)
+        shown = (": " + ", ".join(paths[:10]) + (f" (+{len(paths) - 10})" if len(paths) > 10 else "")) if paths else ""
+        line = f"{rule}: {what}{shown}. {fix}"
+        if rule in WAIVABLE and re.search(rf"\b{rule}\b", allow or ""):
+            waived.append(line)
+        else:
+            fails.append(line)
+
+    for rule in rules:
+        if rule == "planned" and not row:
+            fail("planned", f"'{branch}' has no row in Branches", f"Ask {p.lead} for a row in {p.path}")
+        elif rule == "owner" and row and is_agent() and me() and me() not in (row.get("Thread", "").strip("` "), p.lead):
+            fail("owner", f"'{branch}' belongs to {row.get('Thread') or 'nobody'}, not {me()}",
+                 f"Leave it to its thread or ask {p.lead}")
+        elif rule == "name":
+            name = pushed_name or branch
+            if name and name != p.f.get("publish_as") and not any(glob_re(b).match(name) for b in p.f["branches"]):
+                fail("name", f"branch name '{name}' matches none of {', '.join(p.f['branches']) or '(none set)'}",
+                     "Rename it: git branch -m <new name>")
+        elif rule == "never_push":
+            bad = sorted({f for c in commits if not c[4] for f in c[3] if matches(f, p.f["never_push"])})
+            if bad:
+                fail("never_push", "commits add or change paths that never leave the laptop", "Take them out of "
+                     "the history (git rebase -i is not available to threads: ask the lead)", bad)
+        elif rule == "attribution":
+            bad = [c[0][:9] for c in commits if re.search(r"co-authored-by:\s*claude|generated with claude code|"
+                                                          r"claude\.ai/code", c[2], re.I)]
+            author = p.f.get("author")
+            bad += [c[0][:9] for c in commits if author and c[1].lower() != author.lower()]
+            if bad:
+                fail("attribution", "commits with an AI trailer or another author e-mail",
+                     "Reword them without the trailer, under the project's author", sorted(set(bad)))
+        elif rule == "subject":
+            rx = p.f.get("subject")
+            bad = [f"{c[0][:9]} {c[2].splitlines()[0] if c[2] else ''}" for c in commits if not c[4] and (
+                re.match(r"(wip|tmp|fixup!|squash!)", c[2], re.I) or (rx and not re.search(rx, c[2].split("\n")[0])))]
+            if bad:
+                fail("subject", f"commit subjects that don't match {rx or 'the rule'}",
+                     "Reword them (git commit --amend for the last one)", bad)
+        elif rule == "stray":
+            bad = [f for f, s in diff.items() if s == "A" and matches(f, p.f["stray"])]
+            if bad:
+                fail("stray", "stray files added", "git rm --cached them, or add them to the Allow cell with the "
+                     "owner's yes", bad)
+        elif rule == "top_level" and mb:
+            before = set((git(["ls-tree", "--name-only", mb], cwd=p.repo) or "").splitlines())
+            after = set((git(["ls-tree", "--name-only", tip], cwd=p.repo) or "").splitlines())
+            bad = sorted(x for x in after - before if not matches(x, p.f["top_level"]))
+            if bad:
+                fail("top_level", "new entries at the repo root", "Move them where the tree puts that kind of file",
+                     bad)
+        elif rule == "docs":
+            new = [f for f, s in diff.items() if s == "A" and f.lower().endswith(".md")]
+            bad = [f for f in new if not matches(f, p.f["docs"])]
+            if bad:
+                fail("docs", f"new .md files outside {', '.join(p.f['docs']) or '(none allowed)'}",
+                     "One short README entry instead", bad)
+            limit = p.int_f("max_new_docs", 1)
+            if len(new) > limit:
+                fail("docs", f"{len(new)} new .md files, at most {limit}", "Merge them into one", new)
+        elif rule == "ask_first":
+            bad = [f for f in diff if matches(f, p.f["ask_first"])]
+            if bad:
+                fail("ask_first", "changes in paths that need the owner's yes", "Ask the owner, then note "
+                     "'ask_first (<why>, owner <date>)' in the Allow cell", bad)
+        elif rule == "pairs" and pairs:
+            tree = set((git(["ls-tree", "-r", "-t", "--name-only", tip], cwd=p.repo) or "").splitlines())
+            bad = [f for f, s in diff.items() if s == "A" and pair_partner(f, pairs)
+                   and pair_partner(f, pairs) not in tree]
+            if bad:
+                fail("pairs", "added files without their partner file", "Add the partner files (e.g. Unity's "
+                     ".meta), or remove the file", bad)
+        elif rule == "size":
+            sufs = [s for _, s in pairs]
+            files = [f for f in diff if not (pairs and pair_partner(f, pairs) and any(f.endswith(s) for s in sufs))]
+            limit = p.int_f("max_files", 150)
+            if len(files) > limit:
+                fail("size", f"{len(files)} changed files, at most {limit}", "Split the branch into smaller ones")
+        elif rule == "checks":
+            tree = tree_of(p, tip)
+            miss = [n for n in needs if not os.path.exists(os.path.join(p.dir, "passed", f"{tree}.{n}"))]
+            if miss:
+                fail("checks", f"no pass for {', '.join(miss)} on this tree", "Run lead check in the branch's "
+                     "worktree" + (" (lead check --all)" if set(miss) - set(p.f["land_needs"]) else ""))
+        elif rule == "ff":
+            line = p.rev(p.integration)
+            if not line:
+                fail("ff", f"no branch '{p.integration}'", f"{p.lead} creates it: git branch {p.integration} "
+                     f"{p.remote}/{p.base}")
+            elif not git_ok(["merge-base", "--is-ancestor", line, tip], cwd=p.repo):
+                fail("ff", f"'{branch}' is not on top of {p.integration}", f"git rebase {p.integration}, then lead "
+                     "check and lead land again")
+            if checked_out(p, p.integration):
+                fail("ff", f"{p.integration} is checked out in {checked_out(p, p.integration)}", "Check out another "
+                     "branch there (the lead tests the line in a detached worktree)")
+        elif rule == "on_line":
+            line = p.rev(p.integration)
+            if not line or not git_ok(["merge-base", "--is-ancestor", tip, line], cwd=p.repo):
+                fail("on_line", f"'{branch}' is not on the {p.integration} line", "Cut pull requests from the line")
+        elif rule == "base":
+            b = p.rev(p.base_ref())
+            if not b:
+                fail("base", f"no {p.remote}/{p.base}", f"git fetch {p.remote}")
+            elif not git_ok(["merge-base", "--is-ancestor", b, tip], cwd=p.repo):
+                fail("base", f"{p.remote}/{p.base} is not contained in '{branch}'", f"Merge {p.remote}/{p.base} "
+                     f"into {p.integration} and cut again")
+        elif rule == "signed":
+            s = signoff(p, tip)
+            if not s:
+                fail("signed", f"{tip[:9]} has no sign-off", f"lead ready {pushed_name or branch} --on <the cut "
+                     "below> --note \"<the reviewer's verdict>\"")
+            elif remote_sha and remote_sha != ZERO and not git_ok(["merge-base", "--is-ancestor", remote_sha, tip],
+                                                                  cwd=p.repo) and not s.get("rewrite"):
+                fail("signed", "not a fast-forward of the remote branch and the sign-off has no --rewrite",
+                     "Rewriting the shared remote needs the owner's yes, then lead ready ... --rewrite")
+    if row and diff:
+        mods = {m.get("Module", ""): split_cell(m.get("Paths")) for m in p.tables.get("Modules", [])}
+        paths = mods.get(row.get("Module", "").strip("` "))
+        if paths:
+            out = [f for f in diff if not in_module(f, paths)]
+            if out:
+                warns.append(f"module (warning): outside module {row.get('Module')}: " + ", ".join(out[:10]))
+        thread = row.get("Thread", "").strip("` ")
+        for s in p.tables.get("Shared files", []):
+            pats = split_cell(s.get("Path"))
+            hit = [f for f in diff if matches(f, pats)]
+            if hit and s.get("Owner", "").strip("` ") not in (thread, ""):
+                warns.append(f"shared (warning): {', '.join(hit[:5])} is shared, owner {s.get('Owner')}, rule: "
+                             f"{s.get('Rule')}")
+    return fails, warns, waived
+
+
+def report(fails, warns, waived, ok_line):
+    for x in fails:
+        print("FAIL " + x)
+    for x in warns:
+        print(x)
+    for x in waived:
+        print("waived " + x)
+    if not fails:
+        print(ok_line)
+    return 1 if fails else 0
+
+
+def worktrees(p):
+    """{branch: path} of the repo's worktrees."""
+    out, path = {}, None
+    for ln in (git(["worktree", "list", "--porcelain"], cwd=p.repo) or "").splitlines():
+        if ln.startswith("worktree "):
+            path = ln[9:]
+        elif ln.startswith("branch refs/heads/"):
+            out[ln[18:]] = path
+    return out
+
+
+def checked_out(p, branch):
+    return worktrees(p).get(branch)
+
+
+def signoff(p, sha):
+    f = os.path.join(p.dir, "ready", sha)
+    try:
+        return json.load(open(f))
+    except (OSError, ValueError):
+        return None
+
+
+def needs_for(p, all_checks):
+    return list(p.f["land_needs"]) + (list(p.f["push_needs"]) if all_checks else [])
+
+
+# ---- commands -----------------------------------------------------------------------------------------------
+
+def cmd_init(args):
+    if len(args) != 2:
+        die("lead init <project> <repo>")
+    name, repo = args[0], os.path.realpath(os.path.expanduser(args[1]))
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+        die("lead init: the project name is lower case letters, digits and dashes")
+    if not common_dir(repo):
+        die(f"lead init: {repo} is not a git repo")
+    other, _ = find_project(repo)
+    if other and other.name != name:
+        die(f"lead init: {repo} is already project '{other.name}' ({other.path})")
+    d = os.path.join(PROJECTS, name)
+    for sub in ("checks", "passed", "ready"):
+        os.makedirs(os.path.join(d, sub), exist_ok=True)
+    f = os.path.join(d, "project.md")
+    if os.path.exists(f):
+        print(f"{f} exists, left as it is")
+    else:
+        lead = f"{name}-lead"
+        pad = lambda s: " " * max(1, 29 - len(s))  # noqa: E731
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write(TEMPLATE.format(project=name, repo=repo, lead=lead, title=name.capitalize(),
+                                     pad_p=pad("project: " + name), pad_r=pad("repo: " + repo),
+                                     pad_l=pad("lead: " + lead)))
+        print(f"wrote {f}")
+    gate(Project(f))
+    p = Project(f)
+    if not p.rev(p.integration):
+        print(f"no branch '{p.integration}' yet: git -C {shlex.quote(repo)} branch {p.integration} "
+              f"{p.remote}/{p.base}")
+    return 0
+
+
+def cmd_start(args):
+    brief = []
+    if "--" in args:
+        i = args.index("--")
+        args, brief = args[:i], args[i + 1:]
+    if len(args) != 2:
+        die("lead start <project> <repo> [-- brief]")
+    if not os.path.exists(os.path.join(PROJECTS, args[0], "project.md")):
+        cmd_init(args)
+    p = Project(os.path.join(PROJECTS, args[0], "project.md"))
+    if p.lead == "none":
+        die(f"lead start: {p.path} says lead: none")
+    cmd = ["thread", "start", p.lead, p.repo, "--profile", "lead"] + (["--"] + brief if brief else [])
+    return subprocess.run(cmd).returncode
+
+
+def cmd_project(args):
+    folder = next((a for a in args if not a.startswith("-")), ".")
+    p, c = find_project(folder)
+    out = p.json() if p else ({"project": None, "common": c} if c else {})
+    print(json.dumps(out))
+    return 0
+
+
+def branch_state(p, branch, line, base):
+    tip = p.rev("refs/heads/" + branch)
+    rtip = p.rev(f"refs/remotes/{p.remote}/{branch}")
+    if not tip:
+        if rtip and base and git_ok(["merge-base", "--is-ancestor", rtip, base], cwd=p.repo):
+            return "merged into base"
+        return "pushed (no local branch)" if rtip else "not started"
+    if base and git_ok(["merge-base", "--is-ancestor", tip, base], cwd=p.repo):
+        # a branch cut from the line when the line equals base looks merged too: it has no commits of its own
+        return "merged into base" if tip != line else "no commits of its own yet"
+    if rtip == tip:
+        return "pushed"
+    if signoff(p, tip):
+        return "signed off"
+    if line and git_ok(["merge-base", "--is-ancestor", tip, line], cwd=p.repo):
+        return "landed"
+    ahead = git(["rev-list", "--count", tip, "^" + line], cwd=p.repo) if line else "?"
+    wt = checked_out(p, branch)
+    where = f", worktree {wt}" if wt else ""
+    if line and not git_ok(["merge-base", "--is-ancestor", line, tip], cwd=p.repo):
+        behind = git(["rev-list", "--count", line, "^" + tip], cwd=p.repo)
+        return f"behind the line by {behind} (rebase), {ahead} commits ahead{where}"
+    return f"in work, {ahead} commits ahead{where}"
+
+
+def gate_path(p):
+    hooks = git(["rev-parse", "--path-format=absolute", "--git-path", "hooks"], cwd=p.repo)
+    return os.path.join(hooks or os.path.join(p.common or "", "hooks"), "pre-push")
+
+
+def gate_in(p):
+    try:
+        return GATE_MARK in open(gate_path(p)).read()
+    except OSError:
+        return False
+
+
+def thread_list():
+    try:
+        out = subprocess.run(["thread", "list", "--json"], capture_output=True, text=True, timeout=20).stdout
+        return json.loads(out or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+
+
+def cmd_status(args):
+    p = need_project()
+    as_json = "--json" in args
+    line, base = p.rev("refs/heads/" + p.integration), p.rev(p.base_ref())
+    threads = thread_list()
+    lead = next((t for t in threads if t.get("name") == p.lead), None)
+    rows = [{"branch": r.get("Branch", "").strip("` "), "thread": r.get("Thread", "").strip("` "),
+             "module": r.get("Module", ""), "state": branch_state(p, r.get("Branch", "").strip("` "), line, base)}
+            for r in p.rows() if r.get("Branch", "").strip("` ")]
+    planned = {r["branch"] for r in rows}
+    unplanned = []
+    for b in (git(["for-each-ref", "--format=%(refname:short)", "refs/heads"], cwd=p.repo) or "").splitlines():
+        if b in planned or b in (p.integration, p.base):
+            continue
+        nots = [x for x in (line, base) if x]
+        if git(["rev-list", "--count", "refs/heads/" + b] + ["^" + x for x in nots], cwd=p.repo) not in ("0", None):
+            unplanned.append(b)
+    owners = {r["thread"] for r in rows}
+    loose = [t["name"] for t in threads if t.get("state") not in ("stopped", "left open", "archived")
+             and t.get("name") != p.lead and t["name"] not in owners
+             and common_dir(t.get("folder") or "/nonexistent") == p.common]
+    try:
+        landed = open(os.path.join(p.dir, "landed.log")).read().splitlines()[-5:]
+    except OSError:
+        landed = []
+    ci = os.path.join(STATE, "ci-budget", datetime.now().strftime("%Y-%m-%d") + ".log")
+    ci_runs = len(open(ci).read().splitlines()) if os.path.exists(ci) else None
+    warnings = []
+    n = len(open(p.path).read().splitlines())
+    if n > 120:
+        warnings.append(f"the project file has {n} lines (keep it under 100)")
+    if checked_out(p, p.integration):
+        warnings.append(f"{p.integration} is checked out in {checked_out(p, p.integration)}: nothing can land")
+    if not gate_in(p):
+        warnings.append("the push gate is missing: lead gate")
+    if not line:
+        warnings.append(f"no branch '{p.integration}': git -C {shlex.quote(p.repo)} branch {p.integration} "
+                        f"{p.remote}/{p.base}")
+    ahead = git(["rev-list", "--count", base, "^" + line], cwd=p.repo) if line and base else None
+    out = {"project": p.name, "file": p.path, "lead": p.lead, "lead_state": (lead or {}).get("state", "not started"),
+           "gate": gate_in(p), "base_ahead": int(ahead) if ahead else 0, "branches": rows,
+           "unplanned": unplanned, "threads_without_row": loose, "landed": landed, "ci_today": ci_runs,
+           "warnings": warnings}
+    if as_json:
+        print(json.dumps(out, indent=1))
+        return 0
+    print(f"project {p.name}: {p.path}")
+    print(f"lead {p.lead}: {out['lead_state']}; gate {'in place' if out['gate'] else 'missing'}; push: {p.push}")
+    if out["base_ahead"]:
+        print(f"{p.remote}/{p.base} is {ahead} commits ahead of {p.integration}: merge it")
+    print("Branches:" if rows else "Branches: none planned")
+    for r in rows:
+        print(f"  {r['branch']} ({r['thread'] or 'no thread'}): {r['state']}")
+    if unplanned:
+        print(f"unplanned: {len(unplanned)} local branches with work and no row: " + ", ".join(unplanned[:10]))
+    if loose:
+        print("threads in this repo without a row: " + ", ".join(loose))
+    if landed:
+        print("last landings:")
+        for x in landed:
+            print("  " + x)
+    if ci_runs is not None:
+        print(f"CI today: {ci_runs} run(s) on this machine")
+    for w in warnings:
+        print("warning: " + w)
+    return 0
+
+
+def current_branch(folder="."):
+    return git(["symbolic-ref", "--short", "-q", "HEAD"], cwd=folder)
+
+
+def opt(args, name):
+    if name in args:
+        i = args.index(name)
+        if i + 1 >= len(args):
+            die(f"lead: {name} needs a value")
+        val = args[i + 1]
+        del args[i:i + 2]
+        return val
+    return None
+
+
+def cmd_check(args):
+    p = need_project()
+    args = list(args)
+    all_checks = "--all" in args
+    on = opt(args, "--on")
+    top = git(["rev-parse", "--show-toplevel"], check=True)
+    head = git(["rev-parse", "HEAD"], cwd=top, check=True)
+    branch = current_branch(top)
+    dirty = bool(git(["status", "--porcelain", "--untracked-files=no"], cwd=top))
+    tree = tree_of(p, head)
+    needs = needs_for(p, all_checks)
+    cmds, failed = p.checks(), []
+    os.makedirs(os.path.join(p.dir, "passed"), exist_ok=True)
+    for n in needs:
+        stamp = os.path.join(p.dir, "passed", f"{tree}.{n}")
+        if os.path.exists(stamp) and not dirty:
+            print(f"check {n}: passed before on this tree")
+            continue
+        if n not in cmds:
+            print(f"FAIL check {n}: no 'check.{n}:' line in {p.path}")
+            failed.append(n)
+            continue
+        print(f"check {n}: {cmds[n]}", flush=True)
+        r = subprocess.run(cmds[n], shell=True, cwd=top, env=dict(os.environ, LEAD_PROJECT_DIR=p.dir))
+        if r.returncode:
+            print(f"FAIL check {n}: exit {r.returncode}")
+            failed.append(n)
+        elif dirty:
+            print(f"check {n}: passed, but tracked files are changed: no stamp (commit, then lead check again)")
+        else:
+            with open(stamp, "w") as f:
+                f.write(json.dumps({"name": n, "branch": branch, "commit": head, "time": now()}) + "\n")
+            print(f"check {n}: passed")
+    if not branch:
+        print("detached HEAD: only the checks ran")
+        return 1 if failed else 0
+    row = p.row(branch)
+    line = p.rev("refs/heads/" + p.integration)
+    on_line = line and git_ok(["merge-base", "--is-ancestor", head, line], cwd=p.repo)
+    if on_line:
+        lower = on or f"{p.remote}/{p.base}"
+        fails, warns, waived = run_rules(p, SIGNOFF_RULES, branch, head, lower=lower, row=row,
+                                         needs=needs_for(p, True) if all_checks else needs,
+                                         allow=(row or {}).get("Allow", ""))
+        ok = f"ready for sign-off: lead ready {branch} --on {lower} --note \"...\""
+    else:
+        fails, warns, waived = run_rules(p, LAND_RULES, branch, head, lower=p.integration if line else
+                                         f"{p.remote}/{p.base}", row=row, needs=needs,
+                                         allow=(row or {}).get("Allow", ""))
+        ok = "ready to land: lead land"
+    rc = report(fails, warns, waived, ok)
+    return 1 if failed or rc else 0
+
+
+def cmd_land(args):
+    p = need_project()
+    branch = args[0] if args else current_branch()
+    if not branch:
+        die("lead land: on no branch (lead land <branch>)")
+    tip = p.rev("refs/heads/" + branch)
+    if not tip:
+        die(f"lead land: no branch '{branch}'")
+    row = p.row(branch)
+    old = p.rev("refs/heads/" + p.integration)
+    fails, warns, waived = run_rules(p, LAND_RULES, branch, tip, lower=p.integration if old else None, row=row,
+                                     needs=p.f["land_needs"], allow=(row or {}).get("Allow", ""))
+    if report(fails, warns, waived, "rules passed"):
+        return 1
+    if old == tip:
+        print(f"'{branch}' is already the tip of {p.integration}")
+        return 0
+    r = subprocess.run(["git", "update-ref", "-m", f"lead land {branch}", "refs/heads/" + p.integration, tip, old],
+                       cwd=p.repo, capture_output=True, text=True)
+    if r.returncode:
+        die(f"lead land: {p.integration} moved meanwhile: git rebase {p.integration}, lead check, lead land")
+    subj = git(["log", "-1", "--format=%s", tip], cwd=p.repo) or ""
+    with open(os.path.join(p.dir, "landed.log"), "a") as f:
+        f.write(f"{now()} {branch} {tip[:9]} by {me() or os.environ.get('USER', 'hand')}: {subj}\n")
+    print(f"landed {branch} at {tip[:9]} on {p.integration}; tell {p.lead} in one message: branch, commit, "
+          "what a teammate should know")
+    return 0
+
+
+def cmd_ready(args):
+    p = need_project()
+    args = list(args)
+    note, on = opt(args, "--note"), opt(args, "--on")
+    rewrite, publish = "--rewrite" in args, "--publish" in args
+    args = [a for a in args if a not in ("--rewrite", "--publish")]
+    if is_agent() and me() and me() != p.lead:
+        die(f"lead ready: only {p.lead} signs off here")
+    if not note:
+        die('lead ready: --note "<the reviewer\'s verdict in one line>" is needed')
+    if publish:
+        name = p.f.get("publish_as")
+        if not name:
+            die(f"lead ready --publish: no publish_as in {p.path}")
+        tip = p.rev("refs/heads/" + p.integration)
+        if not tip:
+            die(f"lead ready: no branch '{p.integration}'")
+        rules = [r for r in SIGNOFF_RULES if r not in PUBLISH_SKIPS]
+        branch, row, on = name, None, on or f"{p.remote}/{p.base}"
+    else:
+        if len(args) != 1:
+            die('lead ready <branch> [--on <ref>] --note "<line>" [--rewrite]')
+        branch = args[0]
+        tip = p.rev("refs/heads/" + branch) or die(f"lead ready: no branch '{branch}'")
+        row, rules, on = p.row(branch), SIGNOFF_RULES, on or f"{p.remote}/{p.base}"
+    fails, warns, waived = run_rules(p, rules, branch, tip, lower=on, row=row, needs=needs_for(p, True),
+                                     allow=(row or {}).get("Allow", ""))
+    if report(fails, warns, waived, "sign-off rules passed"):
+        return 1
+    os.makedirs(os.path.join(p.dir, "ready"), exist_ok=True)
+    with open(os.path.join(p.dir, "ready", tip), "w") as f:
+        json.dump({"branch": branch, "on": on, "time": now(), "by": me() or os.environ.get("USER", "hand"),
+                   "note": note, "rewrite": rewrite, "publish": publish}, f)
+        f.write("\n")
+    print(f"signed off {branch} at {tip[:9]}: git push {p.remote} " +
+          (f"{p.integration}:{branch}" if publish else branch))
+    return 0
+
+
+def gate(p, remove=False):
+    hook = gate_path(p)
+    old = hook + ".before-lead-gate"
+    os.makedirs(os.path.dirname(hook), exist_ok=True)
+    ours = gate_in(p)
+    if remove:
+        if ours:
+            os.remove(hook)
+            if os.path.exists(old):
+                os.rename(old, hook)
+            print(f"gate removed from {hook}")
+        else:
+            print("no gate to remove")
+        return 0
+    if not ours:
+        if os.path.exists(hook):
+            if os.path.exists(old):
+                die(f"lead gate: both {hook} and {old} exist; move one away first")
+            os.rename(hook, old)
+            print(f"the old pre-push hook runs after the gate: {old}")
+        with open(hook, "w") as f:
+            f.write(GATE)
+        os.chmod(hook, 0o755)
+        print(f"gate installed: {hook}")
+    else:
+        print(f"gate in place: {hook}")
+    return 0
+
+
+def cmd_gate(args):
+    return gate(need_project(), "--remove" in args)
+
+
+def cmd_pre_push(args):
+    url = args[1] if len(args) > 1 else ""
+    refs = [ln.split() for ln in sys.stdin.read().splitlines() if len(ln.split()) == 4]
+    if url == ".":
+        return 0
+    p, _ = find_project(".")
+    if not p:
+        return 0
+    agent, name = is_agent(), me()
+    is_lead = agent and name == p.lead
+    if p.push == "lead" and agent and not is_lead:
+        print(f"lead-gate: only {p.lead} pushes here: `lead land`, then tell {p.lead}", file=sys.stderr)
+        return 1
+    rc = 0
+    for local_ref, local_sha, remote_ref, remote_sha in refs:
+        rname = remote_ref.removeprefix("refs/heads/")
+        if local_sha == ZERO:
+            print(f"lead-gate: deleting {rname} on {p.remote} needs the owner's yes each time", file=sys.stderr)
+            continue
+        if is_lead:
+            fails, warns, waived = run_rules(p, LEAD_PUSH_RULES, rname, local_sha,
+                                             revs=[local_sha, "--not", f"--remotes={p.remote}"],
+                                             remote_sha=remote_sha, pushed_name=rname)
+        else:
+            lower = f"{p.remote}/{p.base}" if p.rev(p.base_ref()) else None
+            fails, warns, waived = run_rules(p, HAND_PUSH_RULES, rname, local_sha, lower=lower,
+                                             revs=None if lower else [local_sha, "--not", f"--remotes={p.remote}"],
+                                             pushed_name=rname)
+        for x in fails:
+            print(f"lead-gate: {rname}: {x}", file=sys.stderr)
+        for x in warns + waived:
+            print(f"lead-gate: {rname}: {x}", file=sys.stderr)
+        rc |= 1 if fails else 0
+    return rc
+
+
+COMMANDS = {"start": cmd_start, "init": cmd_init, "project": cmd_project, "status": cmd_status, "check": cmd_check,
+            "land": cmd_land, "ready": cmd_ready, "gate": cmd_gate, "pre-push": cmd_pre_push}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help") or argv[0] not in COMMANDS:
+        print(__doc__.strip())
+        return 0 if argv and argv[0] in ("-h", "--help", "help") else 1
+    return COMMANDS[argv[0]](argv[1:]) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

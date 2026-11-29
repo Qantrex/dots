@@ -770,6 +770,7 @@ hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 | `dock show [--focus] [thread]` | switch your terminal on tmux `main` to a thread or the main chat (notification and bar clicks use `--focus`) |
 | `thread start/list/show/stop/resume/model/adopt` | threads (at most 5 run); `cr` reopens what a shutdown left open |
 | `thread send <name\|main> <text>` | type a message into a thread or the main chat and send it; refuses when that session is asking something or has a draft typed |
+| `lead start/status/check/land/ready/gate` | a lead thread for a repo several threads build in: a local project file (`~/.local/share/agentic/projects/<project>/`), the team-ready check, landing on a local integration branch, and a pre-push gate so only the lead pushes, after a sign-off |
 | `agentic-shell snapshot/leave-check` | what a theme could have started, and the check that leaving `root-agentic` leaves nothing running |
 | `agentic-lock [--trial [N]]` | the lock screen of `root-agentic`, with hyprlock as the fallback (see above); `--trial` unlocks by itself after N seconds. Its log: `~/.cache/agentic/lock.log` |
 | `agentic-shell workspaces` / `pin [<ws>] <thread>\|--clear` | which thread belongs to which workspace (JSON: a pin, else the folders of its windows' processes), and pinning one |
