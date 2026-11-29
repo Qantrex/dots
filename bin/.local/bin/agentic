@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The always-running main Claude chat and everything around it.
-#   agentic on [--login]   start it: tmux session "main", the chat in window 1 (named "main"), the side panel
-#                          (hidden until SUPER+SHIFT+A). --login does nothing after `agentic off`.
-#   agentic off            stop the main chat, its panel, the threads it started and the focus recorder; keeps
+#   agentic on [--login]   start it: tmux session "main", the chat in window 1 (named "main").
+#                          --login does nothing after `agentic off`.
+#   agentic off            stop the main chat, the threads it started and the focus recorder; keeps
 #                          all data and transcripts. Your own (adopted) sessions keep running.
 #                          Stays off across logins until `agentic on`.
 #   agentic status         what runs right now
@@ -11,7 +11,7 @@
 #                           inbox, usage); at login
 #   agentic doctor         check the setup; prints one line per problem, nothing when all is well
 # The chat runs in ~/.local/share/agentic/main; its rules are that folder's CLAUDE.md. Threads: `thread`.
-# Panel: `dock`. Map: `atlas`. Undo everything: `agentic off`, then revert the commits.
+# Show a session in your terminal: `dock show`. Map: `atlas`. Undo everything: `agentic off`, then revert the commits.
 
 set -u
 data="${XDG_DATA_HOME:-$HOME/.local/share}/agentic"
@@ -86,7 +86,6 @@ on)
     ensure_session
     tmux set-environment -g SSH_AUTH_SOCK "$SSH_AUTH_SOCK"
     has_main_window || start_main
-    "$HOME/.local/bin/dock" ensure >/dev/null 2>&1 &
     pgrep -f "$HOME/.local/bin/journal record" >/dev/null || setsid -f "$HOME/.local/bin/journal" record >/dev/null 2>&1
     # Every 5 minutes `thread watch` looks for threads that went quiet (the only timer of this setup).
     systemctl --user start agentic-watch.timer 2>/dev/null
@@ -95,11 +94,10 @@ on)
     else
         (atlas refresh >/dev/null 2>&1 &)
     fi
-    echo "Main chat is on (tmux window $session:main, Alt+1 in your terminal; SUPER+SHIFT+A shows the panel)."
+    echo "Main chat is on (tmux window $session:main, Alt+1 in your terminal)."
     ;;
 off)
     mkdir -p "$state"; touch "$off_flag"
-    "$HOME/.local/bin/dock" close >/dev/null 2>&1
     command -v thread >/dev/null && thread stop --all >/dev/null 2>&1   # not the adopted ones: those are mine
     pkill -f "$HOME/.local/bin/journal record" 2>/dev/null
     systemctl --user stop agentic-watch.timer 2>/dev/null
@@ -109,7 +107,7 @@ off)
         main_idle_prompt && { tmux send-keys -t "$pane" '/exit' Enter; sleep 2; }
         tmux kill-window -t "$pane" 2>/dev/null
     fi
-    echo "Main chat, panel, its threads and the focus recorder are off; data kept. 'agentic on' brings them back."
+    echo "Main chat, its threads and the focus recorder are off; data kept. 'agentic on' brings them back."
     echo "Still on: your own sessions, ssh-unlock at login (independent), failed services still queue to the inbox file."
     ;;
 brief)
@@ -150,7 +148,6 @@ doctor)
     done
     if [[ ! -e $off_flag ]]; then
         has_main_window || echo "the main chat isn't running (agentic on)"
-        "$HOME/.local/bin/dock" status 2>/dev/null | grep -q closed && echo "the side panel isn't open (dock ensure)"
         pgrep -f 'journal record' >/dev/null || echo "the focus recorder for journal isn't running (journal record, started at login)"
         systemctl --user is-active -q agentic-watch.timer || echo "the stall check timer isn't running (systemctl --user start agentic-watch.timer; agentic on starts it)"
     fi
@@ -188,7 +185,6 @@ status)
     else
         echo "main chat: not running (agentic on)"
     fi
-    "$HOME/.local/bin/dock" status 2>/dev/null
     command -v thread >/dev/null && thread list 2>/dev/null; true
     ;;
 *)

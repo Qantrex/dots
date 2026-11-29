@@ -28,8 +28,6 @@ hl.bind(mod .. " + W", hl.dsp.exec_cmd("~/.local/bin/claude-whip-light"), { desc
 hl.bind(mod .. " + CTRL + D", hl.dsp.exec_cmd("~/.local/bin/voice press"),
     { description = "Speak to the main Claude chat (hold, or tap twice)" })
 hl.bind(mod .. " + CTRL + D", hl.dsp.exec_cmd("~/.local/bin/voice release"), { release = true })
-hl.bind(mod .. " + SHIFT + A", hl.dsp.exec_cmd("~/.local/bin/dock toggle"),
-    { description = "Main Claude chat (side panel)" })
 
 hl.bind(mod .. " + SHIFT + T", hl.dsp.exec_cmd(apps.typing),    { description = "Typing test (homerow)" })
 hl.bind(mod .. " + SHIFT + E", hl.dsp.exec_cmd(apps.emoji),     { description = "Emoji picker" })

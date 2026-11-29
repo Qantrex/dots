@@ -5,7 +5,7 @@ import Quickshell
 import Quickshell.Io
 
 // The agent panel of the theme root-agentic (agentic/Panel.qml): what it shows and the
-// ways in from outside (`dock`, the theme hooks).
+// ways in from outside (the bar, the launcher, the theme hooks).
 //
 // Off unless the current theme renders agentic.json (only root-agentic does, from
 // theme/themes/root-agentic/templates/agentic.json), so every other theme keeps the shell it
@@ -133,9 +133,10 @@ Singleton {
         home.running = true;
     }
 
-    // The real Claude Code terminal of what the panel shows (the foot panel `dock` always had).
+    // The real Claude Code terminal of what the panel shows: my terminal on tmux "main" switches to it.
     function terminal(of) {
-        Quickshell.execDetached([bin + "/dock", "term", of || (target === "home" ? "main" : target)]);
+        hide();
+        Quickshell.execDetached([bin + "/dock", "show", "--focus", of || (target === "home" ? "main" : target)]);
     }
 
     function voicePress() {
@@ -331,14 +332,14 @@ Singleton {
         function toggle(): void { if (root.open) root.hide(); else root.show("main"); }
         // Named open, not show: `qs ipc call agentic show x` is read as the `qs ipc show` subcommand.
         function open(to: string): void { root.show(to || "main"); }
-        // The panel key (`dock toggle`): the thread of the workspace I'm on (ClaudeWorkspaces), else the main chat.
+        // The thread of the workspace I'm on (ClaudeWorkspaces), else the main chat.
         function openHere(): void { root.show(ClaudeWorkspaces.here || "main"); }
         function hide(): void { root.hide(); }
         function refresh(): void { conf.reload(); root.refresh(); }
         // The requests changed (`agentic-shell hold`, `release`, `answer`). A closed panel reads them when it opens.
         // Called by the hook when a request comes or goes: the bar item counts them with the panel closed too.
         function requests(): void { root.ask(); }
-        // off: this theme has no panel. `dock` and `agentic-shell snapshot` read this.
+        // off: this theme has no panel. `voice` and `agentic-shell snapshot` read this.
         function status(): string { return !root.enabled ? "off" : (root.open ? "shown " + root.target : "hidden"); }
     }
 }

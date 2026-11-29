@@ -188,7 +188,6 @@ git show 8122bbf:hypr/.config/hypr/_backup-hyprlang-2026-09-23/hyprland.conf
 | `S` | Scratchpad |
 | `ALT+F` | Maximize |
 | `D` / `SHIFT+D` | Quick ask (Claude, Sonnet) / a fresh quick ask about the clipboard, text or image (`claude-ask.sh`) |
-| `SHIFT+A` | The main Claude chat as a side panel over the current workspace (`dock`); again to hide. In the `root-agentic` theme it opens the shell's own agent panel instead. The chat itself always runs in tmux window `main:1` (`agentic`) |
 | `CTRL+S` | Screenshot region → file + clipboard |
 | `SHIFT+F` | Screenshot region (flameshot) → Claude Code → answer as a faint bottom-right overlay (`~/.config/scripts/claude-screen/`) |
 | `F1` / `F2` / `F3` | Power profile: Quiet / Performance / Balanced |
@@ -220,8 +219,8 @@ and every click opens something you can act in instead of another program.
 - **Right, exceptions** (each only while it applies): mic / camera / screen share
   in use (love), homelab problems (love) or approvals waiting (gold), vault open,
   touchpad off, power profile above Quiet, local AI on, Claude sessions waiting for
-  you (click: answer it in the side panel, middle-click: go to its terminal, right-click: dismiss;
-  `dock` / `claude-jump.sh`, fed by the session hook in claude-config), Claude usage over 70 %, RAM over 85 % (gold),
+  you (click: switch your terminal to it, `dock show --focus`; middle-click: go to its terminal; right-click:
+  dismiss; `claude-jump.sh`, fed by the session hook in claude-config), Claude usage over 70 %, RAM over 85 % (gold),
   In theme `root-agentic` these three Claude items become one agent item (`bar/AgentItem.qml`): a gold
   count of what needs you (request cards, sessions waiting, threads that need you), else how many threads
   are at work, plus the usage from 70 %. Click: the agent panel on the tab that needs you first; middle:
@@ -269,8 +268,7 @@ decides (`~/Notes/Trip` for a thread `trip`). Typing `pin` in the Claude mode
 pins the workspace to a thread instead, or unpins it (`agentic-shell pin`,
 kept in `~/.local/state/agentic/workspace-pins.json`). Such a workspace gets a
 small dot in the bar (gold: the thread needs you, white: it works, grey: it
-waits). `SUPER+SHIFT+A` opens its thread instead of the main chat, and the
-Claude mode lists it first.
+waits). The Claude mode lists it first.
 
 **Notifications:** popups top right, 5 s (critical ones stay, with a love
 border); hover pauses them. Everything stays in the history (`SUPER+N`) until
@@ -280,15 +278,15 @@ dismissed. Do Not Disturb keeps critical ones only.
 
 **Agent panel** (theme `root-agentic` only, `agentic/`, `services/Agentic.qml`):
 the main Claude chat as part of the shell, on the right edge, about 40 % wide,
-over the windows and under the bar (`SUPER+SHIFT+A`, `dock`). Tabs across the
+over the windows and under the bar (the bar's agent item, the launcher). Tabs across the
 top: `main`, one per thread (marked when it waits for you) and `home` with the
 login brief and the inbox (a badge counts what is new). A tab shows the
 conversation as text you can select, read from the transcript Claude Code
 writes (`agentic-shell feed`), and its input box sends with `thread send`:
 Enter sends, Shift+Enter is a new line. Esc hides the panel, Ctrl+Tab and
 Ctrl+Shift+Tab change the tab, and Ctrl+T (or the button on the top right)
-opens the real Claude Code terminal of that tab, the foot and tmux panel the
-other themes use. The sessions stay ordinary Claude Code in tmux, so the panel
+switches your terminal on tmux `main` to that tab's real Claude Code session
+(`dock show --focus`). The sessions stay ordinary Claude Code in tmux, so the panel
 costs no usage of its own and nothing breaks without it.
 Its text is as large as the terminal's: the theme passes foot's font size
 (`font.mono_size`, in points) as `termFontPt`, while the rest of the shell keeps
@@ -829,15 +827,15 @@ MIT — see [LICENSE](LICENSE).
 
 ## Main Claude chat and threads
 
-One Claude chat runs all the time in tmux window `main:1` and shows as a side panel on SUPER+SHIFT+A
-(a foot terminal on tmux; in the `root-agentic` theme the shell's own agent panel, see [Shell](#shell-quickshell)).
+One Claude chat runs all the time in tmux window `main:1`, which new terminals attach to (in the
+`root-agentic` theme the shell's agent panel shows it too, see [Shell](#shell-quickshell)).
 Work streams run as threads: named Claude sessions in their own tmux windows, started by the chat or by
 hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 
 | Command | What |
 |---|---|
-| `agentic on/off/status/restart` | the main chat, its panel and threads; `off` stops everything and keeps the data |
-| `dock toggle/show/hide/term` | the side panel; `dock show <thread>` shows a thread instead of the main chat. In `root-agentic` these open the shell's agent panel, and `dock term [thread]` the terminal one |
+| `agentic on/off/status/restart` | the main chat and its threads; `off` stops everything and keeps the data |
+| `dock show [--focus] [thread]` | switch your terminal on tmux `main` to a thread or the main chat (notification and bar clicks use `--focus`) |
 | `thread start/list/show/stop/resume/model/adopt` | threads (at most 5 run); `cr` reopens what a shutdown left open |
 | `thread send <name\|main> <text>` | type a message into a thread or the main chat and send it; refuses when that session is asking something or has a draft typed |
 | `agentic-shell feed/home/snapshot/leave-check` | what the agent panel reads, as JSON (a conversation, the brief and inbox), and the check that leaving `root-agentic` leaves nothing running |

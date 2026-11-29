@@ -7,7 +7,7 @@
 
 set -u
 max=1500
-skip='^(agentic-panel|claude-ask)$'
+skip='^(claude-ask)$'
 
 looks_secret() {   # one token, no spaces, 12-128 chars, at least three character classes
     local s=$1 classes=0

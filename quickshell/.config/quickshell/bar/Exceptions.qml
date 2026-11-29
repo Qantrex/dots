@@ -108,7 +108,7 @@ Island {
         visible: ClaudeWaiting.count > 0 && !Agentic.enabled
         icon: "󰭹"
         label: ClaudeWaiting.count > 1 ? String(ClaudeWaiting.count) : ""
-        tip: "Claude is waiting\n" + ClaudeWaiting.tooltip + "\nClick: answer in the side panel · middle: go to the terminal · right: dismiss all"
+        tip: "Claude is waiting\n" + ClaudeWaiting.tooltip + "\nClick: answer it in my terminal · middle: go to its terminal · right: dismiss all"
         onLeftClicked: Quickshell.execDetached([Host.home + "/.local/bin/dock", "show", "--focus", "--first"])
         onMiddleClicked: Quickshell.execDetached([Host.home + "/.config/scripts/claude-jump.sh", "--first"])
         onRightClicked: Quickshell.execDetached([Host.home + "/.config/scripts/claude-jump.sh", "--clear"])
@@ -121,7 +121,7 @@ Island {
         icon: "󰑮"
         tint: ClaudeThreads.needsMe ? Theme.gold : Theme.fg
         label: ClaudeThreads.working > 0 ? String(ClaudeThreads.working) : ""
-        tip: "Claude threads\n" + ClaudeThreads.tooltip + "\nClick: show in the side panel"
+        tip: "Claude threads\n" + ClaudeThreads.tooltip + "\nClick: show it in my terminal"
         onLeftClicked: Quickshell.execDetached([Host.home + "/.local/bin/dock", "show", "--focus", ClaudeThreads.first])
     }
 

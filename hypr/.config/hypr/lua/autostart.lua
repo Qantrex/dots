@@ -31,7 +31,7 @@ hl.on("hyprland.start", function()
     -- The quick-ask Claude window (SUPER+D) starts hidden, so it opens instantly.
     hl.exec_cmd(apps.ask .. " --preload")
 
-    -- The always-running main Claude chat in tmux window main:1 and its hidden side panel
+    -- The always-running main Claude chat in tmux window main:1
     -- (`agentic`; does nothing after `agentic off`).
     hl.exec_cmd("~/.local/bin/agentic on --login")
 
