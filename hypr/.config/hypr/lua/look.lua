@@ -118,6 +118,13 @@ hl.config({
         -- over the locked session (`agentic-lock` starts hyprlock then); without it only a TTY gets back in.
         allow_session_lock_restore = true,
     },
+
+    render = {
+        -- No automatic HDR switch in fullscreen. With the default (1) a colour-managed fullscreen app
+        -- (Chrome) put the 8-bit laptop panel into wide colour: the screen went darker and Hyprland warned
+        -- "wide color gamut is enabled but the display is not in 10-bit mode" (2026-12-01).
+        cm_auto_hdr = 0,
+    },
 })
 
 -- Curves, then the animations that use them.
