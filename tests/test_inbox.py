@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Tests for bin/.local/bin/inbox: the wake limit, replies to the main chat and the retry of a held-back wake.
+
+Run: python3 tests/test_inbox.py
+
+Everything runs in a throwaway HOME and XDG folders with tmux and `claude agents` replaced by stubs, so the real
+main chat is never typed into and the real inbox files are never touched.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+
+INBOX = os.environ.get("INBOX_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", ".local",
+                                                    "bin", "inbox")
+MAIN_CWD = "/tmp/main-chat"
+
+
+class InboxTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="inbox-test-")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTIC_", "CLAUDE", "TMUX"))}
+        self.env.update(HOME=self.dir, XDG_STATE_HOME=os.path.join(self.dir, "state"),
+                        XDG_DATA_HOME=os.path.join(self.dir, "data"), XDG_CACHE_HOME=os.path.join(self.dir, "cache"))
+        self.state = os.path.join(self.dir, "state", "agentic")
+        os.makedirs(self.state)
+        bin_, local = os.path.join(self.dir, "stubbin"), os.path.join(self.dir, ".local", "bin")
+        os.makedirs(bin_)
+        os.makedirs(local)
+        self.typed = os.path.join(self.dir, "typed")
+        stubs = {
+            # The main chat's window, an empty prompt on its screen, and every send-keys kept in a file.
+            os.path.join(bin_, "tmux"): f'case "$1" in\n'
+                                        f'  list-windows) printf "main\\t0\\t%%1\\n" ;;\n'
+                                        f'  capture-pane) echo "❯ " ;;\n'
+                                        f'  send-keys) echo "$*" >> {self.typed} ;;\n'
+                                        f'esac\nexit 0',
+            os.path.join(local, "claude"): "cat " + os.path.join(self.dir, "agents.json"),
+        }
+        for path, body in stubs.items():
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(path, 0o755)
+        self.env["PATH"] = bin_ + os.pathsep + self.env["PATH"]
+        with open(os.path.join(self.dir, "agents.json"), "w") as f:
+            json.dump([{"name": "main-chat", "status": "idle", "sessionId": "m1", "cwd": MAIN_CWD}], f)
+        self.main = os.path.join(self.dir, ".claude", "projects", MAIN_CWD.replace("/", "-"))
+        os.makedirs(self.main)
+        self.main_entries = []
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def run_inbox(self, *args):
+        r = subprocess.run([sys.executable, INBOX, *args], capture_output=True, text=True, env=self.env)
+        if r.returncode not in (0, 1):
+            raise AssertionError(f"inbox {' '.join(args)} failed: {r.stderr}")
+        return r
+
+    @staticmethod
+    def read(path):
+        with open(path) as f:
+            return f.read()
+
+    def needs(self, name, text):
+        self.run_inbox("add", "--wake", "needs", "thread", f"'{name}': needs: {text}")
+        return self.log()[-1]
+
+    def log(self):
+        try:
+            with open(os.path.join(self.state, "inbox.wake.log")) as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def main_sends(self, tool, arg, ago=1):
+        """The main chat messaged a thread `ago` seconds ago: by SendMessage or a Bash `thread send`."""
+        ts = datetime.fromtimestamp(time.time() - ago, timezone.utc).isoformat().replace("+00:00", "Z")
+        b = {"type": "tool_use", "id": f"t{len(self.main_entries)}", "name": tool,
+             "input": {"to": arg, "message": "go on"} if tool == "SendMessage" else {"command": arg}}
+        self.main_entries.append({"type": "assistant", "timestamp": ts, "message": {"content": [b]}})
+        with open(os.path.join(self.main, "m1.jsonl"), "w") as f:
+            f.writelines(json.dumps(e) + "\n" for e in self.main_entries)
+
+    def wakes(self, rows):
+        """Earlier wakes: (seconds ago, key, reply)."""
+        with open(os.path.join(self.state, "inbox.wakes"), "w") as f:
+            f.writelines(f"{time.time() - a} {k}" + (" reply" if r else "") + "\n" for a, k, r in rows)
+
+    def retry_at(self):
+        try:
+            with open(os.path.join(self.state, "inbox.retry")) as f:
+                return float(f.read())
+        except OSError:
+            return None
+
+    def test_three_unasked_wakes_per_thread_then_held_back_with_a_retry_time(self):
+        for i in range(3):
+            self.assertTrue(self.needs("demo", f"step {i}").endswith("woken"))
+        self.assertIn("skipped: wake limit", self.needs("demo", "step 3"))
+        due = self.retry_at()
+        self.assertIsNotNone(due)                         # the first of the three leaves the window then
+        self.assertAlmostEqual(due, time.time() + 600, delta=15)
+        self.assertTrue(self.needs("other", "a different thread").endswith("woken"))
+
+    def test_a_back_and_forth_with_the_main_chat_is_not_cut_off(self):
+        self.main_sends("Bash", "thread send demo 'Owner, word for word: yes'", ago=3)
+        for i in range(5):                                # each wake answers a message from the main chat
+            self.main_sends("SendMessage" if i % 2 else "Bash",
+                            "demo" if i % 2 else f"thread send demo 'answer {i}'", ago=0)
+            time.sleep(1.1)
+            self.assertTrue(self.needs("demo", f"reply {i}").endswith("woken"), self.log())
+        lines = self.read(os.path.join(self.state, "inbox.wakes")).splitlines()
+        self.assertEqual([l.split(" ")[2:] for l in lines], [["reply"]] * 5)
+
+    def test_one_message_from_the_main_chat_frees_one_wake_only(self):
+        self.main_sends("Bash", "thread send demo 'go on'", ago=5)
+        self.wakes([(300, "demo", False), (200, "demo", False)])
+        self.assertTrue(self.needs("demo", "the reply").endswith("woken"))           # the reply: not counted
+        self.assertTrue(self.needs("demo", "unasked one").endswith("woken"))          # the third unasked
+        self.assertIn("skipped: wake limit", self.needs("demo", "unasked two"))
+        self.main_sends("Bash", "thread send demonstration 'not this one'", ago=0)    # another thread's name
+        self.assertIn("skipped: wake limit", self.needs("demo", "unasked three"))
+
+    def test_the_cap_of_ten_holds_for_replies_too(self):
+        self.wakes([(100 + i, f"t{i}", True) for i in range(10)])
+        self.main_sends("SendMessage", "demo", ago=0)
+        self.assertIn("skipped: wake limit (10 in 10 min)", self.needs("demo", "a reply"))
+        self.assertAlmostEqual(self.retry_at(), time.time() - 109 + 601, delta=15)
+
+    def test_flush_skips_a_thread_at_its_limit_and_wakes_for_another(self):
+        self.wakes([(300, "busy", False), (200, "busy", False), (100, "busy", False)])
+        with open(os.path.join(self.dir, "agents.json"), "w") as f:               # main chat busy: both queue
+            json.dump([{"name": "main-chat", "status": "busy", "sessionId": "m1", "cwd": MAIN_CWD}], f)
+        self.needs("other", "an older event")
+        self.needs("busy", "the newest event")
+        with open(os.path.join(self.dir, "agents.json"), "w") as f:
+            json.dump([{"name": "main-chat", "status": "idle", "sessionId": "m1", "cwd": MAIN_CWD}], f)
+        self.run_inbox("flush")
+        self.assertTrue(self.log()[-1].endswith("flush: woken"), self.log())
+        self.assertIn("'other'", self.log()[-1])
+        self.assertIn("+1 more waiting", self.read(self.typed))
+
+    def test_a_held_back_wake_arrives_when_flushed_after_the_window(self):
+        self.wakes([(590, "demo", False), (300, "demo", False), (200, "demo", False)])
+        self.assertIn("skipped: wake limit", self.needs("demo", "held back"))
+        self.assertIsNotNone(self.retry_at())
+        time.sleep(11)                                    # the oldest wake leaves the 10 minutes
+        self.run_inbox("flush")
+        self.assertTrue(self.log()[-1].endswith("flush: woken"), self.log())
+        self.assertIn("held back", self.read(self.typed))
+        self.assertIsNone(self.retry_at())                # delivered: no retry left
+
+
+if __name__ == "__main__":
+    unittest.main()

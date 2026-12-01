@@ -365,6 +365,23 @@ class WatchTest(WatchBase):
         self.assertEqual(self.stalled_after_ten_minutes(), ["misc"])
 
 
+class InboxRetryTest(WatchBase):
+    def test_watch_flushes_the_inbox_once_a_held_back_wake_may_go(self):
+        """consult 2026-12-01: a wake the wake limit held back waited for the main chat's next stop."""
+        self.threads([("demo", "1/3 working", "idle")])
+        retry = os.path.join(self.e.dir, "state", "agentic", "inbox.retry")
+        os.makedirs(os.path.dirname(retry), exist_ok=True)
+        with open(retry, "w") as f:
+            f.write(f"{time.time() + 300:.0f}\n")
+        self.e.run("watch")
+        self.assertFalse(os.path.exists(self.added))                 # not yet: the limit still holds
+        with open(retry, "w") as f:
+            f.write(f"{time.time() - 1:.0f}\n")
+        self.e.run("watch")
+        with open(self.added) as f:
+            self.assertEqual(f.read(), "flush\n")
+
+
 class SettleTest(WatchBase):
     """A turn the owner ended with Esc runs no Stop hook: its progress said 'working' until something else wrote
     to it (2026-11-26). The screen decides: no running turn and no background work is a stop."""

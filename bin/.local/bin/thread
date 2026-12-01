@@ -2585,6 +2585,21 @@ def retire_finished(ag, wins, now=None):
     return done
 
 
+def inbox_retry(now):
+    """A wake the inbox's wake limit held back arrives by itself once the limit allows: the inbox writes when
+    (inbox.retry), and this timer flushes then, so at most 5 minutes late (consult 2026-12-01, finding 1)."""
+    f = os.path.join(os.path.dirname(PROGRESS), "inbox.retry")
+    try:
+        due = float(open(f).read())
+    except (OSError, ValueError):
+        return
+    if due <= now:
+        try:
+            subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "flush"], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def cmd_watch(args):
     """Run by a user timer every 5 minutes (started by `agentic on`). A thread still in its turn is quiet when
     its pane (digits and spinners aside), its transcript entries and its session folder (subagents) all stayed
@@ -2598,6 +2613,7 @@ def cmd_watch(args):
     now = time.time()
     settle(ag, wins, now)
     budget_check(now=now)       # a cap passed while no thread steps, or room left near a spend deadline
+    inbox_retry(now)
     if retire_finished(ag, wins, now):
         wins = windows()
     seen = set()

@@ -10,7 +10,8 @@
   inbox ack              mark everything shown
   inbox prune [--days N] drop events older than N days (default 7); `inbox collect` runs it
   inbox flush            wake the main chat for events whose wake didn't get through (the main chat's stop
-                         hook runs it, so a wake missed while it was busy arrives when it is idle again)
+                         hook runs it, so a wake missed while it was busy arrives when it is idle again;
+                         `thread watch` runs it once a wake the limit held back may go)
 
 Levels: info, broke, stalled (a thread went quiet, from `thread watch`), needs (a thread waits for the owner), questions (a thread asks the owner, see `thread
 questions`), done (a thread finished: its last step is total/total), paused N/M (a thread stopped before
@@ -26,11 +27,13 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 
 HOME = os.path.expanduser("~")
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic")
 LOG = os.path.join(STATE, "inbox.jsonl")
 MARK = os.path.join(STATE, "inbox.collected")
+RETRY = os.path.join(STATE, "inbox.retry")      # a wake the limit held back: when to flush again (thread watch)
 CLAUDE = os.path.join(HOME, ".local/bin/claude")
 
 
@@ -125,6 +128,41 @@ def log_wake(e, result):
         pass
 
 
+def main_messaged(key, agents):
+    """When the main chat last messaged thread <key> (SendMessage, `thread send` or `thread answer`), from the
+    end of its transcript; 0 when it didn't or can't be told."""
+    m = next((a for a in agents if a.get("name") == "main-chat"), None)
+    if not key or not m or not m.get("sessionId") or not m.get("cwd"):
+        return 0
+    path = os.path.join(HOME, ".claude/projects", re.sub(r"[/.]", "-", m["cwd"]), m["sessionId"] + ".jsonl")
+    cmd_re = re.compile(r"(?:^|[;&|(\s])thread\s+(?:send|answer)\s+(?:--now\s+)?['\"]?" + re.escape(key) +
+                        r"['\"]?(?:\s|$)")
+    last = 0
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 2_000_000))
+            data = f.read().decode("utf-8", "ignore")
+    except OSError:
+        return 0
+    for line in data.splitlines():
+        if '"tool_use"' not in line or key not in line:
+            continue
+        try:
+            e = json.loads(line)
+            t = datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")).timestamp()
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        for b in (e.get("message") or {}).get("content") or []:
+            if not isinstance(b, dict) or b.get("type") != "tool_use":
+                continue
+            i = b.get("input") or {}
+            if b.get("name") == "SendMessage" and str(i.get("to", "")) == key or \
+                    b.get("name") == "Bash" and cmd_re.search(str(i.get("command", ""))):
+                last = max(last, t)
+    return last
+
+
 def wake_key(e):
     """Who an event is about (a thread's name), for the per-thread wake limit."""
     m = re.match(r"'([^']+)'", e.get("text", ""))
@@ -143,29 +181,46 @@ def try_wake(e):
         return "agentic is off"   # events only queue
     # At most 3 wakes per thread (or source) in 10 minutes and 10 in all, so a thread and the main chat
     # can't wake each other in a loop, and one busy thread can't use up the wakes of the others.
+    # A wake that answers the main chat (it messaged that thread since the thread's last wake) is a reply: it
+    # counts toward the 10, not toward the thread's 3, so a back and forth with the main chat isn't cut off
+    # (consult 2026-12-01). A wake the limit holds back is retried by `thread watch` (RETRY).
     wf = os.path.join(STATE, "inbox.wakes")
-    recent = []
+    recent = []                                     # (time, key, reply)
     try:
         for line in open(wf).read().splitlines():
-            p = line.split(" ", 1)
+            p = line.split(" ")
             try:
                 t = float(p[0])
             except ValueError:
                 continue
             if time.time() - t < 600:
-                recent.append((t, p[1] if len(p) > 1 else ""))
+                recent.append((t, p[1] if len(p) > 1 else "", p[2:3] == ["reply"]))
     except OSError:
         pass
     key = wake_key(e)
-    if len(recent) >= 10 or sum(k == key for t, k in recent) >= 3:
-        return f"skipped: wake limit ({len(recent)} in 10 min)"
-    pane = main_pane()
-    if not pane:
-        return "skipped: no main chat window"
     try:
         agents = json.loads(sh([CLAUDE, "agents", "--json"]) or "[]")
     except ValueError:
         agents = []
+    mine = [t for t, k, r in recent if k == key]
+    reply = main_messaged(key, agents) > max(mine + [time.time() - 1800])
+    if len(recent) >= 10 or not reply and sum(1 for t, k, r in recent if k == key and not r) >= 3:
+        full = len(recent) >= 10
+        counted = sorted(t for t, k, r in recent if full or k == key and not r)
+        free = counted[-10 if full else -3] + 601       # when the oldest wake in the way leaves the window
+        try:
+            free = min(free, float(open(RETRY).read()))
+        except (OSError, ValueError):
+            pass
+        try:
+            with open(RETRY, "w") as f:
+                f.write(f"{free:.0f}\n")
+        except OSError:
+            pass
+        return f"skipped: wake limit ({len(recent)} in 10 min)"
+    pane = main_pane()
+    if not pane:
+        return "skipped: no main chat window"
     st = next((a.get("status") for a in agents if a.get("name") == "main-chat"), None)
     if st != "idle":
         return f"skipped: main chat is {st or 'not listed'} (inbox flush at its next stop)"
@@ -180,7 +235,8 @@ def try_wake(e):
     sh(["tmux", "send-keys", "-t", pane, "-l", msg.replace("\n", " ")])
     sh(["tmux", "send-keys", "-t", pane, "Enter"])
     with open(wf, "w") as f:
-        f.write("\n".join(f"{t} {k}" for t, k in recent + [(time.time(), key)]) + "\n")
+        f.write("\n".join(f"{t} {k}" + (" reply" if r else "") for t, k, r in recent + [(time.time(), key, reply)])
+                + "\n")
     e["shown"] = True
     items = load()
     for x in items:
@@ -191,15 +247,34 @@ def try_wake(e):
 
 
 def flush():
-    """Wake for the newest event that wanted a wake and is still unshown (from the last 2 hours)."""
+    """Wake for the newest event that wanted a wake and is still unshown (from the last 2 hours). A thread at its
+    wake limit doesn't hold back the others: the newest event of each thread is tried, newest first."""
+    retry = os.path.exists(RETRY)
+    try:
+        os.remove(RETRY)
+    except OSError:
+        pass
     pending = [e for e in load() if e.get("wake") and not e.get("shown") and time.time() - e["ts"] < 7200]
     if not pending:
         return False
-    e = dict(pending[-1])
-    if len(pending) > 1:
-        e["text"] = e["text"][:200] + f" (+{len(pending) - 1} more waiting)"
-    r = try_wake(e)
+    keys, r = set(), ""
+    for p in reversed(pending):
+        if wake_key(p) in keys:
+            continue
+        keys.add(wake_key(p))
+        e = dict(p)
+        if len(pending) > 1:
+            e["text"] = e["text"][:200] + f" (+{len(pending) - 1} more waiting)"
+        r = try_wake(e)
+        if not r.startswith("skipped: wake limit"):
+            break
     log_wake(e, "flush: " + r)
+    if retry and r.startswith(("skipped: something is typed", "skipped: a dialog")):
+        try:                                            # a held-back wake keeps its retry at the next tick
+            with open(RETRY, "w") as f:
+                f.write(f"{time.time():.0f}\n")
+        except OSError:
+            pass
     if r == "woken":
         items = load()
         for x in items:
