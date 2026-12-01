@@ -849,6 +849,24 @@ class NeedsTest(unittest.TestCase):
         except OSError:
             return []
 
+    def test_a_long_needs_line_is_kept_whole_and_only_the_inbox_line_is_shortened(self):
+        text = "Open the build page, sign in, press Publish, wait for the green tick. " * 4 + "Then send me its address."
+        out = self.needs(text)
+        self.assertIn("Then send me its address.", out)
+        with open(os.path.join(self.e.threads, "demo.md")) as f:
+            self.assertIn("needs: " + text, f.read())                         # the state file has all of it
+        line = self.sent()[0][-1]
+        self.assertLessEqual(len(line), 240)
+        self.assertTrue(line.endswith("(…, thread show demo)"), line)
+        tp = self.e.transcript("s-demo", [prompt(0), answer(5)])
+        label, detail, sent = self.e.run("signal", "demo", "--transcript", tp).rstrip("\n").split("\t")
+        self.assertEqual(label, "needs")
+        self.assertTrue(detail.endswith("(…, thread show demo)") and len(detail) <= 200, detail)
+        r = subprocess.run([sys.executable, THREAD, "needs", "x" * 1001], capture_output=True, text=True,
+                           env=dict(self.e.env, AGENTIC_THREAD="demo"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Open for the owner", r.stderr)
+
     def test_help_or_an_unknown_option_prints_the_usage_and_sets_nothing(self):
         self.assertIn("thread needs [<name>]", self.needs("--help"))
         self.assertIn("thread needs [<name>]", self.needs("demo", "-h"))

@@ -1783,6 +1783,17 @@ def told(name):
         return ""
 
 
+NEEDS_MAX = 1000
+
+
+def short_needs(name, text, room=200):
+    """A needs line for the inbox: whole when it fits, else cut with a pointer to where the rest is."""
+    if len(text) <= room:
+        return text
+    tail = f" (…, thread show {name})"
+    return text[:max(room - len(tail), 40)].rstrip() + tail
+
+
 def tell_needs(name, fm, text):
     """Tell the owner now, while the thread keeps working (2026-11-26: a thread lost its link to a device and
     nobody heard of it until it stopped): a [needs] inbox line that wakes the main chat, or for a silent thread
@@ -1793,7 +1804,8 @@ def tell_needs(name, fm, text):
     if silent(fm):
         cmd = [os.path.join(HOME, ".local/bin/desk"), "notify", f"{name}: needs you"]
     else:
-        cmd = [os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "needs", "thread", f"'{name}': needs: {text}"[:240]]
+        cmd = [os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "needs", "thread",
+               f"'{name}': needs: " + short_needs(name, text, 240 - len(f"'{name}': needs: "))]
     if not os.access(cmd[0], os.X_OK):
         return False
     try:
@@ -1822,7 +1834,12 @@ def cmd_needs(args):
         clear_needs(name)                       # the same thing breaking again is news again
         print(f"{name}: nothing open for the owner")
     else:
-        text = " ".join(" ".join(rest).split())[:200]
+        # Kept whole in the state file (2026-12-01: a cut at 200 lost a needs line's later steps); only the
+        # inbox line is shortened, with a pointer to the rest.
+        text = " ".join(" ".join(rest).split())
+        if len(text) > NEEDS_MAX:
+            sys.exit(f"thread needs: {len(text)} characters, at most {NEEDS_MAX}. Put the details under "
+                     f"\"Open for the owner\" in the state file and keep the needs line to what to do.")
         set_needs(name, text)
         # Only the thread's own call tells anyone: the main chat setting it by hand already knows.
         now = os.environ.get("AGENTIC_THREAD") == name and tell_needs(name, fm, text)
@@ -2139,7 +2156,8 @@ def cmd_signal(args):
     # Only the stop hook passes --transcript: a look by hand is not a stop.
     if tpath:
         log_event(name, "stop", fm, label=label, detail=detail)
-    print(f"{label}\t{detail}\t{sent}", flush=True)
+    # The hook makes an inbox line of it: a long needs line goes there shortened, whole in the state file.
+    print(f"{label}\t{short_needs(name, detail) if label == 'needs' else detail}\t{sent}", flush=True)
     # A done stop leaves its result card in the vault. The hook reads the line above; nothing else is printed.
     if tpath and label == "done" and not silent(fm):
         try:

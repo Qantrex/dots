@@ -632,6 +632,8 @@ def thread_items():
                           "detail": f"thread questions {name}", "since": q.get("asked")})
         elif fm.get("needs"):          # a silent thread (report: none) shows only that it needs the owner
             what = "needs you" if fm.get("report") == "none" else fm["needs"]
+            if len(what) > 240:            # kept whole in the state file
+                what = what[:210].rstrip() + f" (…, thread show {name})"
             items.append({"source": "thread", "level": "needs", "text": f"{name}: {what}",
                           "detail": f"thread status {fm.get('status', '?')}"})
         elif fm.get("status") == "running" and name in parked:
