@@ -1446,6 +1446,27 @@ class WeekTest(unittest.TestCase):
         self.assertEqual(w["total"]["advisor_calls"], 1)
         self.assertIn("demo", self.e.run("week", "--since", "2026-01-05", "--until", "2026-01-06"))
 
+    def test_a_profile_start_task_typed_again_on_resume_is_no_owner_prompt(self):
+        """consult 2026-12-01: a resume types the profile's start task into a session with earlier prompts, so it
+        is not the session's first message; it counted as an owner prompt."""
+        profiles = os.path.join(self.e.dir, "data", "agentic", "profiles")
+        os.makedirs(profiles)
+        with open(os.path.join(profiles, "stock.md"), "w") as f:
+            f.write(f"---\nmodel: haiku\nfolder: {self.e.dir}\nstart: Take stock of the open deals.\n---\nDeals.\n")
+        for name, sid, extra in (("stock", "s1", ""), ("hush", "s2", "report: none\n")):
+            with open(os.path.join(self.e.threads, name + ".md"), "w") as f:
+                f.write(f"---\nname: {name}\nfolder: /tmp\nmodel: haiku\nstatus: running\nprofile: stock\n{extra}"
+                        f"session: {sid}\n---\n\n## Goal\nx\n")
+            self.e.transcript(sid, [prompt(0, "Take stock of the open deals."), usage(5, sid + "r1"),
+                                    prompt(100, "buy the lamp"), usage(105, sid + "r2"),
+                                    prompt(5002, "Take stock of the open deals."), usage(5010, sid + "r3"),
+                                    prompt(5060, "and the chair"), usage(5070, sid + "r4")])
+        self.e.events([{"thread": n, "session": s, "event": ev, "ts": t}
+                       for n, s in (("stock", "s1"), ("hush", "s2")) for ev, t in (("start", 0), ("resume", 5000))])
+        rows = {t["thread"]: t for t in self.week()["threads"]}
+        self.assertEqual(rows["stock"]["owner"], 2)          # the lamp and the chair, not the start task twice
+        self.assertEqual(rows["hush"]["owner"], 2)           # no words kept: told by the resume's time
+
     def test_window_and_private_threads(self):
         with open(os.path.join(self.e.threads, "quiet.md"), "w") as f:
             f.write("---\nname: quiet\nfolder: /tmp\nmodel: opus\nstatus: running\nreport: none\n"
@@ -1514,6 +1535,18 @@ class ConsultTest(WeekTest):
         self.assertIn("Previous consult: 2026-01-06", p2)
         self.assertIn("push progress (owner: yes). Metric `progress_asks_per_day`: 1.0 then, 0.0 now", p2)
         self.assertNotIn("progress?", p2)
+
+    def test_the_headline_counts_wakes_the_limit_held_back_once_each(self):
+        log = os.path.join(self.e.dir, "state", "agentic", "inbox.wake.log")
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, "w") as f:
+            f.write("2026-01-05 12:00:00 [needs] \"'demo': needs: one\": skipped: wake limit (3 in 10 min)\n"
+                    "2026-01-05 12:01:00 [needs] \"'demo': needs: one\": flush: skipped: wake limit (3 in 10 min)\n"
+                    "2026-01-05 12:02:00 [needs] \"'demo': needs: two\": flush: skipped: wake limit (4 in 10 min)\n"
+                    "2026-01-05 12:03:00 [needs] \"'demo': needs: two\": woken\n"
+                    "2026-01-07 12:00:00 [needs] \"'demo': needs: later\": skipped: wake limit (3 in 10 min)\n")
+        self.consult("--since", "2026-01-05", "--until", "2026-01-06")
+        self.assertIn("| wake_limit_skips_per_day | 2.0 |", self.pack("2026-01-06"))
 
     def test_around_prints_the_exchange(self):
         self.main_transcript("m1", [prompt(0, "where is the drone?"), usage(30, "m-r1", "Here it is."),

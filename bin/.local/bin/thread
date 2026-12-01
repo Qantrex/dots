@@ -3107,11 +3107,14 @@ def settings_advisor():
         return "?"
 
 
-def classify(prompts, target, sends, brief_first=False):
+def classify(prompts, target, sends, brief_first=False, opens=(), start_key=""):
     """Who wrote each prompt of a session: "owner", "relay" (a `thread send` or SendMessage from another session,
-    matched by its words and time), "code" or "brief" (the first message of a session `thread start` began). sends: {target: [[t, key, how, sender,
-    used]]}, shared by all sessions, so one send matches one prompt only."""
-    out = []
+    matched by its words and time), "code" or "brief" (the first message of a session `thread start` began, or a
+    profile's start task, which `thread` types again on every resume). sends: {target: [[t, key, how, sender,
+    used]]}, shared by all sessions, so one send matches one prompt only. opens: the times `thread start` or
+    `thread resume` opened this session, for a profile thread with a start task (start_key: its words), so the
+    task typed right after counts as a brief even where no words are kept (consult 2026-12-01, finding 5)."""
+    out, opens = [], sorted(opens)
     for i, p in enumerate(prompts):
         if p["src"] == "peer":
             out.append("relay")
@@ -3119,7 +3122,11 @@ def classify(prompts, target, sends, brief_first=False):
         if p.get("code"):
             out.append("code")
             continue
-        if brief_first and i == 0:          # the brief `thread start` typed (newer briefs are code anyway)
+        o = next((o for o in opens if 0 <= p["t"] - o <= 120), None)
+        if o is not None:
+            opens.remove(o)                 # one brief per start or resume
+        # The brief `thread start` typed (newer briefs are code anyway), or a profile's start task.
+        if brief_first and i == 0 or o is not None or start_key and keys_match(start_key, p.get("key", "")):
             out.append("brief")
             continue
         who = "owner"
@@ -3172,9 +3179,18 @@ def week_data(since, until=None):
                 sends.setdefault(tgt, []).append([t, key, how, "main" if s["main"] else (s["thread"] or s["sid"][:8]),
                                                   False])
     started = {e["session"] for e in load_events() if e.get("event") == "start"}
+    opens, start_keys = {}, {}              # a profile thread's start task, typed on every start and resume
+    for name, fm in fms.items():
+        p = load_profile(fm["profile"]) if fm.get("profile") else None
+        if p and p["start"].strip():
+            start_keys[name] = msg_key(p["start"])
+    for e in load_events():
+        if e.get("event") in ("start", "resume") and e.get("thread") in start_keys:
+            opens.setdefault(e.get("session"), []).append(e["ts"])
     for s in sessions.values():
         tgt = "main" if s["main"] else s["thread"]
-        s["who"] = classify(s["scan"]["prompts"], tgt, sends, brief_first=s["sid"] in started) if tgt else \
+        s["who"] = classify(s["scan"]["prompts"], tgt, sends, brief_first=s["sid"] in started,
+                            opens=opens.get(s["sid"], ()), start_key=start_keys.get(s["thread"], "")) if tgt else \
             ["owner" if not p.get("code") and p["src"] != "peer" else "code" for p in s["scan"]["prompts"]]
         s["dollars"] = sum(r[2] for r in s["reqs"])
         s["advisor"] = sum(1 for r in s["reqs"] if r[1].endswith("(advisor)"))
@@ -3437,8 +3453,25 @@ def consult_metrics(w, msgs):
         "relays_per_day": per(m["relays_out"]),
         "inbox_lines_per_day": per(sum(m["inbox_lines"].values())),
         "needs_lines_per_day": per(m["inbox_lines"].get("needs", 0)),
+        "wake_limit_skips_per_day": per(wake_limit_skips(w["since"], w["until"])),
         "compactions_per_day": per(m["compactions"]),
     }
+
+
+def wake_limit_skips(since, until):
+    """Inbox events whose wake the wake limit held back at least once (inbox.wake.log), each counted once
+    however often a flush retried it."""
+    path_ = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic",
+                         "inbox.wake.log")
+    seen = set()
+    try:
+        for line in open(path_, encoding="utf-8", errors="ignore"):
+            m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (\[[^]]*\] .*?): (?:flush: )?skipped: wake limit", line)
+            if m and in_win(time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")), since, until):
+                seen.add(m.group(2))
+    except OSError:
+        pass
+    return len(seen)
 
 
 def inbox_counts(since, until):
