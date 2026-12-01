@@ -33,6 +33,8 @@ HOME = os.path.expanduser("~")
 DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "agentic")
 OUT = os.path.join(DATA, "atlas")
 THREADS = os.path.join(DATA, "threads")
+DURATIONS = os.path.join(DATA, "durations.jsonl")
+PROGRESS = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic", "progress")
 CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "agentic", "atlas.conf")
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agentic")
 SCHOOL_CACHE = os.path.join(CACHE, "queue-school.json")
@@ -613,7 +615,7 @@ def subject_name(subject, name):
 
 
 def thread_items():
-    items = []
+    items, parked = [], parked_threads()
     for f in sorted(glob.glob(os.path.join(THREADS, "*.md"))):
         fm = frontmatter(f)
         name = fm.get("name") or os.path.basename(f)[:-3]
@@ -632,7 +634,43 @@ def thread_items():
             what = "needs you" if fm.get("report") == "none" else fm["needs"]
             items.append({"source": "thread", "level": "needs", "text": f"{name}: {what}",
                           "detail": f"thread status {fm.get('status', '?')}"})
+        elif fm.get("status") == "running" and name in parked:
+            at = parked[name]
+            try:
+                p = json.load(open(os.path.join(PROGRESS, name + ".json"), encoding="utf-8"))
+            except (OSError, ValueError):
+                p = {}
+            if p.get("state") == "working" and float(p.get("at") or 0) > at["ts"]:
+                continue                # it was resumed after all
+            line = "" if fm.get("report") == "none" else " ".join(str(p.get("detail") or "").split())[:160]
+            items.append({"source": "thread", "level": "parked", "since": at["ts"],
+                          "text": f"{name}: parked since {datetime.fromtimestamp(at['ts']):%a %m-%d %H:%M} at "
+                                  f"{at.get('detail')}" + (f": {line}" if line else ""),
+                          "detail": f"thread resume {name}"})
     return items
+
+
+def parked_threads():
+    """Threads whose last turn ended paused mid-job (steps N/M, N below M) with nothing since: no step, no
+    resume, no end. The owner paused them, or they wait for an answer nobody gave. Listed until resumed or
+    archived (consult 2026-12-01, finding 3). {name: its stop event}."""
+    last = {}
+    try:
+        for line in open(DURATIONS, encoding="utf-8"):
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("event") in ("stop", "step", "start", "resume", "end") and e.get("thread"):
+                last[e["thread"]] = e
+    except OSError:
+        pass
+    out = {}
+    for name, e in last.items():
+        m = re.fullmatch(r"(\d+)/(\d+)", str(e.get("detail") or ""))
+        if e["event"] == "stop" and e.get("label") == "paused" and m and int(m.group(1)) < int(m.group(2)):
+            out[name] = e
+    return out
 
 
 CONSULT_EVERY = 7 * 86400
@@ -765,7 +803,7 @@ def queue(as_json=False):
         print(f"{titles.get(src, src)}:")
         for i in g:
             lvl = {"late": "LATE ", "due": "", "questions": "", "needs": "", "alert": "ALERT ", "warn": "WARN ",
-                   "todo": "", "blocked": "", "info": ""}.get(i["level"], "")
+                   "todo": "", "blocked": "", "info": "", "parked": ""}.get(i["level"], "")
             print(f"- {lvl}{i['text']}" + (f" ({i['detail']})" if i.get("detail") and src != "plan" else ""))
 
 

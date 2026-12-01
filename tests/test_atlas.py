@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Tests for bin/.local/bin/atlas: `atlas queue` lists threads that sit paused mid-job.
+
+Run: python3 tests/test_atlas.py
+
+Runs in a throwaway HOME and XDG folders; only the thread part of the queue is called, no other source.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ATLAS = os.environ.get("ATLAS_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", ".local",
+                                                    "bin", "atlas")
+
+
+class ParkedTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="atlas-test-")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTIC_")}
+        self.env.update(HOME=self.dir, XDG_DATA_HOME=os.path.join(self.dir, "data"),
+                        XDG_STATE_HOME=os.path.join(self.dir, "state"), XDG_CACHE_HOME=os.path.join(self.dir, "cache"),
+                        XDG_CONFIG_HOME=os.path.join(self.dir, "config"))
+        self.data = os.path.join(self.dir, "data", "agentic")
+        self.progress = os.path.join(self.dir, "state", "agentic", "progress")
+        os.makedirs(os.path.join(self.data, "threads"))
+        os.makedirs(self.progress)
+        self.t0 = time.time() - 86400
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def thread(self, name, status="running", extra="", last_line="Half done, the rest after the owner looks."):
+        with open(os.path.join(self.data, "threads", name + ".md"), "w") as f:
+            f.write(f"---\nname: {name}\nfolder: /tmp\nmodel: opus\nstatus: {status}\n{extra}---\n\n## Goal\nx\n")
+        with open(os.path.join(self.progress, name + ".json"), "w") as f:
+            json.dump({"name": name, "state": "paused", "detail": last_line, "at": self.t0}, f)
+
+    def events(self, rows):
+        with open(os.path.join(self.data, "durations.jsonl"), "w") as f:
+            for name, event, label, detail, sec in rows:
+                f.write(json.dumps({"ts": self.t0 + sec, "thread": name, "event": event, "label": label,
+                                    "detail": detail}) + "\n")
+
+    def items(self):
+        code = ("import sys, json; from importlib.machinery import SourceFileLoader; "
+                f"a = SourceFileLoader('atlas', {ATLAS!r}).load_module(); print(json.dumps(a.thread_items()))")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {i["text"].split(":")[0]: i for i in json.loads(r.stdout)}
+
+    def test_a_thread_paused_mid_job_is_parked_until_resumed_or_archived(self):
+        for n in ("parked", "resumed", "finished", "archived", "stopped", "noted", "hush"):
+            self.thread(n, status={"archived": "archived", "stopped": "stopped"}.get(n, "running"),
+                        extra="needs: look at the render\n" if n == "noted" else
+                        "report: none\n" if n == "hush" else "")
+        self.events([(n, "step", "", "", 0) for n in ("parked", "resumed", "finished", "archived", "stopped",
+                                                      "noted", "hush")] +
+                    [("parked", "stop", "paused", "9/10", 60), ("resumed", "stop", "paused", "2/5", 60),
+                     ("resumed", "resume", "", "", 120), ("finished", "stop", "done", "5/5", 60),
+                     ("archived", "stop", "paused", "1/3", 60), ("stopped", "stop", "paused", "1/3", 60),
+                     ("noted", "stop", "paused", "1/3", 60), ("hush", "stop", "paused", "4/6", 60)])
+        items = self.items()
+        self.assertEqual(sorted(i for i, x in items.items() if x["level"] == "parked"), ["hush", "parked"])
+        self.assertIn("parked since ", items["parked"]["text"])
+        self.assertIn("at 9/10: Half done, the rest after the owner looks.", items["parked"]["text"])
+        self.assertEqual(items["parked"]["detail"], "thread resume parked")
+        self.assertNotIn("Half done", items["hush"]["text"])         # a silent thread shows no words
+        self.assertEqual(items["noted"]["level"], "needs")            # listed once, for what it needs
+
+
+if __name__ == "__main__":
+    unittest.main()
