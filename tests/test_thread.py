@@ -849,6 +849,15 @@ class NeedsTest(unittest.TestCase):
         except OSError:
             return []
 
+    def test_help_or_an_unknown_option_prints_the_usage_and_sets_nothing(self):
+        self.assertIn("thread needs [<name>]", self.needs("--help"))
+        self.assertIn("thread needs [<name>]", self.needs("demo", "-h"))
+        r = subprocess.run([sys.executable, THREAD, "needs", "--soon", "later"], capture_output=True, text=True,
+                           env=dict(self.e.env, AGENTIC_THREAD="demo"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("needs:", open(os.path.join(self.e.threads, "demo.md")).read())
+        self.assertEqual(self.sent(), [])
+
     def test_a_new_needs_line_wakes_the_main_chat_once_and_the_stop_only_queues(self):
         out = self.needs("SSH to the laptop dropped at 20:18")
         self.assertIn("told now", out)

@@ -1808,9 +1808,13 @@ def tell_needs(name, fm, text):
 
 
 def cmd_needs(args):
+    usage = 'thread needs [<name>] "<what the owner has to do>" | --clear'
     name, rest = own_name(args, 1)
-    if not name or not rest:
-        sys.exit('thread needs [<name>] "<what the owner has to do>" | --clear')
+    if rest[:1] in (["-h"], ["--help"]):
+        print(usage)                            # a usage request is never the owner's to-do (2026-12-01)
+        return
+    if not name or not rest or rest != ["--clear"] and re.match(r"--?[A-Za-z]", rest[0]):
+        sys.exit(usage)
     fm = read(name)[0]
     if fm is None:
         sys.exit(f"No thread '{name}'.")
