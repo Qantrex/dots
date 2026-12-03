@@ -2562,6 +2562,14 @@ def cmd_result(args):
 
 WATCH = os.path.join(os.path.dirname(PROGRESS), "watch")
 QUIET = 600
+# A thread whose work runs in the background (a shell, a check waiting for heavy.lock) is quiet on screen by
+# design, so the screen rule above leaves it alone. It looks stalled when its transcript and subagents stayed
+# still for STALL_AFTER and the processes it started used no CPU either (consult 2026-12-03: a check waiting on
+# its own caller's lock for 32 min, a sleep loop polling for runs that had finished). A sleep loop costs about
+# 2 s of CPU in 5 min, a build hundreds: busy means at least STALL_CPU of one core.
+STALL_AFTER = 20 * 60
+STALL_CPU = float(os.environ.get("THREAD_STALL_CPU", "0.05"))
+SHELLS = {"bash", "zsh", "sh", "dash", "fish"}
 
 
 def last_tool(tpath):
@@ -3104,6 +3112,181 @@ def cmd_bare_audit(args):
     return 1
 
 
+def proc_snapshot():
+    """{pid: (ppid, start ticks, CPU seconds of it and its reaped children)} of every process."""
+    out, hz = {}, os.sysconf("SC_CLK_TCK")
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            f = open(f"/proc/{d}/stat").read().rsplit(")", 1)[1].split()
+            out[int(d)] = (int(f[1]), int(f[19]), sum(int(x) for x in f[11:15]) / hz)
+        except (OSError, IndexError, ValueError):
+            pass
+    return out
+
+
+def proc_kids(snap):
+    kids = {}
+    for pid, (ppid, _, _) in snap.items():
+        kids.setdefault(ppid, []).append(pid)
+    return kids
+
+
+def subtree(pid, kids):
+    out, todo = [], [pid]
+    while todo:
+        q = todo.pop()
+        out.append(q)
+        todo.extend(kids.get(q, []))
+    return out
+
+
+def work_tree(claude_pid, snap, kids):
+    """The processes a session started: its shells and everything under them (not its MCP servers or LSPs)."""
+    out = []
+    for k in kids.get(claude_pid, []):
+        try:
+            comm = open(f"/proc/{k}/comm").read().strip()
+        except OSError:
+            continue
+        if comm in SHELLS:
+            out.extend(subtree(k, kids))
+    return out
+
+
+def cpu_used(pids, prev, snap):
+    """CPU seconds the processes used since the previous snapshot (a process new since then: all of it)."""
+    total = 0.0
+    for q in pids:
+        cur = snap.get(q)
+        if not cur:
+            continue
+        old = prev.get(str(q))
+        total += cur[2] - (old[1] if old and old[0] == cur[1] else 0.0)
+    return total
+
+
+def file_locks():
+    """/proc/locks as (pid, (major, minor, inode), blocked)."""
+    out = []
+    try:
+        lines = open("/proc/locks").read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        f = line.split()
+        blocked = len(f) > 1 and f[1] == "->"
+        if blocked:
+            del f[1]
+        try:
+            maj, mnr, ino = f[5].split(":")
+            out.append((int(f[4]), (int(maj, 16), int(mnr, 16), int(ino)), blocked))
+        except (IndexError, ValueError):
+            continue
+    return out
+
+
+def proc_thread(pid, snap):
+    """The thread a process works for, from AGENTIC_THREAD in its or an ancestor's environment."""
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            env = open(f"/proc/{pid}/environ", "rb").read().decode(errors="replace").split("\0")
+            name = next((e[15:] for e in env if e.startswith("AGENTIC_THREAD=") and e[15:]), "")
+            if name:
+                return name
+        except OSError:
+            pass
+        pid = (snap.get(pid) or (0,))[0]
+    return ""
+
+
+def locked_file(pid, key):
+    try:
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            path = os.path.realpath(f"/proc/{pid}/fd/{fd}")
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) == key:
+                return path
+    except OSError:
+        pass
+    return "a file"
+
+
+def cmd_of(pid):
+    try:
+        return " ".join(open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")).strip()
+    except OSError:
+        return ""
+
+
+def tree_state(tree, cpu):
+    """(busy, what): whether the work tree uses CPU or queues behind a lock whose holder does, and in words
+    what it is doing. cpu = {"prev", "snap", "kids", "locks", "busy"}; busy(pids) is the CPU test."""
+    if cpu["busy"](tree):
+        return True, "its processes use CPU"
+    own = set(tree)
+    for pid, key, blocked in cpu["locks"]:
+        if not blocked or pid not in own:
+            continue
+        for h, k, b in cpu["locks"]:
+            if k != key or b:
+                continue
+            path = locked_file(h, key).replace(HOME, "~", 1)
+            holder = proc_thread(h, cpu["snap"]) if h not in own else "itself"
+            if h not in own and cpu["busy"](subtree(h, cpu["kids"])):
+                return True, f"queues for {path} behind {holder or 'pid %d' % h}"
+            return False, f"waits for {path}, held by {holder or 'pid %d' % h}, which is idle"
+    leaves = sorted({c[:60] for q in tree if not cpu["kids"].get(q) and (c := cmd_of(q))})
+    return False, ("its processes idle: " + ", ".join(f"`{c}`" for c in leaves[:3])) if leaves else \
+        "no process of its own runs"
+
+
+def cpu_context(now):
+    """One snapshot per watch run, against the previous run's (watch.cpu.json). None when there is no recent
+    previous snapshot to compare with: then nothing counts as idle yet."""
+    snap = proc_snapshot()
+    f = WATCH + ".cpu.json"
+    try:
+        old = json.load(open(f))
+    except (OSError, ValueError):
+        old = {}
+    with open(f + ".tmp", "w") as fh:
+        json.dump({"at": now, "procs": {str(q): [v[1], v[2]] for q, v in snap.items()}}, fh)
+    os.replace(f + ".tmp", f)
+    gap = now - float(old.get("at") or 0)
+    if not 0 < gap <= 3 * 600:
+        return None
+    prev = old.get("procs") or {}
+    limit = STALL_CPU * gap
+    return {"prev": prev, "snap": snap, "kids": proc_kids(snap), "locks": file_locks(),
+            "busy": lambda pids: cpu_used(pids, prev, snap) >= limit}
+
+
+def background_stall(name, t, ag, w, act, now, cpu, tpath):
+    """For a working thread with background work: one [stalled] line when it looks stuck (see STALL_AFTER).
+    Shares w["reported"] with the screen rule, so one quiet spell is one line whichever rule sees it."""
+    pid = (ag.get(t.get("session", "")) or {}).get("pid")
+    busy, what = True, ""
+    if cpu and pid:
+        busy, what = tree_state(work_tree(int(pid), cpu["snap"], cpu["kids"]), cpu)
+    if busy or not w.get("busy_at"):
+        w["busy_at"] = now
+    last = max(w["busy_at"], act)
+    if now - last >= STALL_AFTER and w.get("reported") != act:
+        lt = last_tool(tpath) if tpath else ""
+        text = (f"'{name}' looks stalled since {datetime.fromtimestamp(last):%H:%M}: "
+                + (lt or "no tool call") + f" ({what}; nothing new in its transcript)")
+        subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "stalled", "thread", text[:400]],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        w["reported"] = act
+
+
 def cmd_watch(args):
     """Run by a user timer every 5 minutes (started by `agentic on`). A thread still in its turn is quiet when
     its pane (digits and spinners aside), its transcript entries and its session folder (subagents) all stayed
@@ -3122,6 +3305,7 @@ def cmd_watch(args):
     if retire_finished(ag, wins, now):
         wins = windows()
     seen = set()
+    cpu = cpu_context(now)
     for t in all_threads():
         name = t["name"]
         st = live_state(t, ag, wins)
@@ -3144,26 +3328,32 @@ def cmd_watch(args):
             continue
         screen = subprocess.run(["tmux", "capture-pane", "-p", "-t", wins[name][2]], capture_output=True,
                                 text=True).stdout
+        tpath = (glob.glob(os.path.join(HOME, ".claude/projects/*", t.get("session", "x") + ".jsonl")) or [""])[0]
+        act = max(last_entry_ts(tpath), newest_mtime(tpath[:-6])) if tpath else 0.0
         if in_background(screen, p):
             try:
-                os.remove(wf)
-            except OSError:
-                pass
+                w = json.load(open(wf))
+            except (OSError, ValueError):
+                w = {}
+            seen.add(name)
+            background_stall(name, t, ag, w, act, now, cpu, tpath)
+            with open(wf + ".tmp", "w") as f:
+                json.dump(w, f)
+            os.replace(wf + ".tmp", wf)
             continue
         seen.add(name)
         # The spinner and its timer change while nothing happens; leave them out of the fingerprint.
         norm = re.sub(r"[0-9]+|[✻✽✶✳✢·*●◐◑◒◓⏺]", "", screen)
         fp = hashlib.sha1(norm.encode()).hexdigest()
-        tpath = (glob.glob(os.path.join(HOME, ".claude/projects/*", t.get("session", "x") + ".jsonl")) or [""])[0]
-        # Progress is a new transcript entry or a change in its subagents, not the file's time: Claude Code also
-        # appends bookkeeping records without a timestamp (17:19 on 2026-11-21 that started a second report).
-        act = max(last_entry_ts(tpath), newest_mtime(tpath[:-6])) if tpath else 0.0
+        # Progress (act, above) is a new transcript entry or a change in its subagents, not the file's time: Claude
+        # Code also appends bookkeeping records without a timestamp (17:19 on 2026-11-21 that started a second report).
         try:
             w = json.load(open(wf))
         except (OSError, ValueError):
             w = {"fp": fp, "fp_at": now}
         if w.get("fp") != fp:
             w["fp"], w["fp_at"] = fp, now
+        w.pop("busy_at", None)
         last = max(w.get("fp_at", now), act)
         quiet = now - last
         # One line per quiet period: it ends only with new transcript or subagent progress, never with a
@@ -3972,6 +4162,7 @@ def consult_metrics(w, msgs):
         "relays_per_day": per(m["relays_out"]),
         "inbox_lines_per_day": per(sum(m["inbox_lines"].values())),
         "needs_lines_per_day": per(m["inbox_lines"].get("needs", 0)),
+        "stall_lines_per_day": per(m["inbox_lines"].get("stalled", 0)),
         "wake_limit_skips_per_day": per(wake_limit_skips(w["since"], w["until"])),
         "compactions_per_day": per(m["compactions"]),
     }

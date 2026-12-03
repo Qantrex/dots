@@ -313,7 +313,8 @@ class WatchBase(unittest.TestCase):
         for f in os.listdir(watch):                                  # pretend the screens stayed 11 min
             with open(os.path.join(watch, f)) as fh:
                 w = json.load(fh)
-            w["fp_at"] -= 660
+            if "fp_at" in w:
+                w["fp_at"] -= 660
             with open(os.path.join(watch, f), "w") as fh:
                 json.dump(w, fh)
         self.e.run("watch")
@@ -363,6 +364,95 @@ class WatchTest(WatchBase):
     def test_misc_stuck_working_still_stalls(self):
         self.threads([("misc", "0/1 waiting", "busy")])
         self.assertEqual(self.stalled_after_ten_minutes(), ["misc"])
+
+
+class BackgroundStallTest(WatchBase):
+    """A thread whose work runs in a background shell: stalled when that work uses no CPU for 20 min and the
+    transcript stays still; a busy tree, or a queue behind a busy lock holder, is not (consult 2026-12-03)."""
+
+    def setUp(self):
+        super().setUp()
+        self.e.env["THREAD_STALL_CPU"] = "0.001"                  # 0.6 s over the 10 min the test pretends
+        self.procs = []
+        self.lock = os.path.join(self.e.dir, "demo.lock")
+        open(self.lock, "w").close()
+
+    def tearDown(self):
+        import signal
+        for p in self.procs:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            p.wait()
+        super().tearDown()
+
+    def start(self, cmd):
+        p = subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(p)
+        return p
+
+    def thread_running(self, shell_cmd):
+        """A stand-in claude whose shell child runs shell_cmd, shown with a background shell."""
+        claude = self.start([sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen(['sh', '-c', "
+                             "sys.argv[1]]); time.sleep(120)", shell_cmd])
+        self.threads([("demo", "2/5 x", "busy")])
+        with open(self.agents, "w") as f:
+            json.dump([{"sessionId": "s-demo", "status": "busy", "pid": claude.pid}], f)
+        with open(os.path.join(self.e.dir, "screen-0"), "w") as f:
+            f.write("✻ Waiting\n❯\n  ⏵⏵ auto mode on · 1 shell · ↓ to manage\n")
+        self.e.transcript("s-demo", [prompt(0), bash(5, "t1", "run the check in the background")])
+        time.sleep(0.5)
+
+    def lines_after_twenty_minutes(self):
+        self.e.run("watch")
+        watch = os.path.join(self.e.dir, "state", "agentic", "watch")
+        with open(watch + ".cpu.json") as f:
+            c = json.load(f)
+        c["at"] -= 600
+        with open(watch + ".cpu.json", "w") as f:
+            json.dump(c, f)
+        with open(os.path.join(watch, "demo.json")) as f:
+            w = json.load(f)
+        w["busy_at"] -= 1500
+        with open(os.path.join(watch, "demo.json"), "w") as f:
+            json.dump(w, f)
+        time.sleep(1.5)
+        self.e.run("watch")
+        try:
+            return open(self.added).read().splitlines()
+        except OSError:
+            return []
+
+    def test_an_idle_sleep_loop_stalls_once_with_what_it_runs(self):
+        self.thread_running("while :; do sleep 30; done")
+        lines = self.lines_after_twenty_minutes()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("'demo' looks stalled since", lines[0])
+        self.assertIn("`sleep 30`", lines[0])
+        self.assertIn("--wake stalled", lines[0])
+        self.e.run("watch")                                          # the same spell: no second line
+        self.assertEqual(len(open(self.added).read().splitlines()), 1)
+
+    def test_a_tree_that_uses_cpu_is_working(self):
+        self.thread_running("nice -n 19 sh -c 'while :; do :; done'; true")
+        self.assertEqual(self.lines_after_twenty_minutes(), [])
+
+    def test_a_queue_behind_a_busy_lock_holder_waits(self):
+        self.start(["flock", self.lock, "nice", "-n", "19", "sh", "-c", "while :; do :; done"])
+        time.sleep(0.3)
+        self.thread_running(f"flock {self.lock} true; true")
+        self.assertEqual(self.lines_after_twenty_minutes(), [])
+
+    def test_a_wait_for_an_idle_lock_holder_stalls_and_names_the_lock(self):
+        self.start(["flock", self.lock, "sleep", "120"])
+        time.sleep(0.3)
+        self.thread_running(f"flock {self.lock} true; true")
+        lines = self.lines_after_twenty_minutes()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("waits for", lines[0])
+        self.assertIn("demo.lock", lines[0])
+        self.assertIn("which is idle", lines[0])
 
 
 class InboxRetryTest(WatchBase):
