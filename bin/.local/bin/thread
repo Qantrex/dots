@@ -1352,6 +1352,13 @@ def cmd_progress(args):
             print(budget)
         if not rows:
             return
+        if any(n.endswith("-lead") for _, n, *_ in rows):          # a project's plan total, from lead
+            try:
+                tot = subprocess.run(["lead", "total", "--all"], capture_output=True, text=True, timeout=20).stdout
+                for line in tot.splitlines():
+                    print("Plan " + line)
+            except (OSError, subprocess.SubprocessError):
+                pass
         print("Threads right now (from code): " + "; ".join(
             f"{n} {s}" if silent(t) else
             f"{n} {s}" + (f" for {ago(since)}" if since else "")

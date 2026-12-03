@@ -666,5 +666,104 @@ class LeadTest(unittest.TestCase):
         self.assertIn(f"thread start demo-lead {os.path.realpath(e.repo)} --profile lead -- take stock", log)
 
 
+PLAN = """# Plan
+
+## 3. Rules
+
+| # | Rule |
+|---|---|
+| 1 | not a step |
+
+## 8. Steps
+
+### 8.0 Order
+
+| Part of | What |
+|---|---|
+| 1, 2 | one after the other |
+| 3a | the first half of 3 |
+| 3b | the rest of 3 |
+
+### 8.1 Version 1
+
+| # | Step | Check |
+|---|---|---|
+| 1 | Workspace, empty crates | builds |
+| 2 | Types | round trip |
+| 3 | Storage: files and recovery | damage test |
+| 4 | README | read by one person |
+"""
+
+
+class PlanTotalTest(unittest.TestCase):
+    """`lead total`: the plan's steps that landed, from the plan's own step table (consult 2026-12-03)."""
+
+    def setUp(self):
+        self.e = Env()
+        with open(os.path.join(self.e.repo, "PLAN.md"), "w") as f:
+            f.write(PLAN)
+
+    def tearDown(self):
+        self.e.close()
+
+    def row(self, branch, done, thread="demo-ui"):
+        t = self.e.text().replace("|---|---|---|---|---|---|\n", "|---|---|---|---|---|---|\n"
+                                  f"| {branch} | ui | {thread} | {done} | | |\n", 1)
+        open(self.e.file, "w").write(t)
+
+    def total(self):
+        return json.loads(self.e.run("total", "--json").stdout)
+
+    def test_no_plan_or_no_step_table_says_so(self):
+        os.remove(os.path.join(self.e.repo, "PLAN.md"))
+        t = self.total()
+        self.assertIn("no plan at", t["error"])
+        with open(os.path.join(self.e.repo, "PLAN.md"), "w") as f:
+            f.write("# Plan\n\nJust prose, no table.\n")
+        self.assertIn("no step table", self.total()["error"])
+        r = self.e.run("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("plan steps: no step table"), r.stdout)
+
+    def test_landings_count_toward_the_plan_and_parts_need_all_parts(self):
+        e = self.e
+        self.assertEqual(self.total()["total"], 4)                 # the rules table under "3. Rules" is no step
+        self.row("FEAT/types", "1, 2: workspace and types")
+        e.commit("FEAT/types", {"src/t.txt": "t\n"})
+        r = e.run("land", "FEAT/types")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("2 of 4 plan steps landed", r.stdout)
+        self.assertIn("[1, 2; 2 of 4 plan steps landed]", open(os.path.join(os.path.dirname(e.file),
+                                                                            "landed.log")).read())
+        self.row("FEAT/readme", "4: readme", thread="demo-docs")
+        self.row("FEAT/files", "3a: files")                         # a new row goes on top: lands first
+        e.commit("FEAT/readme", {"src/r.txt": "r\n"})
+        t = self.total()
+        self.assertEqual(t["in_work"], ["3a (demo-ui)", "4 (demo-docs)"])
+        self.assertEqual(t["next"], "FEAT/readme (demo-docs, 4)")   # FEAT/files has no commit yet
+        e.commit("FEAT/files", {"src/f.txt": "f\n"})
+        self.assertEqual(e.run("land", "FEAT/files").returncode, 0)
+        t = self.total()
+        self.assertEqual(len(t["landed"]), 2)                       # 3a alone is not step 3
+        self.assertEqual(t["parts"], ["3 (3a of 3a, 3b)"])
+        self.row("FEAT/rest", "the rest")
+        e.commit("FEAT/rest", {"src/x.txt": "x\n"})
+        self.assertEqual(e.run("land", "FEAT/rest", "--step", "3b").returncode, 0)
+        self.assertEqual(self.total()["landed"], ["1", "2", "3"])
+        first = e.run("status").stdout.splitlines()[0]
+        self.assertTrue(first.startswith("3 of 4 plan steps landed"), first)
+
+    def test_steps_by_hand_and_taken_back(self):
+        e = self.e
+        r = e.run("step", "1", "3a", "3b")
+        self.assertTrue(r.stdout.startswith("2 of 4 plan steps landed"), r.stdout)
+        self.assertTrue(e.run("step", "3b", "--undo").stdout.startswith("1 of 4"))
+        r = e.run("step", "9")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("9 is no step", r.stderr)
+        out = e.run("total", "--all").stdout
+        self.assertTrue(out.startswith("demo: 1 of 4 plan steps landed"), out)
+
+
 if __name__ == "__main__":
     unittest.main()

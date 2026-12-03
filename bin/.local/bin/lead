@@ -27,7 +27,19 @@ Only the lead pushes to the shared remote; a pre-push hook refuses every push th
                                              lock a check takes (no flock around lead check);
                                              while a check waits for a lock, prints the holder
                                              once a minute
-  lead land [branch]                         the land rules, then a fast-forward of the integration branch
+  lead land [branch] [--step <ids>]          the land rules, then a fast-forward of the integration branch; the
+                                             plan steps it lands (--step 7a,7b, else the "Done means" prefix of
+                                             its row, as in "10a: ...") go into steps.log
+  lead step <ids> [--undo]                   record plan steps as landed by hand (a step landed before
+                                             steps.log existed), or take them back; prints the total
+  lead total [--all] [--json]                one line: "N of M plan steps landed, in work: ..., next landing:
+                                             ...", from the step table of the plan (plan: in the project file,
+                                             default PLAN.md in the repo: the first table whose first column is
+                                             #, under a heading with Steps or Version). A step with parts (7a,
+                                             7b in the plan's tables) counts when all its parts landed. --all:
+                                             every project whose file, landings or steps changed in the last
+                                             day (`thread progress --brief`). Also the first line of
+                                             `lead status`, and in every landing line
   lead ready <branch> [--on <ref>] --note "<line>" [--rewrite]
                                              sign-off of a pull request branch (the lead, or by hand)
   lead ready --publish --note "<line>"       sign-off of the line itself, pushed under publish_as
@@ -41,7 +53,7 @@ Only the lead pushes to the shared remote; a pre-push hook refuses every push th
                                              Any stop in a project with budget: also checks the spend: crossing
                                              50, 80 or 100 % of it sends one [needs] line per threshold
 
-Data: $XDG_DATA_HOME/agentic/projects/<project>/ (project.md, checks/, passed/, ready/, landed.log, stops.log, spend.json, budget-told), never
+Data: $XDG_DATA_HOME/agentic/projects/<project>/ (project.md, checks/, passed/, ready/, landed.log, steps.log, stops.log, spend.json, budget-told), never
 inside the repo. A session is an agent when CLAUDECODE or AGENTIC_ROLE is set; a thread's name is
 AGENTIC_THREAD. `git push --no-verify` is the owner's way around the gate.
 """
@@ -634,6 +646,167 @@ def branch_state(p, branch, line, base):
     return f"in work, {ahead} commits ahead{where}"
 
 
+# ---- the plan's step total (consult 2026-12-03: the owner asked "how far is it" 8 times in 4.5 h, and the
+# lead counted its own steps, 4 of 7, while the plan has 14) -------------------------------------------------
+
+STEP_ID = r"\d+[a-z]?"
+DONE_STATES = ("landed", "merged into base", "pushed", "signed off")
+
+
+def plan_path(p):
+    return os.path.join(p.repo, os.path.expanduser(p.f.get("plan") or "PLAN.md"))
+
+
+def plan_steps(p):
+    """({"steps": [(id, title)], "parts": {step id: {part ids}}}, None) from the plan, or (None, why).
+    Steps: the first table under a heading with Steps or Version whose first column is #. Parts: ids like 7a
+    in the first column of any table of the plan."""
+    path = plan_path(p)
+    try:
+        text = open(path, encoding="utf-8").read()
+    except OSError:
+        return None, f"no plan at {path.replace(HOME, '~', 1)} (plan: in the project file)"
+    steps, parts, heads, table, take = [], {}, {}, None, False
+    for line in text.splitlines():
+        m = re.match(r"(#+)\s+(.*)", line)
+        if m:
+            lvl = len(m.group(1))
+            heads = {k: v for k, v in heads.items() if k < lvl}
+            heads[lvl] = m.group(2)
+            table = None
+            continue
+        if not line.strip().startswith("|"):
+            table = None
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if table is None:
+            table = cells
+            take = (not steps and cells[0] == "#"
+                    and any(re.search(r"\b(steps?|version)\b", h, re.I) for h in heads.values()))
+            continue
+        if all(re.fullmatch(r":?-+:?", c) for c in cells if c):
+            continue
+        first = cells[0].strip("*` ")
+        for sub in re.findall(r"\b(\d+)([a-z])\b", first):
+            parts.setdefault(sub[0], set()).add(sub[0] + sub[1])
+        if take and re.fullmatch(STEP_ID, first):
+            title = re.sub(r"[`*]", "", cells[1] if len(cells) > 1 else "")
+            steps.append((first, re.split(r"[,:(]", title)[0].strip()[:50]))
+        elif take:
+            take = False if steps else take
+    if not steps:
+        return None, f"no step table in {path.replace(HOME, '~', 1)} (a table whose first column is #, " \
+                     "under a heading with Steps or Version)"
+    return {"steps": steps, "parts": parts}, None
+
+
+def row_steps(row, ids=None):
+    """The plan step ids a Branches row lands: the --step value, else the "Done means" prefix ("10a: ...",
+    "9c, 10c: ...")."""
+    if ids is None:
+        m = re.match(rf"\s*({STEP_ID}(?:\s*(?:,|and|\+)\s*{STEP_ID})*)\s*:", (row or {}).get("Done means", ""))
+        ids = m.group(1) if m else ""
+    return [x for x in re.findall(STEP_ID, ids)]
+
+
+def steps_landed(p):
+    """The step ids recorded in steps.log ("<time> + 7a,7b <branch> by <who>", "- ..." takes them back)."""
+    done = set()
+    try:
+        lines = open(os.path.join(p.dir, "steps.log")).read().splitlines()
+    except OSError:
+        return done
+    for line in lines:
+        m = re.match(r"\S+ \S+ ([+-]) (\S+)", line)
+        if m:
+            ids = set(re.findall(STEP_ID, m.group(2)))
+            done = done | ids if m.group(1) == "+" else done - ids
+    return done
+
+
+def record_steps(p, ids, what, sign="+"):
+    with open(os.path.join(p.dir, "steps.log"), "a") as f:
+        f.write(f"{now()} {sign} {','.join(ids)} {what} by {me() or os.environ.get('USER', 'hand')}\n")
+
+
+def plan_total(p, states=None):
+    """{"line", "landed", "total", "parts", "in_work", "next", "error"}. states: {branch: state} when known
+    (lead status has them), else read from git."""
+    plan, why = plan_steps(p)
+    if not plan:
+        return {"line": f"plan steps: {why}", "error": why}
+    rec = steps_landed(p)
+    done = [i for i, _ in plan["steps"] if i in rec or (plan["parts"].get(i) and plan["parts"][i] <= rec)]
+    partial = [f"{i} ({', '.join(sorted(plan['parts'][i] & rec))} of {', '.join(sorted(plan['parts'][i]))})"
+               for i, _ in plan["steps"] if i not in done and plan["parts"].get(i, set()) & rec]
+    if states is None:
+        line, base = p.rev("refs/heads/" + p.integration), p.rev(p.base_ref())
+        states = {}
+        for r in p.rows():
+            b = r.get("Branch", "").strip("` ")
+            if b:
+                states[b] = branch_state(p, b, line, base)
+    in_work, nxt = [], None
+    for r in p.rows():
+        b = r.get("Branch", "").strip("` ")
+        if not b or states.get(b, "") in DONE_STATES:
+            continue
+        ids = [i for i in row_steps(r) if i not in rec]
+        who = r.get("Thread", "").strip("` ") or "no thread"
+        if ids:
+            in_work.append(f"{', '.join(ids)} ({who})")
+        if nxt is None and not states.get(b, "").startswith("not started"):
+            nxt = f"{b} ({who}{', ' + ', '.join(ids) if ids else ''})"
+    names = dict(plan["steps"])
+    todo = [i for i, _ in plan["steps"] if i not in done]
+    text = (f"{len(done)} of {len(plan['steps'])} plan steps landed"
+            + (f", parts: {'; '.join(partial)}" if partial else "")
+            + f", in work: {'; '.join(in_work) if in_work else 'none'}"
+            + f", next landing: {nxt or 'none in work'}"
+            + (f"; open: {', '.join(todo[:8])}{' ...' if len(todo) > 8 else ''}" if todo else "")
+            + ("" if rec else " (no steps recorded yet: lead step <ids> for the ones that landed)"))
+    return {"line": text, "landed": done, "total": len(plan["steps"]), "parts": partial, "in_work": in_work,
+            "next": nxt, "open": [(i, names[i]) for i in todo], "error": None}
+
+
+def cmd_step(args):
+    p = need_project()
+    undo = "--undo" in args
+    ids = [i for a in args if not a.startswith("-") for i in re.findall(STEP_ID, a)]
+    if not ids:
+        die("lead step: which steps? (lead step 7a 7b, lead step 9 --undo)")
+    plan, _ = plan_steps(p)
+    known = {i for i, _ in plan["steps"]} | {x for v in plan["parts"].values() for x in v} if plan else set(ids)
+    unknown = [i for i in ids if i not in known]
+    if unknown:
+        die(f"lead step: {', '.join(unknown)} is no step or part in the plan")
+    record_steps(p, ids, "(taken back)" if undo else "(by hand)", "-" if undo else "+")
+    print(plan_total(p)["line"])
+    return 0
+
+
+def cmd_total(args):
+    as_json = "--json" in args
+    if "--all" in args:
+        out = []
+        for p in all_projects():
+            fresh = max((os.path.getmtime(os.path.join(p.dir, f)) for f in ("project.md", "landed.log", "steps.log")
+                         if os.path.exists(os.path.join(p.dir, f))), default=0)
+            if time.time() - fresh < 86400:
+                t = plan_total(p)
+                if not t.get("error"):
+                    out.append(dict(t, project=p.name))
+        if as_json:
+            print(json.dumps(out))
+        for t in out if not as_json else ():
+            print(f"{t['project']}: {t['line']}")
+        return 0
+    p = need_project()
+    t = plan_total(p)
+    print(json.dumps(dict(t, project=p.name)) if as_json else t["line"])
+    return 0
+
+
 def gate_path(p):
     hooks = git(["rev-parse", "--path-format=absolute", "--git-path", "hooks"], cwd=p.repo)
     return os.path.join(hooks or os.path.join(p.common or "", "hooks"), "pre-push")
@@ -821,10 +994,11 @@ def cmd_status(args):
            "gate": gate_in(p), "base_ahead": int(ahead) if ahead else 0, "branches": rows,
            "unplanned": unplanned, "threads_without_row": loose, "landed": landed, "stops": stops, "ci_today": ci_runs,
            "spend": sp, "machine_budget": machine_budget() or None,
-           "warnings": warnings}
+           "plan": plan_total(p, {r["branch"]: r["state"] for r in rows}), "warnings": warnings}
     if as_json:
         print(json.dumps(out, indent=1))
         return 0
+    print(out["plan"]["line"])
     print(f"project {p.name}: {p.path}")
     print(f"lead {p.lead}: {out['lead_state']}; gate {'in place' if out['gate'] else 'missing'}; push: {p.push}")
     if out["base_ahead"]:
@@ -1102,6 +1276,8 @@ def cmd_check(args):
 
 def cmd_land(args):
     p = need_project()
+    args = list(args)
+    step_opt = opt(args, "--step")
     branch = args[0] if args else current_branch()
     if not branch:
         die("lead land: on no branch (lead land <branch>)")
@@ -1122,10 +1298,17 @@ def cmd_land(args):
     if r.returncode:
         die(f"lead land: {p.integration} moved meanwhile: git rebase {p.integration}, lead check, lead land")
     subj = git(["log", "-1", "--format=%s", tip], cwd=p.repo) or ""
+    ids = row_steps(row, step_opt)
+    if ids:
+        record_steps(p, ids, branch)
+    total = plan_total(p)
+    tail = "" if total.get("error") else f" [{(', '.join(ids) + '; ') if ids else ''}" \
+        f"{len(total['landed'])} of {total['total']} plan steps landed]"
     with open(os.path.join(p.dir, "landed.log"), "a") as f:
-        f.write(f"{now()} {branch} {tip[:9]} by {me() or os.environ.get('USER', 'hand')}: {subj}\n")
+        f.write(f"{now()} {branch} {tip[:9]} by {me() or os.environ.get('USER', 'hand')}: {subj}{tail}\n")
     print(f"landed {branch} at {tip[:9]} on {p.integration}; tell {p.lead} in one message: branch, commit, "
           "what a teammate should know")
+    print(total["line"])
     return 0
 
 
@@ -1261,7 +1444,7 @@ def cmd_stopped(args):
 
 COMMANDS = {"start": cmd_start, "init": cmd_init, "project": cmd_project, "status": cmd_status, "check": cmd_check,
             "land": cmd_land, "ready": cmd_ready, "gate": cmd_gate, "pre-push": cmd_pre_push,
-            "stopped": cmd_stopped}
+            "stopped": cmd_stopped, "step": cmd_step, "total": cmd_total}
 
 
 def main(argv):
