@@ -1704,5 +1704,174 @@ class BudgetTest(WatchBase):
         self.assertTrue(self.e.run("budget", "--line").startswith("cap: stop at 20 %"))
 
 
+def turn_end(sec, uid, ms=60000):
+    return {"type": "system", "subtype": "turn_duration", "durationMs": ms, "timestamp": iso(sec), "uuid": uid}
+
+
+def tool(sec, tid, name, **inp):
+    return {"type": "assistant", "timestamp": iso(sec),
+            "message": {"content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]}}
+
+
+class BareTest(WatchBase):
+    """`thread bare`: a plain session as a baseline, followed only from outside (no hooks load in it)."""
+
+    def setUp(self):
+        super().setUp()
+        self.work = os.path.join(self.e.dir, "work")
+        self.folder = os.path.join(self.work, "demo-simple")
+        self.vs = os.path.join(self.work, "demo")
+        os.makedirs(self.vs)
+        with open(os.path.join(self.e.dir, "settings.json"), "w") as f:
+            json.dump({"permissions": {"deny": ["Read(~/.ssh/id_*)"], "defaultMode": "auto"},
+                       "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
+                                                                                "command": "~/hooks/ci-budget.sh"}]},
+                                                {"matcher": "AskUserQuestion", "hooks": [{"type": "command",
+                                                                                          "command": "other.sh"}]}],
+                                 "Stop": [{"hooks": [{"type": "command", "command": "track.sh"}]}]}}, f)
+        os.makedirs(os.path.join(self.e.dir, ".claude"), exist_ok=True)
+        shutil.move(os.path.join(self.e.dir, "settings.json"), os.path.join(self.e.dir, ".claude", "settings.json"))
+
+    def bare(self, *args):
+        return subprocess.run([sys.executable, THREAD, "bare", *args], capture_output=True, text=True, env=self.e.env)
+
+    def record(self, name="demo-simple", sid="s-bare"):
+        with open(os.path.join(self.e.threads, name + ".md"), "w") as f:
+            f.write(f"---\nname: {name}\nfolder: {self.folder}\nmodel: haiku\nstatus: running\norigin: bare\n"
+                    f"vs: {self.vs}\nsession: {sid}\nstarted: 2026-01-05 11:00\n---\n\n## Goal\ndemo\n")
+
+    def live(self, screen, state="idle", name="demo-simple"):
+        with open(self.wins, "w") as f:
+            f.write(f"{name}\t2\t100\t%0\t0\n" if screen is not None else "")
+        with open(self.agents, "w") as f:
+            json.dump([{"sessionId": "s-bare", "status": state, "state": state, "cwd": self.folder}]
+                      if screen is not None else [], f)
+        with open(os.path.join(self.e.dir, "screen-0"), "w") as f:
+            f.write("\n".join(screen or []) + "\n")
+
+    def lines(self):
+        try:
+            return [l.strip() for l in open(self.added)]
+        except OSError:
+            return []
+
+    def progress(self):
+        return json.load(open(os.path.join(self.e.dir, "state", "agentic", "progress", "demo-simple.json")))
+
+    def test_a_folder_with_files_is_refused_and_stays_as_it_was(self):
+        os.makedirs(self.folder)
+        with open(os.path.join(self.folder, "keep.txt"), "w") as f:
+            f.write("x")
+        r = self.bare("demo-simple", self.folder, "haiku", "--vs", self.vs, "--", "Build a demo.")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not empty", r.stderr)
+        self.assertEqual(os.listdir(self.folder), ["keep.txt"])
+        self.assertFalse(os.path.exists(os.path.join(self.e.threads, "demo-simple.md")))
+        for bad in (["--vs", self.work], ["--vs", os.path.join(self.e.dir, "nowhere")], []):
+            r = self.bare("demo-x", os.path.join(self.work, "x"), "haiku", *bad, "--", "hi")
+            self.assertNotEqual(r.returncode, 0, bad)
+        r = self.bare("demo-x", os.path.join(self.work, "x"), "haiku", "--vs", self.vs)     # no prompt
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_start_writes_nothing_into_the_folder_and_passes_the_prompt_as_given(self):
+        r = self.bare("demo-simple", self.folder, "haiku", "--effort", "low", "--vs", self.vs, "--",
+                      "Build a small key-value store.", "Keep it simple.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.listdir(self.folder), [".git"])
+        run = os.path.join(self.e.threads, ".run")
+        script = open(os.path.join(run, "demo-simple.sh")).read()
+        argv = shlex.split(script.splitlines()[-1])
+        self.assertEqual(argv[-1], "Build a small key-value store. Keep it simple.")
+        for flag in ("--setting-sources", "--strict-mcp-config", "--disable-slash-commands", "--session-id"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertNotIn("-n", argv)
+        self.assertNotIn("--append-system-prompt", argv)
+        self.assertIn("AGENTIC_ROLE=bare", argv)
+        guard = json.load(open(argv[argv.index("--settings") + 1]))
+        self.assertTrue(guard["permissions"]["deny"])                       # the secret denies come along
+        self.assertEqual([h["hooks"][0]["command"] for h in guard["hooks"]["PreToolUse"]], ["~/hooks/ci-budget.sh"])
+        self.assertEqual(set(guard), {"permissions", "hooks"})              # no other hook, no other setting
+        self.assertNotIn(self.vs, json.dumps(guard))
+        fm = open(os.path.join(self.e.threads, "demo-simple.md")).read()
+        self.assertIn("origin: bare", fm)
+        self.assertIn(f"vs: {self.vs}", fm)
+
+    def test_followed_from_outside_one_line_per_ended_turn(self):
+        self.record()
+        os.makedirs(os.path.join(self.e.dir, "state", "agentic", "progress"))
+        with open(os.path.join(self.e.dir, "state", "agentic", "progress", "demo-simple.json"), "w") as f:
+            json.dump({"name": "demo-simple", "state": "working", "since": int(time.time()), "signal": "bare"}, f)
+        foot = ("─" * 40, "❯ ", "─" * 40, "  ⏵⏵ auto mode on")
+        entries = [prompt(0, "Build a demo."), bash(5, "t1", "ls"), result(6, "t1", "x")]
+        self.e.transcript("s-bare", entries)
+        self.live(["✶ Thinking… (2m)", *foot[:3], "  ⏵⏵ auto mode on · esc to interrupt"], "busy")
+        self.e.run("list")
+        self.assertEqual((self.progress()["state"], self.lines()), ("working", []))
+        # its turn ends, and a popup (a tip, a survey) comes up after it: still one "turn ended" line
+        entries += [answer(60, "Built it.\nDetails follow."), turn_end(61, "u1", 120000)]
+        self.e.transcript("s-bare", entries)
+        self.live(["● Built it.", "Teach auto mode?", "❯ 1. Yes", "  2. Not now",
+                   "Enter to confirm · Esc to cancel"])
+        for _ in range(3):
+            self.e.run("list")
+        self.assertEqual(self.progress()["state"], "idle")
+        self.assertEqual(len(self.lines()), 1)
+        self.assertIn("turn ended after 2 min", self.lines()[0])
+        self.assertIn("Built it.", self.lines()[0])
+        self.assertTrue(self.lines()[0].startswith("add --wake idle thread"))
+        # a whole turn between two polls still gives its line
+        entries += [prompt(100, "Add tests."), answer(150, "Added."), turn_end(151, "u2")]
+        self.e.transcript("s-bare", entries)
+        self.live(["● Added.", *foot])
+        self.e.run("progress")
+        self.assertEqual(len(self.lines()), 2)
+        # a dialog in the middle of a turn
+        entries += [prompt(200, "Push it."), bash(205, "t2", "git push")]
+        self.e.transcript("s-bare", entries)
+        self.live(["Allow this command?", "❯ 1. Yes", "  2. No", "Enter to select · Esc to cancel"], "busy")
+        self.e.run("list")
+        self.e.run("list")
+        self.assertEqual(self.progress()["state"], "needs you")
+        self.assertEqual(len(self.lines()), 3)
+        self.assertIn("add --wake needs thread", self.lines()[2])
+        # the session closes: stopped, one line, no progress file left
+        self.live(None)
+        self.e.run("list")
+        self.e.run("list")
+        self.assertEqual(len(self.lines()), 4)
+        self.assertIn("session closed", self.lines()[3])
+        self.assertIn("status: stopped", open(os.path.join(self.e.threads, "demo-simple.md")).read())
+        self.assertFalse(os.path.exists(os.path.join(self.e.dir, "state", "agentic", "progress", "demo-simple.json")))
+
+    def test_audit_lists_paths_outside_and_marks_the_compared_project(self):
+        self.record()
+        os.makedirs(self.folder)
+        tp = self.e.transcript("s-bare", [
+            prompt(0, "Build a demo."),
+            tool(1, "a", "Write", file_path=os.path.join(self.folder, "main.py"), content="x"),
+            tool(2, "b", "Read", file_path="notes.md"),
+            bash(3, "c", "ls ../demo/src && cat /etc/hostname > /dev/null"),
+            tool(4, "d", "Grep", pattern="fn main", path=os.path.join(self.e.dir, "work", "demo-old")),
+        ])
+        sub = os.path.join(tp[:-6], "subagents")
+        os.makedirs(sub)
+        with open(os.path.join(sub, "agent-1.jsonl"), "w") as f:
+            f.write(json.dumps(tool(5, "e", "Read", file_path=os.path.join(self.vs, "PLAN.md"))) + "\n")
+        r = subprocess.run([sys.executable, THREAD, "bare-audit", "demo-simple", "--json"], capture_output=True,
+                           text=True, env=self.e.env)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        rows = json.loads(r.stdout)["outside"]
+        got = sorted((os.path.relpath(x["path"], self.work) if x["path"].startswith(self.work) else x["path"],
+                      x["vs"], x["tool"]) for x in rows)
+        self.assertEqual(got, [("/etc/hostname", False, "Bash"), ("demo-old", True, "Grep"), ("demo/PLAN.md", True, "subagent Read"),
+                               ("demo/src", True, "Bash")])
+        text = subprocess.run([sys.executable, THREAD, "bare-audit", "demo-simple"], capture_output=True, text=True,
+                              env=self.e.env).stdout
+        self.assertIn("!!", text)
+        self.assertNotIn("main.py", text)
+        self.assertNotIn("notes.md", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

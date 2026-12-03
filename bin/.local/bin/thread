@@ -29,6 +29,26 @@
                                              resume refuse a building thread past its max_threads (--force on
                                              the owner's word). Outside a project, a start that makes three or
                                              more live threads in one git repo prints a note to start a lead.
+  thread bare <name> <folder> [model] [--effort E] --vs <folder> [--fresh] -- <prompt>
+                                             a baseline: one plain Claude session, as a person would start it,
+                                             to compare with a planned project (--vs <its folder>).
+                                             The folder must be empty or new (--fresh moves it to the trash
+                                             first); it gets `git init` and nothing else. The session starts
+                                             with --setting-sources project --strict-mcp-config
+                                             --disable-slash-commands --permission-mode auto and the prompt
+                                             exactly as given: no thread rules, no state file of its own, no
+                                             CLAUDE.md, no user hooks. Only two of the owner's guards come along
+                                             in a --settings file outside the folder: the read-deny list for
+                                             secrets and the ci-budget hook. list, progress and watch follow it
+                                             from outside (claude agents, its screen, its transcript) and give
+                                             the main chat one inbox line when its turn ends, a dialog waits or
+                                             the session closes. `thread resume` reopens it the same way
+  thread bare <name> --adopt <session id> <folder> --vs <folder>
+                                             record a bare session started by hand (writes the state file only)
+  thread bare-audit <name> [--all] [--json]  every tool call of the bare run's newest transcript (--all: every
+                                             transcript of its folder) that touches a path outside its folder,
+                                             subagents included; paths of the --vs project marked !!. Exit 1
+                                             when there is one
   thread profiles                            every profile with its settings and state (or the threads that run
                                              on it under other names), and its problems
                                              (unknown model or field, missing folder, no prompt); exit 1 then.
@@ -160,7 +180,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 HOME = os.path.expanduser("~")
 DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "agentic")
@@ -242,7 +262,7 @@ def keep_path(name):
 def write(name, fm, body):
     os.makedirs(DIR, exist_ok=True)
     fm["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-    keys = ["name", "folder", "model", "effort", "advisor", "status", "origin", "profile", "report", "archive",
+    keys = ["name", "folder", "model", "effort", "advisor", "status", "origin", "vs", "profile", "report", "archive",
             "session", "started", "updated", "progress", "needs"]
     head = "\n".join(f"{k}: {fm[k]}" for k in keys if k in fm)
     with open(path(name) + ".tmp", "w", encoding="utf-8") as f:
@@ -362,7 +382,7 @@ def trust(folder):
     print(f"Marked {d} as trusted in Claude Code, so '{os.path.basename(d)}' starts without the trust question.")
 
 
-def launch(name, folder, cmd_args, env=None):
+def launch(name, folder, cmd_args, env=None, role="thread"):
     """Open a tmux window <name> in <folder> running claude with the given arguments (and extra variables)."""
     trust(folder)
     os.makedirs(RUN, exist_ok=True)
@@ -370,7 +390,7 @@ def launch(name, folder, cmd_args, env=None):
     unset = " ".join(f"-u {v}" for v in CLEAN_ENV)
     with open(script, "w") as f:
         f.write("#!/bin/sh\n# Written by `thread`; runs one Claude session for thread " + name + ".\n"
-                f"exec env {unset} AGENTIC_ROLE=thread AGENTIC_THREAD={shlex.quote(name)} "
+                f"exec env {unset} AGENTIC_ROLE={role} AGENTIC_THREAD={shlex.quote(name)} "
                 + "".join(f"{k}={shlex.quote(v)} " for k, v in (env or {}).items()) +
                 f"SSH_AUTH_SOCK={shlex.quote(os.environ.get('SSH_AUTH_SOCK') or os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/run/user/%d' % os.getuid()), 'ssh-agent.socket'))} "
                 f"{shlex.quote(CLAUDE)} {' '.join(shlex.quote(a) for a in cmd_args)}\n")
@@ -387,7 +407,7 @@ def make_room(ag, wins):
     live = running(ag, wins)
     while len(live) >= MAX_RUNNING:
         idle = [t for t in live if live_state(t, ag, wins) == "idle" and target(t["name"], wins)
-                and empty_prompt(target(t["name"], wins))]
+                and t.get("origin") != "bare" and empty_prompt(target(t["name"], wins))]
         if not idle:
             sys.exit(f"{len(live)} threads are working; none is idle to stop. Stop one first (thread stop <name>).")
         oldest = min(idle, key=lambda t: t.get("updated", ""))
@@ -407,7 +427,12 @@ def stop(name):
         if not empty_prompt(pane):
             print(f"'{name}' has a question, a dialog or typed text open; not stopping it (answer or close it yourself).")
             return False
-        sh(["tmux", "send-keys", "-t", pane, "/exit", "Enter"])
+        if fm.get("origin") == "bare":       # slash commands are off there: Ctrl+D twice, as a person quits
+            sh(["tmux", "send-keys", "-t", pane, "C-d"])
+            time.sleep(0.3)
+            sh(["tmux", "send-keys", "-t", pane, "C-d"])
+        else:
+            sh(["tmux", "send-keys", "-t", pane, "/exit", "Enter"])
         for _ in range(30):
             time.sleep(0.2)
             if target(name) != pane:
@@ -1046,6 +1071,15 @@ def cmd_resume(args):
         else:
             print(f"Profile '{fm['profile']}' is gone ({PROFILES}); resuming without its standing prompt.",
                   file=sys.stderr)
+    if fm.get("origin") == "bare":           # the same bare flags, nothing added (thread bare)
+        launch(name, folder, bare_args(name, fm) + (["--session-id", fm["session"]] if fresh else
+                                                    ["--resume", fm["session"]]), role="bare")
+        fm["status"] = "running"
+        write(name, fm, body)
+        bare_progress(name, fm["session"])
+        log_event(name, "resume", fm)
+        print(f"Bare run '{name}' resumed in {folder}, untouched: `dock show {name}`.")
+        return
     if para and not fm.get("profile"):
         pargs = ["--append-system-prompt", para]
     launch(name, folder, first + ["--session-id" if fresh else "--resume", fm["session"], "-n", name,
@@ -1086,6 +1120,8 @@ def settle(ag, wins, now=None):
     for t in all_threads():
         name = t["name"]
         path = os.path.join(PROGRESS, name + ".json")
+        if t.get("origin") == "bare":           # no hook runs there; track_bare() keeps its progress
+            continue
         try:
             p = json.load(open(path))
         except (OSError, ValueError):
@@ -1139,6 +1175,7 @@ def list_row(t, ag, wins):
 def cmd_list(args):
     ag, wins = agents(), windows()
     settle(ag, wins)
+    track_bare(ag, wins)
     ts = all_threads(archived="--all" in args)
     if "--json" in args:
         print(json.dumps([list_row(t, ag, wins) for t in ts]))
@@ -1149,7 +1186,8 @@ def cmd_list(args):
     for t in ts:
         st = live_state(t, ag, wins)
         where = t.get("folder", "").replace(HOME, "~", 1)
-        print(f"{t['name']:33} {st:10} {t.get('model', ''):7} {where:40} {t.get('updated', '')}")
+        vs = f"   bare run vs {t.get('vs', '?').replace(HOME, '~', 1)}" if t.get("origin") == "bare" else ""
+        print(f"{t['name']:33} {st:10} {t.get('model', ''):7} {where:40} {t.get('updated', '')}{vs}")
 
 
 def ago(t):
@@ -1281,6 +1319,7 @@ def cmd_progress(args):
     """What every running thread is doing, from the progress the session hook writes (code, no tokens)."""
     ag, wins = agents(), windows()
     settle(ag, wins)
+    track_bare(ag, wins)
     rows = []
     for t in all_threads():
         st = live_state(t, ag, wins)
@@ -1332,6 +1371,8 @@ def cmd_progress(args):
             pct = round(100 * done / total)
             bar = "█" * round(10 * done / total) + "░" * (10 - round(10 * done / total))
             how = f"{bar} {done}/{total} {pct:3} %" + (f"  next: {nxt}" if nxt and done < total else "")
+        elif t.get("origin") == "bare":
+            how = f"bare run vs {t.get('vs', '?').replace(HOME, '~', 1)} (no steps: it runs untouched)"
         else:
             how = "no steps recorded yet"
         cost = ""
@@ -2622,6 +2663,379 @@ def inbox_retry(now):
             pass
 
 
+# ---- bare runs: a plain session as a baseline against a planned project --------------------------------------
+
+BARE_FLAGS = ["--setting-sources", "project", "--strict-mcp-config", "--disable-slash-commands",
+              "--permission-mode", "auto"]
+AUDIT_NOISE = {"/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tty"}
+REL_UP_RE = re.compile(r"(?<![\w/.~-])(\.\.(?:/[^\s`'\"()\[\]<>,;|*&]*)?)")
+
+
+def bare_guard(name):
+    """The owner's guards a bare session keeps, from ~/.claude/settings.json: the read-deny list (secrets) and the
+    ci-budget hook (the hard CI limit). Written beside the run script, outside the folder, passed by --settings:
+    the session sees neither unless it hits one. Returns the file, or None when there is nothing to keep."""
+    try:
+        user = json.load(open(os.path.join(HOME, ".claude", "settings.json")))
+    except (OSError, ValueError):
+        return None
+    guard = {}
+    deny = (user.get("permissions") or {}).get("deny") or []
+    if deny:
+        guard["permissions"] = {"deny": deny}
+    pre = [h for h in (user.get("hooks") or {}).get("PreToolUse") or []
+           if any("ci-budget" in (x.get("command") or "") for x in h.get("hooks") or [])]
+    if pre:
+        guard["hooks"] = {"PreToolUse": pre}
+    if not guard:
+        return None
+    os.makedirs(RUN, exist_ok=True)
+    f = os.path.join(RUN, name + ".guard.json")
+    with open(f, "w") as fh:
+        json.dump(guard, fh, indent=1)
+    return f
+
+
+def bare_args(name, fm):
+    """The command line of a bare session, without the prompt and the session id."""
+    args = list(BARE_FLAGS) + ["--model", fm.get("model", "opus")]
+    if fm.get("effort"):
+        args += ["--effort", fm["effort"]]
+    g = bare_guard(name)
+    return args + (["--settings", g] if g else [])
+
+
+def instructions_above(folder):
+    """CLAUDE.md files a session in <folder> would load from the folders above it (--setting-sources project
+    still reads those). ~/.claude/CLAUDE.md is the user's own and stays out with the user source."""
+    out, d = [], os.path.dirname(os.path.abspath(folder))
+    while True:
+        for n in ("CLAUDE.md", "CLAUDE.local.md", os.path.join(".claude", "CLAUDE.md")):
+            f = os.path.join(d, n)
+            if os.path.isfile(f) and f != os.path.join(HOME, ".claude", "CLAUDE.md"):
+                out.append(f)
+        if d == os.path.dirname(d):
+            return out
+        d = os.path.dirname(d)
+
+
+def cmd_bare(args):
+    usage = ("thread bare <name> <folder> [model] [--effort low..max] --vs <folder> [--fresh] -- <prompt>\n"
+             "thread bare <name> --adopt <session id> <folder> --vs <folder>")
+    prompt = None
+    if "--" in args:
+        i = args.index("--")
+        prompt, args = " ".join(args[i + 1:]), args[:i]
+    opts, rest, fresh = {}, [], False
+    while args:
+        a = args.pop(0)
+        if a == "--fresh":
+            fresh = True
+        elif a in ("--effort", "--vs", "--adopt"):
+            if not args:
+                sys.exit(f"thread bare: {a} needs a value\n{usage}")
+            opts[a[2:]] = args.pop(0)
+        elif a.startswith("-"):
+            sys.exit(usage)
+        else:
+            rest.append(a)
+    if len(rest) not in (2, 3) or not opts.get("vs"):
+        sys.exit(usage)
+    name, folder = slug(rest[0]), os.path.abspath(os.path.expanduser(rest[1]))
+    model = rest[2] if len(rest) > 2 else "opus"
+    vs = os.path.abspath(os.path.expanduser(opts["vs"]))
+    effort = opts.get("effort", "")
+    if model not in MODELS:
+        sys.exit(f"model: one of {', '.join(sorted(MODELS))}")
+    if effort and effort not in EFFORTS:
+        sys.exit(f"--effort: one of {', '.join(EFFORTS)}")
+    if not os.path.isdir(vs):
+        sys.exit(f"--vs: no folder {vs}")
+    if vs == folder or vs.startswith(folder + "/") or folder.startswith(vs + "/"):
+        sys.exit("thread bare: the folder and the --vs project must be apart (neither inside the other)")
+    ag, wins = agents(), windows()
+    old, oldbody = read(name)
+    if old and live_state(old, ag, wins) not in ("stopped", "left open") and not opts.get("adopt"):
+        sys.exit(f"'{name}' runs (dock show {name}); stop it first or pick another name.")
+    if not opts.get("adopt") and (name in wins or name == "main"):
+        sys.exit(f"A tmux window called '{name}' already exists; pick another name.")
+    if opts.get("adopt"):
+        if prompt is not None or fresh or effort or len(rest) > 2:
+            sys.exit("thread bare --adopt records a session as it runs: no prompt, model, effort or --fresh\n" + usage)
+        sid = opts["adopt"]
+        a = ag.get(sid)
+        if not a:
+            sys.exit(f"No live session {sid} (claude agents --json).")
+        if os.path.realpath(a.get("cwd") or "") != os.path.realpath(folder):
+            sys.exit(f"Session {sid} runs in {a.get('cwd')}, not {folder}.")
+        tp = transcript_of(sid)
+        model = transcript_model(tp) or (old or {}).get("model") or "opus"
+    else:
+        if prompt is None or not prompt.strip():
+            sys.exit("thread bare: the prompt goes after --, exactly as a person would type it\n" + usage)
+        tops = {HOME, os.path.join(HOME, "Projects"), os.path.join(HOME, "Documents"), "/", "/tmp"}
+        if folder in tops or folder.count("/") < 2:
+            sys.exit(f"thread bare: {folder} is too high up for a baseline folder")
+        inside = [t["name"] for t in all_threads() if t["name"] != name and live_state(t, ag, wins) not in
+                  ("stopped", "left open") and (t.get("folder", "") + "/").startswith(folder + "/")]
+        if inside:
+            sys.exit(f"thread bare: threads work in {folder}: {', '.join(inside)}")
+        if os.path.isdir(folder) and os.listdir(folder):
+            if not fresh:
+                sys.exit(f"thread bare: {folder} is not empty. A baseline starts in an empty folder; --fresh moves "
+                         f"this one to the trash first (gio trash, restorable).")
+            r = subprocess.run(["gio", "trash", folder], capture_output=True, text=True)
+            if r.returncode:
+                sys.exit(f"thread bare: could not move {folder} to the trash: {r.stderr.strip()}")
+            print(f"Moved the old {folder} to the trash.")
+        elif os.path.exists(folder) and not os.path.isdir(folder):
+            sys.exit(f"thread bare: {folder} is a file")
+        above = instructions_above(folder)
+        if above:
+            sys.exit("thread bare: a session there would load instructions from the folders above: "
+                     + ", ".join(above))
+        os.makedirs(folder, exist_ok=True)
+        r = subprocess.run(["git", "init", "-q", folder], capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f"thread bare: git init failed: {r.stderr.strip()}")
+        sid = str(uuid.uuid4())
+    if old:                                  # an earlier thread of this name: keep its state file beside
+        keep = path(name)[:-3] + "." + datetime.now().strftime("%Y%m%d-%H%M") + ".old"
+        os.replace(path(name), keep)
+        print(f"The earlier state file of '{name}' is now {keep}.")
+    fm = {"name": name, "folder": folder, "model": model, "status": "running", "origin": "bare", "vs": vs,
+          "session": sid, "started": datetime.now().strftime("%Y-%m-%d %H:%M")}
+    if effort:
+        fm["effort"] = effort
+    goal = (f"Bare baseline run against {vs}: one plain session, never messaged or steered by the thread system. "
+            f"The prompt, as given: {RUN}/{name}.prompt")
+    write(name, fm, body_template(goal, folder))
+    if prompt is not None:
+        os.makedirs(RUN, exist_ok=True)
+        with open(os.path.join(RUN, name + ".prompt"), "w", encoding="utf-8") as f:
+            f.write(prompt)
+    log_event(name, "start", fm, folder=folder, kind="bare", vs=vs)
+    bare_progress(name, sid)
+    if opts.get("adopt"):
+        print(f"Recorded '{name}' as a bare run of session {sid} vs {vs}. Nothing was sent to it.")
+        return
+    launch(name, folder, bare_args(name, fm) + ["--session-id", sid, prompt], role="bare")
+    print(f"Bare run '{name}' started ({model}{', effort ' + effort if effort else ''}) in {folder} vs {vs}: "
+          f"tmux window {SESSION}:{name}. Nothing is sent to it; `thread bare-audit {name}` when it is done.")
+
+
+def bare_progress(name, sid):
+    """A fresh progress file for a bare run, with the turns it already finished counted as told, so track_bare()
+    reports only turns that end from now on."""
+    ended = last_answer(transcript_of(sid))[1] if transcript_of(sid) else None
+    os.makedirs(PROGRESS, exist_ok=True)
+    p = {"name": name, "state": "working", "detail": "", "at": int(time.time()), "since": int(time.time()),
+         "signal": "bare"}
+    if ended:
+        p["turn_end"] = ended.get("uuid")
+    with open(os.path.join(PROGRESS, name + ".json"), "w") as f:
+        json.dump(p, f)
+    rebuild_progress()
+
+
+def last_answer(tpath):
+    """The first line of the newest assistant text in a transcript, and the turn_duration entry Claude Code
+    writes when the turn of the newest prompt ended (None while it runs)."""
+    try:
+        with open(tpath, "rb") as f:
+            f.seek(max(0, os.path.getsize(tpath) - 400_000))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return "", None
+    ended, answer = None, ""
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        c = (e.get("message") or {}).get("content")
+        if e.get("type") == "system" and e.get("subtype") == "turn_duration":
+            ended = ended or e
+        elif e.get("type") == "user" and (isinstance(c, str) or any(isinstance(b, dict) and b.get("type") == "text"
+                                                                    for b in c or [])):
+            return answer, ended
+        elif e.get("type") == "assistant" and not answer:
+            for b in reversed(c or []):
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+                    answer = first_line(b["text"])
+                    break
+    return answer, ended
+
+
+def track_bare(ag, wins, now=None):
+    """Bare runs load no hooks, so nothing inside them reports. Their progress file and inbox lines come from
+    here (list, progress and watch call it): working while `claude agents` or the screen says so, idle when its
+    turn has ended with an answer, "needs you" while a dialog waits on its screen, and the end when its
+    session is gone. Each change from working gives the main chat one inbox line with a wake."""
+    now = now or time.time()
+    changed = False
+    for t in all_threads():
+        if t.get("origin") != "bare" or t.get("status") != "running":
+            continue
+        name = t["name"]
+        pf = os.path.join(PROGRESS, name + ".json")
+        try:
+            p = json.load(open(pf))
+        except (OSError, ValueError):
+            p = {"name": name, "state": "working", "since": int(now), "signal": "bare"}
+        st = live_state(t, ag, wins)
+        tpath = transcript_of(t.get("session", ""))
+        inbox = os.path.join(HOME, ".local/bin/inbox")
+        if st in ("stopped", "left open"):     # its session is gone: closed by hand or by /exit
+            fm, body = read(name)
+            fm["status"] = "stopped"
+            write(name, fm, body)
+            log_event(name, "end", fm)
+            subprocess.run([inbox, "add", "--wake", "idle", "thread",
+                            f"'{name}': bare run's session closed (vs {t.get('vs', '?')}); "
+                            f"`thread bare-audit {name}`"], stdin=subprocess.DEVNULL, capture_output=True)
+            clear_progress(name)
+            continue
+        turn = screen_turn(wins[name][2]) if name in wins else None
+        answer, ended = last_answer(tpath) if tpath else ("", None)
+        if turn in ("running", "background"):
+            state = "working"
+        elif ended:                             # a popup after the turn (a tip, a survey) changes nothing
+            state = "idle"
+        elif turn == "dialog":                  # mid-turn: a permission or question dialog
+            state = "needs you"
+        elif st == "working":
+            state = "working"
+        else:
+            state = p.get("state") or "working"   # starting: no turn yet
+        detail = (last_tool(tpath) if tpath else "") if state == "working" else answer if state == "idle" else \
+            "a dialog waits on its screen"
+        old = p.get("state")
+        # One line per ended turn (its turn_duration entry, so a turn between two polls counts too) and one
+        # when a dialog starts waiting mid-turn.
+        line = None
+        if state == "idle" and ended and ended.get("uuid") != p.get("turn_end"):
+            p["turn_end"] = ended.get("uuid")
+            mins = round((ended.get("durationMs") or 0) / 60000)
+            line = ("idle", f"'{name}': bare run's turn ended after {mins} min (vs {t.get('vs', '?')}): "
+                            f"{answer or '(no text)'}")
+        elif state == "needs you" and old != "needs you":
+            line = ("needs", f"'{name}': bare run waits at a dialog on its screen (dock show {name})")
+        if line:
+            log_event(name, "stop", t, label=line[0], detail="", by="bare")
+            subprocess.run([inbox, "add", "--wake", line[0], "thread", line[1]], stdin=subprocess.DEVNULL,
+                           capture_output=True)
+            changed = True
+        if state != old:
+            p["since"] = int(now)
+        if line or state != old or p.get("detail") != detail:
+            p.update(state=state, detail=detail, at=int(now))
+            with open(pf + ".tmp", "w") as f:
+                json.dump(p, f)
+            os.replace(pf + ".tmp", pf)
+            changed = True
+    if changed:
+        rebuild_progress()
+
+
+def tool_paths(b, folder):
+    """The paths a tool call names: (path as written, absolute path), relative ones against the folder."""
+    i = b.get("input") or {}
+    texts, out = [], []
+    for k in ("file_path", "notebook_path", "path"):
+        if isinstance(i.get(k), str) and i[k]:
+            out.append(i[k])
+    if isinstance(i.get("pattern"), str) and i["pattern"].startswith(("/", "~", "..")):
+        out.append(i["pattern"])
+    for k in ("command", "prompt"):
+        if isinstance(i.get(k), str):
+            texts.append(i[k])
+    for t in texts:
+        out += [m.group(1).rstrip(".:!?") for m in PATH_RE.finditer(t)]
+        out += [m.group(1) for m in REL_UP_RE.finditer(t)]
+    res = []
+    for raw in out:
+        if raw.startswith("//"):
+            continue
+        real = os.path.normpath(os.path.join(folder, os.path.expanduser(raw)))
+        res.append((raw, real))
+    return res
+
+
+def cmd_bare_audit(args):
+    js, every = "--json" in args, "--all" in args
+    args = [a for a in args if a not in ("--json", "--all")]
+    if len(args) != 1:
+        print("thread bare-audit <name> [--all] [--json]", file=sys.stderr)
+        return 2
+    name = slug(args[0])
+    fm, _ = read(name)
+    if fm is None:
+        print(f"No thread '{name}'.", file=sys.stderr)
+        return 2
+    folder = os.path.realpath(fm.get("folder", ""))
+    vs = os.path.realpath(fm["vs"]) if fm.get("vs") else ""
+    tdir = project_dir(fm.get("folder", ""))
+    mains = sorted(glob.glob(os.path.join(tdir, "*.jsonl")), key=os.path.getmtime)
+    own = transcript_of(fm.get("session", ""))      # its recorded session first, wherever it lies
+    if every:
+        mains = sorted(set(mains) | ({own} if own else set()), key=os.path.getmtime)
+    else:
+        mains = [own] if own else mains[-1:]
+    if not mains:
+        print(f"No transcript in {tdir}.", file=sys.stderr)
+        return 2
+    files = []
+    for m in mains:
+        files.append(m)
+        files += sorted(glob.glob(os.path.join(m[:-6], "subagents", "*.jsonl")))
+    vname = os.path.basename(vs)
+    rows = []
+    for f in files:
+        sub = "subagent " if "/subagents/" in f else ""
+        for line in open(f, encoding="utf-8", errors="replace"):
+            if '"tool_use"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("type") != "assistant":
+                continue
+            for b in (e.get("message") or {}).get("content") or []:
+                if not isinstance(b, dict) or b.get("type") != "tool_use":
+                    continue
+                for raw, real in tool_paths(b, folder):
+                    rr = os.path.realpath(real)
+                    if rr == folder or rr.startswith(folder + "/") or real in AUDIT_NOISE:
+                        continue
+                    parts = rr.split("/")
+                    flag = bool(vs) and (rr == vs or rr.startswith(vs + "/") or
+                                         any(x == vname or x.startswith(vname + "-") for x in parts))
+                    i = b.get("input") or {}
+                    what = i.get("command") or i.get("file_path") or i.get("path") or i.get("pattern") \
+                        or i.get("prompt") or ""
+                    rows.append({"time": (e.get("timestamp") or "")[:19], "tool": sub + str(b.get("name")),
+                                 "path": rr, "as_written": raw, "vs": flag,
+                                 "call": " ".join(str(what).split())[:160], "transcript": f})
+    if js:
+        print(json.dumps({"thread": name, "folder": folder, "vs": vs, "transcripts": files, "outside": rows}))
+        return 1 if rows else 0
+    print(f"{name}: {len(files)} transcript(s) of {folder}" + (f", compared with {vs}" if vs else ""))
+    if not rows:
+        print("No tool call touches a path outside its folder.")
+        return 0
+    for r in sorted(rows, key=lambda r: (not r["vs"], r["time"])):
+        t = datetime.fromisoformat(r["time"]).replace(tzinfo=timezone.utc).astimezone().strftime("%m-%d %H:%M") \
+            if r["time"] else "?"
+        print(f"{'!!' if r['vs'] else '  '} {t} {r['tool']:16} {r['path'].replace(HOME, '~', 1)}")
+        print(f"   {'':11} {'':16} {r['call']}")
+    n = sum(r["vs"] for r in rows)
+    print(f"{len(rows)} tool call path(s) outside {folder.replace(HOME, '~', 1)}"
+          + (f"; {n} in or about {vs.replace(HOME, '~', 1)} (!!)" if vs else ""))
+    return 1
+
+
 def cmd_watch(args):
     """Run by a user timer every 5 minutes (started by `agentic on`). A thread still in its turn is quiet when
     its pane (digits and spinners aside), its transcript entries and its session folder (subagents) all stayed
@@ -2634,6 +3048,7 @@ def cmd_watch(args):
     ag, wins = agents(), windows()
     now = time.time()
     settle(ag, wins, now)
+    track_bare(ag, wins, now)
     budget_check(now=now)       # a cap passed while no thread steps, or room left near a spend deadline
     inbox_retry(now)
     if retire_finished(ag, wins, now):
@@ -3729,6 +4144,10 @@ def main():
         cmd_list(rest)
     elif cmd == "start":
         cmd_start(rest)
+    elif cmd == "bare":
+        cmd_bare(rest)
+    elif cmd == "bare-audit":
+        sys.exit(cmd_bare_audit(rest))
     elif cmd == "profiles":
         cmd_profiles(rest)
     elif cmd == "show":
