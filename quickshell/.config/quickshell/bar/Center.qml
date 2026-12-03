@@ -20,7 +20,7 @@ Island {
         id: clockItem
         active: root.bar.isOpen("day")
         onLeftClicked: root.bar.pop("day", clockItem)
-        tip: Qt.formatDate(clock.date, "dddd, d MMMM yyyy") + (Homelab.urgent ? "\n" + Homelab.urgent.title + " · " + Homelab.dayWord(Homelab.urgent.days) : "")
+        tip: Qt.formatDate(clock.date, "dddd, d MMMM yyyy") + (Homelab.urgent && !Larp.on ? "\n" + Homelab.urgent.title + " · " + Homelab.dayWord(Homelab.urgent.days) : "")
         spacing: 8
 
         Label {
@@ -30,7 +30,7 @@ Island {
             font.letterSpacing: 0.5
         }
         Row {
-            visible: Homelab.urgent !== null
+            visible: Homelab.urgent !== null && !Larp.on
             anchors.verticalCenter: parent.verticalCenter
             spacing: 6
             Label { text: "·"; dim: true }
@@ -54,7 +54,9 @@ Island {
     BarItem {
         id: mediaItem
         property bool recent: false
+        // Larp mode shows music only: a browser's title can be anything.
         visible: Media.player !== null && (Media.active || recent) && Media.title !== ""
+                 && (!Larp.on || /spotify|cmus/i.test(Media.player.identity || ""))
         active: root.bar.isOpen("media")
         spacing: 7
         onLeftClicked: root.bar.pop("media", mediaItem)

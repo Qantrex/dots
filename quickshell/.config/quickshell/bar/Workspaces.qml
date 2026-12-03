@@ -40,7 +40,7 @@ Island {
                 return seen.slice(0, 3);
             }
             // root-agentic: the thread this workspace belongs to (ClaudeWorkspaces), shown as a dot.
-            readonly property var thread: Agentic.enabled ? ClaudeWorkspaces.of(modelData.id) : null
+            readonly property var thread: Agentic.enabled && !Larp.on ? ClaudeWorkspaces.of(modelData.id) : null
             // The state straight from the threads list, which follows the threads' files; the map is slower.
             readonly property string threadState: thread ? (Agentic.stateOf(thread.thread) || thread.state || "") : ""
 

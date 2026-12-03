@@ -6,7 +6,7 @@ import Quickshell.Services.Notifications
 
 // The notification daemon (replaces mako). Popups show for a few seconds;
 // everything stays in the history until dismissed. Do Not Disturb hides the
-// popups but keeps the history; critical ones always show.
+// popups but keeps the history; critical ones always show. Larp mode does the same.
 Singleton {
     id: root
 
@@ -71,7 +71,7 @@ Singleton {
             n.tracked = true;
             if (n.transient && root.dnd) return;
             root.unread += 1;
-            if (!root.dnd || n.urgency === NotificationUrgency.Critical) {
+            if ((!root.dnd && !Larp.on) || n.urgency === NotificationUrgency.Critical) {
                 root.shownAt[n.id] = Date.now();
                 root.popups = [n].concat(root.popups.filter(p => p.id !== n.id)).slice(0, 5);
                 Neko.sound("notify");   // nekosec only, and only for popups (so never in DND)
