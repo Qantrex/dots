@@ -1952,10 +1952,19 @@ def check_questions(data):
     return [dict(q, multiSelect=bool(q.get("multiSelect"))) for q in qs]
 
 
+ASK_USAGE = "thread ask [<name>] [file]   (JSON on stdin or in the file; inside a thread the name is known)"
+
+
 def cmd_ask(args):
+    if any(a in ("-h", "--help", "help") for a in args):
+        print(ASK_USAGE)
+        return
+    unknown = [a for a in args if a.startswith("-")]
+    if unknown:
+        sys.exit(f"thread ask: unknown option {unknown[0]}\n{ASK_USAGE}")
     name, rest = own_name(args, 0)
     if not name or read(name)[0] is None:
-        sys.exit("thread ask [<name>] [file]   (JSON on stdin or in the file; inside a thread the name is known)")
+        sys.exit(ASK_USAGE)
     if silent(read(name)[0]):
         sys.exit(f"thread ask: '{name}' is a silent thread, nothing reaches the main chat. Ask the owner yourself "
                  "with AskUserQuestion.")
@@ -3603,6 +3612,11 @@ def settings_advisor():
         return "?"
 
 
+# How the main chat words a relay (main-CLAUDE.md): a typed one whose send isn't matched by its words still
+# isn't the owner (consult 2026-12-03: 6 of 20 "owner" prompts in threads were these).
+RELAY_TEXT = re.compile(r"^\s*(owner,? word for word|new job from the owner)|\bnote from (the )?main[- ]chat\b", re.I)
+
+
 def classify(prompts, target, sends, brief_first=False, opens=(), start_key=""):
     """Who wrote each prompt of a session: "owner", "relay" (a `thread send` or SendMessage from another session,
     matched by its words and time), "code" or "brief" (the first message of a session `thread start` began, or a
@@ -3626,6 +3640,9 @@ def classify(prompts, target, sends, brief_first=False, opens=(), start_key=""):
             out.append("brief")
             continue
         who = "owner"
+        if RELAY_TEXT.search(p.get("text", "")[:400]):
+            out.append("relay")             # the main chat's relay wording, typed by `thread send`
+            continue
         if "key" in p:
             for s in sends.get(target, []):
                 if not s[4] and p["t"] - 6 * 3600 <= s[0] <= p["t"] + 120 and keys_match(s[1], p["key"]) \
@@ -3864,8 +3881,12 @@ TAGS = {
     "usage": re.compile(r"\b(weekly (limit|usage)|session limit|5.?hour|usage cap|cap (at|to)|use (it )?up|"
                         r"limit (till|until|before)|the limit\b|usage)\b", re.I),
     "complaint": re.compile(r"\b(doesn'?t work|not working|broken|stuck|still not|too slow|takes (so|too) long|"
-                            r"why (is|does|did|do)|annoying|wtf)\b", re.I),
+                            r"why (is|does|did|do)|annoying|wtf|are (we|you) (stupid|dumb|retarded|serious)|"
+                            r"(really|so|pretty|very) (bad|poor|useless)|useless|terrible|awful|"
+                            r"\b(a|like|its|it'?s|is|maybe)\s+[0-3](\s*-\s*[0-4])?\s*/\s*10)\b", re.I),
 }
+INSTRUCTION = re.compile(r"^\s*(check (on|again)|look (at|again)|ping|remind|tell me|let me know)\b.*\b(in|after|at) "
+                         r"\d+\s*(s|sec|seconds?|m|min|minutes?|h|hours?)\b", re.I)
 PASTED = re.compile(r"<pasted_content[^>]*>.*?(</pasted_content>|$)", re.S)
 
 
@@ -3904,6 +3925,8 @@ def owner_messages(w):
     seen = []
     for m in out:
         tags = [k for k, rx in TAGS.items() if rx.search(m["text"][:600])]
+        if "progress" in tags and INSTRUCTION.search(m["text"][:600]):
+            tags.remove("progress")          # "check on it in 2 minutes" asks for an action, not a status
         if m["int"] and "correction" not in tags:
             tags.append("correction")
         ws = words(m["text"][:600])

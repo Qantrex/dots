@@ -795,6 +795,15 @@ class AskTest(unittest.TestCase):
         except OSError:
             return []
 
+    def test_help_prints_usage_and_an_unknown_option_is_refused(self):
+        r = subprocess.run([sys.executable, THREAD, "ask", "--help"], capture_output=True, text=True, env=self.e.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("thread ask [<name>]", r.stdout)
+        r = subprocess.run([sys.executable, THREAD, "ask", "demo", "--json"], capture_output=True, text=True,
+                           env=self.e.env, input="{}")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unknown option --json", r.stderr)
+
     def test_asking_sends_one_questions_line_and_the_stop_sends_none(self):
         self.inbox()
         out, rnd = self.ask()
@@ -1574,6 +1583,30 @@ class ConsultTest(WeekTest):
                     "2026-01-07 12:00:00 [needs] \"'demo': needs: later\": skipped: wake limit (3 in 10 min)\n")
         self.consult("--since", "2026-01-05", "--until", "2026-01-06")
         self.assertIn("| wake_limit_skips_per_day | 2.0 |", self.pack("2026-01-06"))
+
+    def test_relays_ratings_and_timed_instructions_are_tagged_right(self):
+        self.e.state("demo", "s1")
+        self.main_transcript("m1", [
+            prompt(0, "are you dumb? the script is right there"), usage(5, "m-r1"),
+            prompt(60, "this result is really bad, maybe a 2/10"), usage(65, "m-r2"),
+            prompt(120, "check on it in 2 minutes and tell me the progress"), usage(125, "m-r3"),
+            prompt(180, "Version 2/10 of the plan reads fine"), usage(185, "m-r4"),
+        ])
+        self.e.transcript("s1", [prompt(5, "brief (You are thread 'demo')"), usage(6, "r1"),
+                                 prompt(300, 'Owner, word for word: "continue". Note from main-chat: go on'),
+                                 usage(310, "r2"),
+                                 prompt(400, 'Owner, word for word: "continue". Note from main-chat: go on now'),
+                                 usage(410, "r3"), prompt(500, "make it blue please"), usage(510, "r4")])
+        self.e.events([{"thread": "demo", "session": "s1", "event": "start", "ts": 0}])
+        self.consult("--since", "2026-01-05", "--until", "2026-01-06")
+        p = self.pack("2026-01-06")
+        self.assertIn("[complaint] are you dumb?", p)
+        self.assertIn("[complaint] this result is really bad", p)
+        self.assertNotIn("[complaint] Version", p)
+        self.assertNotIn("[progress] check on it", p)                   # an instruction, not an ask
+        self.assertNotIn("word for word", p)                            # the main chat's relays
+        self.assertIn("make it blue please", p)
+        self.assertIn("| repeats_per_day | 0.0 |", p)
 
     def test_around_prints_the_exchange(self):
         self.main_transcript("m1", [prompt(0, "where is the drone?"), usage(30, "m-r1", "Here it is."),
