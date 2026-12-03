@@ -728,11 +728,13 @@ class PlanTotalTest(unittest.TestCase):
     def test_landings_count_toward_the_plan_and_parts_need_all_parts(self):
         e = self.e
         self.assertEqual(self.total()["total"], 4)                 # the rules table under "3. Rules" is no step
+        self.assertIn("4 plan steps, none recorded", self.total()["line"])  # no false "0 of 4"
         self.row("FEAT/types", "1, 2: workspace and types")
         e.commit("FEAT/types", {"src/t.txt": "t\n"})
         r = e.run("land", "FEAT/types")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("2 of 4 plan steps landed", r.stdout)
+        self.assertIn("recorded plan step 1, 2 as landed", r.stdout)
         self.assertIn("[1, 2; 2 of 4 plan steps landed]", open(os.path.join(os.path.dirname(e.file),
                                                                             "landed.log")).read())
         self.row("FEAT/readme", "4: readme", thread="demo-docs")

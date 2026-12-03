@@ -646,8 +646,8 @@ def branch_state(p, branch, line, base):
     return f"in work, {ahead} commits ahead{where}"
 
 
-# ---- the plan's step total (consult 2026-12-03: the owner asked "how far is it" 8 times in 4.5 h, and the
-# lead counted its own steps, 4 of 7, while the plan has 14) -------------------------------------------------
+# ---- the plan's step total (consult 2026-12-03: eight progress asks in 4.5 h, and the lead counted its own
+# steps, 4 of 7, while the plan has 14) --------------------------------------------------------------------
 
 STEP_ID = r"\d+[a-z]?"
 DONE_STATES = ("landed", "merged into base", "pushed", "signed off")
@@ -759,12 +759,13 @@ def plan_total(p, states=None):
             nxt = f"{b} ({who}{', ' + ', '.join(ids) if ids else ''})"
     names = dict(plan["steps"])
     todo = [i for i, _ in plan["steps"] if i not in done]
-    text = (f"{len(done)} of {len(plan['steps'])} plan steps landed"
+    count = f"{len(done)} of {len(plan['steps'])} plan steps landed" if rec else \
+        f"{len(plan['steps'])} plan steps, none recorded as landed yet (lead step <ids> for those that did)"
+    text = (count
             + (f", parts: {'; '.join(partial)}" if partial else "")
             + f", in work: {'; '.join(in_work) if in_work else 'none'}"
             + f", next landing: {nxt or 'none in work'}"
-            + (f"; open: {', '.join(todo[:8])}{' ...' if len(todo) > 8 else ''}" if todo else "")
-            + ("" if rec else " (no steps recorded yet: lead step <ids> for the ones that landed)"))
+            + (f"; open: {', '.join(todo[:8])}{' ...' if len(todo) > 8 else ''}" if todo and rec else ""))
     return {"line": text, "landed": done, "total": len(plan["steps"]), "parts": partial, "in_work": in_work,
             "next": nxt, "open": [(i, names[i]) for i in todo], "error": None}
 
@@ -1301,8 +1302,10 @@ def cmd_land(args):
     ids = row_steps(row, step_opt)
     if ids:
         record_steps(p, ids, branch)
+        print(f"recorded plan step {', '.join(ids)} as landed (a branch that lands again before the step is "
+              f"whole: lead step {' '.join(ids)} --undo)")
     total = plan_total(p)
-    tail = "" if total.get("error") else f" [{(', '.join(ids) + '; ') if ids else ''}" \
+    tail = "" if total.get("error") or not total["landed"] and not ids else f" [{(', '.join(ids) + '; ') if ids else ''}" \
         f"{len(total['landed'])} of {total['total']} plan steps landed]"
     with open(os.path.join(p.dir, "landed.log"), "a") as f:
         f.write(f"{now()} {branch} {tip[:9]} by {me() or os.environ.get('USER', 'hand')}: {subj}{tail}\n")
