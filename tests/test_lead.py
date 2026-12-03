@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 LEAD = os.environ.get("LEAD_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", ".local",
@@ -326,6 +327,63 @@ class LeadTest(unittest.TestCase):
         r = e.run("check", cwd=wt)
         self.assertEqual(r.returncode, 1)
         self.assertRule(e.run("land", "FEAT/b"), "checks")
+
+    def lock_setup(self, check):
+        """A branch in a worktree whose check.unit is `check`; returns (worktree, the project's heavy.lock)."""
+        e = self.e
+        e.set("land_needs", "unit")
+        e.set("check.unit", check)
+        e.row("FEAT/a")
+        e.commit("FEAT/a", {"src/a.txt": "x"})
+        wt = os.path.join(e.dir, "wt")
+        e.git(["worktree", "add", "-q", wt, "FEAT/a"])
+        lock = os.path.join(os.path.dirname(e.file), "heavy.lock")
+        open(lock, "w").close()
+        return wt, lock
+
+    def lead_under(self, wrap, wt, env=None):
+        start = time.time()
+        r = subprocess.run(wrap + [LEAD, "check"], cwd=wt, capture_output=True, text=True, timeout=60,
+                           env=dict(self.e.env, **(env or {})))
+        return r, time.time() - start
+
+    def test_check_inside_its_own_lock_is_refused_at_once(self):
+        wt, lock = self.lock_setup('flock "$LEAD_PROJECT_DIR/heavy.lock" true')
+        r, took = self.lead_under(["flock", lock], wt)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertLess(took, 5)
+        self.assertIn("refused: " + lock, r.stderr)
+        self.assertIn("without flock around it", r.stderr)
+        self.assertNotIn("check unit: flock", r.stdout)                 # nothing was started
+        r, _ = self.lead_under([], wt)                                  # without the wrapper it passes
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_lock_the_command_hides_is_caught_while_it_waits(self):
+        other = os.path.join(self.e.dir, "other.lock")
+        open(other, "w").close()
+        with open(os.path.join(self.e.dir, "lockpath"), "w") as f:
+            f.write(other)
+        wt, _ = self.lock_setup('flock "$(cat ../lockpath)" true')
+        r, took = self.lead_under(["flock", other], wt)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertLess(took, 10)
+        self.assertIn("refused: " + other, r.stdout)
+        self.assertNotIn("passed", r.stdout)
+
+    def test_waiting_for_another_threads_lock_says_who_holds_it(self):
+        wt, lock = self.lock_setup('flock "$LEAD_PROJECT_DIR/heavy.lock" true')
+        holder = subprocess.Popen(["flock", lock, "sleep", "4"], env=dict(self.e.env, AGENTIC_THREAD="demo-core"))
+        try:
+            time.sleep(0.5)
+            r, took = self.lead_under([], wt, env={"LEAD_LOCK_REPORT": "1"})
+        finally:
+            holder.wait()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertGreater(took, 2)
+        line = f"check unit: waiting for {lock}, held by thread demo-core (flock {lock} sleep 4)"
+        self.assertIn(line, r.stdout)
+        self.assertGreaterEqual(r.stdout.count(line), 2)                # again while it still waits
+        self.assertIn("check unit: passed", r.stdout)
 
     def test_second_branch_rebases_then_lands(self):
         e = self.e

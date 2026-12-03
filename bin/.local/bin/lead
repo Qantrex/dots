@@ -23,7 +23,10 @@ Only the lead pushes to the shared remote; a pre-push hook refuses every push th
   lead check [--all] [--on <ref>]            in a branch's worktree: the checks (land_needs; --all: also
                                              push_needs) without a pass stamp for HEAD's tree, then the land
                                              rules (or the sign-off rules on <on>..HEAD when HEAD is already
-                                             on the line)
+                                             on the line). Refuses when its own caller holds a
+                                             lock a check takes (no flock around lead check);
+                                             while a check waits for a lock, prints the holder
+                                             once a minute
   lead land [branch]                         the land rules, then a fast-forward of the integration branch
   lead ready <branch> [--on <ref>] --note "<line>" [--rewrite]
                                              sign-off of a pull request branch (the lead, or by hand)
@@ -50,6 +53,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 
 HOME = os.path.expanduser("~")
@@ -851,6 +855,177 @@ def cmd_status(args):
     return 0
 
 
+# ---- locks a check waits for ------------------------------------------------------------------------------
+
+LOCK_REPORT = 60        # seconds between "waiting for" lines
+
+
+def proc_locks():
+    """/proc/locks as (holder pid, (dev major, dev minor, inode), blocked) tuples."""
+    out = []
+    try:
+        lines = open("/proc/locks").read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        f = line.split()
+        blocked = len(f) > 1 and f[1] == "->"
+        if blocked:
+            del f[1]
+        try:
+            pid, (maj, mnr, ino) = int(f[4]), f[5].split(":")
+            out.append((pid, (int(maj, 16), int(mnr, 16), int(ino)), blocked))
+        except (IndexError, ValueError):
+            continue
+    return out
+
+
+def file_key(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+
+
+def parent_of(pid):
+    try:
+        return int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
+def ancestors(pid):
+    out, pid = [], parent_of(pid)
+    while pid > 1 and pid not in out:
+        out.append(pid)
+        pid = parent_of(pid)
+    return out
+
+
+def descendants(pid):
+    kids = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            kids.setdefault(parent_of(int(d)), []).append(int(d))
+    out, todo = [], [pid]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            out.append(k)
+            todo.append(k)
+    return out
+
+
+def cmdline(pid):
+    try:
+        return " ".join(open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")).strip()
+    except OSError:
+        return ""
+
+
+def thread_of(pid):
+    """The thread a process works for: AGENTIC_THREAD in its environment, else `claude -n <name>` above it."""
+    for q in [pid] + ancestors(pid):
+        try:
+            env = open(f"/proc/{q}/environ", "rb").read().decode(errors="replace").split("\0")
+        except OSError:
+            env = []
+        name = next((e[15:] for e in env if e.startswith("AGENTIC_THREAD=") and e[15:]), "")
+        if name:
+            return name
+        args = cmdline(q).split()
+        if args and os.path.basename(args[0]) == "claude" and "-n" in args[:-1]:
+            return args[args.index("-n") + 1]
+    return ""
+
+
+def lock_path(pid, key):
+    """The file a process holds a lock on, from its open files."""
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return ""
+    for fd in fds:
+        path = os.path.realpath(f"/proc/{pid}/fd/{fd}")
+        if file_key(path) == key:
+            return path
+    return ""
+
+
+def who(pid, key):
+    name = thread_of(pid)
+    return (f"thread {name}" if name else f"pid {pid}") + f" ({cmdline(pid)[:200] or '?'})", lock_path(pid, key)
+
+
+def self_lock_msg(n, holder, key, path=""):
+    by, held = who(holder, key)
+    return (f"FAIL check {n}: refused: {path or held or 'a lock'} is held by {by}, which started this lead check, "
+            f"so the check would wait on itself. Run lead check without flock around it: the check takes the "
+            f"lock itself.")
+
+
+def own_lock(p, cmd, cwd):
+    """A lock the check would take that one of lead's own callers holds: (holder pid, key, path) or None. Looks at
+    the files in the project folder and every word of the check command that names a file."""
+    up = set(ancestors(os.getpid()))
+    held = {key: pid for pid, key, blocked in proc_locks() if not blocked and pid in up}
+    if not held:
+        return None
+    paths = [os.path.join(p.dir, f) for f in os.listdir(p.dir)]
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        words = cmd.split()
+    for w in words:
+        w = os.path.expanduser(os.path.expandvars(re.sub(r"\$\{?LEAD_PROJECT_DIR\}?", p.dir, w)))
+        paths.append(os.path.join(cwd, w))
+    for path in paths:
+        key = file_key(path) if os.path.isfile(path) else None
+        if key in held:
+            return held[key], key, path
+    return None
+
+
+def run_check(p, n, cmd, cwd):
+    """Run one check command. While a process of it waits for a lock, say who holds it, once a minute; when the
+    holder is one of lead's own callers, stop the check (it would wait forever). Returns the exit code."""
+    proc = subprocess.Popen(cmd, shell=True, cwd=cwd, env=dict(os.environ, LEAD_PROJECT_DIR=p.dir))
+    every = float(os.environ.get("LEAD_LOCK_REPORT") or LOCK_REPORT)
+    told, up = {}, set(ancestors(os.getpid()))
+    try:
+        while True:
+            try:
+                return proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            locks = proc_locks()
+            mine = set(descendants(proc.pid)) | {proc.pid}
+            waiting = {key for pid, key, blocked in locks if blocked and pid in mine}
+            for key in list(told):
+                if key not in waiting:
+                    del told[key]
+            for key in waiting:
+                holders = [pid for pid, k, blocked in locks if k == key and not blocked and pid not in mine]
+                if not holders:
+                    continue
+                if any(h in up for h in holders):
+                    print(self_lock_msg(n, next(h for h in holders if h in up), key), flush=True)
+                    for pid in sorted(mine, reverse=True):
+                        try:
+                            os.kill(pid, 15)
+                        except OSError:
+                            pass
+                    proc.wait()
+                    return "self-lock"
+                if time.time() - told.get(key, 0) >= every:
+                    by, path = who(holders[0], key)
+                    print(f"check {n}: waiting for {path or 'a lock'}, held by {by}", flush=True)
+                    told[key] = time.time()
+    except KeyboardInterrupt:
+        proc.terminate()
+        raise
+
+
 def current_branch(folder="."):
     return git(["symbolic-ref", "--short", "-q", "HEAD"], cwd=folder)
 
@@ -888,10 +1063,15 @@ def cmd_check(args):
             print(f"FAIL check {n}: no 'check.{n}:' line in {p.path}")
             failed.append(n)
             continue
+        mine = own_lock(p, cmds[n], top)
+        if mine:
+            die(self_lock_msg(n, mine[0], mine[1], mine[2]))
         print(f"check {n}: {cmds[n]}", flush=True)
-        r = subprocess.run(cmds[n], shell=True, cwd=top, env=dict(os.environ, LEAD_PROJECT_DIR=p.dir))
-        if r.returncode:
-            print(f"FAIL check {n}: exit {r.returncode}")
+        rc = run_check(p, n, cmds[n], top)
+        if rc == "self-lock":
+            return 1
+        if rc:
+            print(f"FAIL check {n}: exit {rc}")
             failed.append(n)
         elif dirty:
             print(f"check {n}: passed, but tracked files are changed: no stamp (commit, then lead check again)")
