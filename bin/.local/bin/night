@@ -40,10 +40,11 @@ SELF = os.path.realpath(__file__)
 QUIET = "Quiet"
 IDLE_END = 20 * 60          # every session idle this long ends the night early
 CHECK_EVERY = "*:0/5"       # the check timer
+FIVE_HOUR_FULL = 95         # % of the 5-hour window that counts as used up
 BUILD_TOOLS = set(filter(None, os.environ["NIGHT_BUILD_TOOLS"].split(","))) if "NIGHT_BUILD_TOOLS" in os.environ \
     else {"cargo", "rustc", "cc1", "cc1plus", "ld", "ld.lld", "mold", "make", "ninja", "cmake", "gradle", "javac"}
-LOCK_WAIT = float(os.environ.get("NIGHT_LOCK_WAIT", "3"))
-UNITS = ("night-end.timer", "night-check.timer", "night-watch.service")
+LOCK_WAIT = float(os.environ.get("NIGHT_LOCK_WAIT", "5"))
+UNITS = ("night-end.timer", "night-check.timer", "night-watch.service")   # never night-lock: that is the lock
 LOCK_PROCS = tuple(os.environ.get("NIGHT_LOCK_PROCS", "hyprlock").split(","))
 WATCH_WAIT = float(os.environ.get("NIGHT_WATCH_WAIT", "60"))
 QS_LOCK = re.compile(r"^qs -p \S*/quickshell/lock$")
@@ -111,18 +112,36 @@ def profile():
     return m.group(1) if m else ""
 
 
-def default_until(t):
-    """The end of the thread budget's cap when it ends within 14 h, else the next 06:00."""
+def budget():
+    """`thread budget --json` ({"budget": {...}, "meter": {"5h", "5h_at", ...}}), {} when it can't say."""
     try:
         r = subprocess.run([os.path.join(HOME, ".local/bin/thread"), "budget", "--json"], capture_output=True,
                            text=True, timeout=20)
-        b = (json.loads(r.stdout or "{}") or {}).get("budget") or {}
-        until = float(b.get("until") or 0)
+        return json.loads(r.stdout or "{}") or {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def default_until(t):
+    """The end of the thread budget's cap when it ends within 14 h, else the next 06:00."""
+    try:
+        until = float((budget().get("budget") or {}).get("until") or 0)
         if t < until <= t + 14 * 3600:
             return until
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except (TypeError, ValueError):
         pass
     return at_clock("06:00", t)
+
+
+def five_hour_reset(t, until):
+    """When the 5-hour window resets, if it is (nearly) used up and resets before the night's end, else None.
+    Sessions the limit cut off look idle, but nothing resumes them by itself after the reset."""
+    m = budget().get("meter") or {}
+    try:
+        used, at = float(m.get("5h") or 0), float(m.get("5h_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    return at if used >= FIVE_HOUR_FULL and t < at < until else None
 
 
 def at_clock(hhmm, t):
@@ -230,18 +249,24 @@ def cmd_on(args):
           "until_text": f"{datetime.fromtimestamp(until):%a %H:%M}", "profile": prev, "idle_since": None}
     write_state(st)
     schedule(until)
-    run(["loginctl", "lock-sessions"])                # idle.sh's lock: swayidle runs agentic-lock
+    # The lock idle.sh uses, in the user manager (it has Hyprland's environment). Not `loginctl lock-sessions`:
+    # polkit wants an admin password for that one (auth_admin_keep, checked 2026-12-03).
+    run(["systemctl", "--user", "reset-failed", "night-lock.service"])
+    run(["systemd-run", "--user", "--unit", "night-lock", "--collect", os.path.join(HOME, ".local/bin/agentic-lock")])
+    lock_ok = True
     if not DRY:
         end = time.time() + LOCK_WAIT                 # the lock first, then the screen
         while not locked() and time.time() < end:
             time.sleep(0.1)
-        if not locked():                              # no swayidle listening: lock ourselves
-            subprocess.Popen([os.path.join(HOME, ".local/bin/agentic-lock")], start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            log("no lock after lock-sessions; started agentic-lock")
+        lock_ok = locked()
+        if not lock_ok:
+            log(f"no lock seen {LOCK_WAIT:g} s after starting agentic-lock (journalctl --user -u night-lock)")
     run(["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "off" })'])
     log(f"on: profile {prev} -> {QUIET}, until {st['until_text']}")
-    print(f"Night mode on: profile {QUIET} (was {prev}), locked, screen off. It ends at {st['until_text']}, or "
+    if not lock_ok:
+        print("night: WARNING: no lock screen came up within a few seconds; the screen is off but maybe not "
+              "locked. Check: journalctl --user -u night-lock", file=sys.stderr)
+    print(f"Night mode on: profile {QUIET} (was {prev}), {'locked' if lock_ok else 'lock not confirmed'}, screen off. It ends at {st['until_text']}, or "
           f"earlier once every Claude session has been idle for {IDLE_END // 60} min: profile back to {prev}, "
           f"then suspend (not during a build or check). Unlocking ends it too.")
     return 0
@@ -262,7 +287,9 @@ def end_night(st, why, suspend):
             pass
     log(f"end: {why}; profile back to {st.get('profile') or 'Balanced'}" + ("; suspend" if suspend else ""))
     if suspend:
-        run(["systemctl", "suspend"])
+        code, _ = run(["systemctl", "suspend"])
+        if code:
+            log(f"systemctl suspend failed (exit {code}); the laptop stays on")
 
 
 def cmd_off(args):
@@ -294,7 +321,21 @@ def cmd_check(args, at_end=False):
         end_night(st, "the end time", suspend=True)
         return 0
     busy = busy_sessions()
-    if b or busy is None or busy:
+    if st.get("held_5h") and t >= st["held_5h"] + 120 and not st.get("told_5h"):
+        text = (f"night: the 5-hour window reset at {datetime.fromtimestamp(st['held_5h']):%H:%M}; resume the "
+                f"threads the limit cut off (night mode until {st['until_text']}, the owner is asleep)")
+        run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "info", "night", text])
+        st["told_5h"] = True
+        st["idle_since"] = None
+        log("5-hour window reset: told the main chat")
+    hold = None if (b or busy is None or busy) else five_hour_reset(t, st["until"])
+    if hold and not st.get("told_5h"):
+        if st.get("held_5h") != hold:
+            log(f"every session idle, but the 5-hour window is used up and resets at "
+                f"{datetime.fromtimestamp(hold):%H:%M}: staying up for that")
+        st["held_5h"] = hold
+        st["idle_since"] = None
+    elif b or busy is None or busy:
         st["idle_since"] = None
     else:
         st["idle_since"] = st.get("idle_since") or t
@@ -314,8 +355,12 @@ def cmd_watch(args):
     if not locked():
         log("watch: no lock came up, so unlocking can't end night mode; `night off` does")
         return 0
-    while locked():
-        time.sleep(5)
+    while True:                                       # unlocked twice in a row: a switch between the two lock
+        while locked():                               # screens (Quickshell to hyprlock) is not an unlock
+            time.sleep(5)
+        time.sleep(3)
+        if not locked():
+            break
     if read_state():
         cmd_off([])
     return 0

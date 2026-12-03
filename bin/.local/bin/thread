@@ -1892,6 +1892,9 @@ def cmd_needs(args):
         # Only the thread's own call tells anyone: the main chat setting it by hand already knows.
         now = os.environ.get("AGENTIC_THREAD") == name and tell_needs(name, fm, text)
         print(f"{name} needs: {text}" + (" (the owner is told now; keep working)" if now else ""))
+        note = night_note()
+        if note:
+            print(note + " Until then, work on what doesn't need this.")
 
 
 def qpath(name):
@@ -1980,6 +1983,20 @@ def cmd_ask(args):
     print(f"{name}: {len(qs)} question(s) stored as round {rnd['round']}"
           + (" and the main chat is told" if rnd.get("notified") else "")
           + ". End your turn now; the main chat asks the owner and the answers arrive as a message.")
+    note = night_note()
+    if note:
+        print(note + " The main chat answers reversible questions itself with your recommended option and "
+              "keeps the rest for the morning.")
+
+
+def night_note():
+    """A line for a thread asking the owner something while `night` mode is on (the owner is asleep)."""
+    d = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "night")
+    try:
+        st = json.load(open(os.path.join(d, "state.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return f"Night mode is on: the owner is asleep until about {st.get('until_text', 'the morning')}."
 
 
 def announce_round(name, rnd):

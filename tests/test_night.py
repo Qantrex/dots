@@ -44,6 +44,7 @@ class Night(unittest.TestCase):
             os.path.join(local, "claude"): log + f"cat {self.agents}",
             os.path.join(local, "thread"): f"cat {self.budget} 2>/dev/null || echo '{{}}'",
             os.path.join(local, "agentic-lock"): log + "exit 0",
+            os.path.join(local, "inbox"): log + "exit 0",
         }
         for path, body in stubs.items():
             with open(path, "w") as f:
@@ -105,9 +106,10 @@ class Night(unittest.TestCase):
         self.night()                                               # bare `night` means on
         calls = self.called()
         self.assertIn("asusctl profile set Quiet", calls)
-        self.assertIn("loginctl lock-sessions", calls)
+        self.assertTrue(any("--unit night-lock" in c and c.endswith("/.local/bin/agentic-lock") for c in calls))
+        self.assertFalse(any(c.startswith("loginctl") for c in calls))      # polkit wants a password for that
+        self.assertFalse(any("stop night-lock" in c for c in calls))
         self.assertTrue(any(c.startswith("hyprctl dispatch hl.dsp.dpms") and '"off"' in c for c in calls))
-        self.assertIn("agentic-lock", calls)                       # no lock came up: it locks itself
         end = [c for c in calls if "--unit night-end" in c][0]
         self.assertIn("--on-calendar 2026-01-06 06:00:00", end)
         self.assertTrue(any("--unit night-check" in c and "*:0/5" in c for c in calls))
@@ -199,6 +201,30 @@ class Night(unittest.TestCase):
         self.night("check", at=7.5 * 3600 + 300)
         self.assertEqual(self.called()[-1], "systemctl suspend")
 
+    def test_a_used_up_five_hour_window_keeps_it_up_until_the_reset_then_wakes_the_main_chat(self):
+        reset = T0 + 3 * 3600                                      # 01:30, before the 06:00 end
+        with open(self.budget, "w") as f:
+            json.dump({"meter": {"5h": 100.0, "5h_at": reset}}, f)
+        self.night()
+        self.sessions(busy=())                                     # the limit cut every session off
+        for i in range(1, 30):                                     # 10 to 145 min: up to the reset
+            self.night("check", at=i * 300)
+            if T0 + i * 300 >= reset:
+                break
+        self.assertNotIn("systemctl suspend", self.called())
+        self.assertFalse(any(c.startswith("inbox") for c in self.called()))
+        with open(self.budget, "w") as f:
+            json.dump({"meter": {"5h": 0.0, "5h_at": reset + 5 * 3600}}, f)
+        self.night("check", at=3 * 3600 + 300)                     # after the reset: one wake for the main chat
+        self.night("check", at=3 * 3600 + 600)
+        wakes = [c for c in self.called() if c.startswith("inbox add --wake")]
+        self.assertEqual(len(wakes), 1)
+        self.assertIn("5-hour window reset", wakes[0])
+        self.assertNotIn("systemctl suspend", self.called())
+        self.night("check", at=3 * 3600 + 900)                     # still all idle 20 min on: now it sleeps
+        self.night("check", at=3 * 3600 + 900 + 20 * 60)
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+
     def test_claude_agents_failing_never_ends_the_night_early(self):
         self.night()
         with open(self.agents, "w") as f:
@@ -237,6 +263,21 @@ class Night(unittest.TestCase):
         self.assertIn("asusctl profile set Balanced", calls)
         self.assertNotIn("systemctl --user stop night-watch.service", calls)  # it doesn't stop itself
         self.assertNotIn("systemctl suspend", calls)
+
+    def test_thread_tells_an_asking_thread_that_the_owner_sleeps(self):
+        code = ("import importlib.machinery, sys; sys.argv = ['thread']; "
+                "t = importlib.machinery.SourceFileLoader('t', sys.argv_path).load_module(); print(repr(t.night_note()))")
+        thread = os.path.join(os.path.dirname(NIGHT), "thread")
+        def note():
+            env = dict(self.env, XDG_STATE_HOME=os.path.join(self.dir, "xdg-state"))
+            r = subprocess.run([sys.executable, "-c", code.replace("sys.argv_path", repr(thread))],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+        self.assertEqual(note(), "''")
+        self.env["NIGHT_STATE_DIR"] = os.path.join(self.dir, "xdg-state", "night")
+        self.night()
+        self.assertIn("asleep until about Tue 06:00", note())
 
     def test_check_without_night_mode_stops_the_timers_and_nothing_else(self):
         self.night("check")
