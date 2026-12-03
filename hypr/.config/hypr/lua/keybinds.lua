@@ -30,6 +30,7 @@ hl.bind(mod .. " + CTRL + D", hl.dsp.exec_cmd("~/.local/bin/voice press"),
 hl.bind(mod .. " + CTRL + D", hl.dsp.exec_cmd("~/.local/bin/voice release"), { release = true })
 
 hl.bind(mod .. " + SHIFT + T", hl.dsp.exec_cmd(apps.typing),    { description = "Typing test (homerow)" })
+hl.bind(mod .. " + SHIFT + L", hl.dsp.exec_cmd(apps.larp),      { description = "Larp mode (r/unixporn showcase) on and off" })
 hl.bind(mod .. " + SHIFT + E", hl.dsp.exec_cmd(apps.emoji),     { description = "Emoji picker" })
 hl.bind(mod .. " + SHIFT + W", hl.dsp.exec_cmd(apps.wallpaper), { description = "Wallpaper picker" })
 

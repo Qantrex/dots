@@ -1,0 +1,31 @@
+// The fetch of larp mode: made for screenshots, so no user@host, no disks and no addresses.
+{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+  "logo": {
+    "type": "builtin",
+    "source": "arch",
+    "color": { "1": "white", "2": "white" },
+    "padding": { "top": 1, "left": 2, "right": 4 }
+  },
+  "display": {
+    "separator": "  ",
+    "color": { "keys": "90", "output": "37" },
+    "key": { "width": 8 },
+    "percent": { "color": { "green": "37", "yellow": "33", "red": "31" } }
+  },
+  "modules": [
+    { "type": "custom", "format": "\u001b[97mi use arch btw" },
+    { "type": "custom", "format": "\u001b[90m──────────────────────" },
+    { "type": "os",       "key": "os",     "format": "{name} {arch}" },
+    { "type": "kernel",   "key": "kernel", "format": "{release}" },
+    { "type": "uptime",   "key": "uptime" },
+    { "type": "packages", "key": "pkgs",   "format": "{all}" },
+    { "type": "wm",       "key": "wm",     "format": "{pretty-name}" },
+    { "type": "custom",   "key": "term",   "format": "foot" },
+    { "type": "command",  "key": "shell",  "text": "basename \"$SHELL\"" },
+    { "type": "cpu",      "key": "cpu",    "format": "{name}" },
+    { "type": "memory",   "key": "mem" },
+    "break",
+    { "type": "colors", "symbol": "circle" }
+  ]
+}

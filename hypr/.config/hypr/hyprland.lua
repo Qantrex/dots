@@ -13,6 +13,7 @@ require("lua.look")
 require("lua.input")
 require("lua.keybinds")
 require("lua.rules")
+require("lua.larp")
 require("lua.permissions")
 
 -- Last, so everything it depends on is configured before anything launches.

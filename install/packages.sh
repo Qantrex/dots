@@ -44,6 +44,9 @@ PKG_THEME=(
 
 PKG_APPS=(python-pillow foot firefox nautilus yazi imv zathura zathura-pdf-mupdf ffmpegthumbnailer resvg mpv fastfetch vesktop spotify spotify-adblock spicetify-cli)
 
+# Larp mode (larp.sh); whatever is missing is left out of the showcase.
+PKG_APPS+=(cava tty-clock cbonsai asciiquarium pipes.sh)
+
 # The root setup scripts in scripts/.config/scripts need these.
 PKG_SYSTEM=(nftables pacman-contrib)
 

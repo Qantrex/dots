@@ -182,6 +182,7 @@ git show 8122bbf:hypr/.config/hypr/_backup-hyprlang-2026-09-23/hyprland.conf
 | `N` / `Escape` | Notifications / session menu (lock, suspend, log out, restart, shut down) |
 | `SHIFT+E` / `SHIFT+W` | Emoji / wallpaper picker |
 | `SHIFT+T` | Typing test (homerow) |
+| `SHIFT+L` | [Larp mode](#larp-mode) on and off |
 | `Q` / `V` / `F` | Close / float / fullscreen |
 | `arrows` | Move focus (`+SHIFT` moves the window, `+ALT` throws it to the screen on that side) |
 | `1`–`0` | Workspace on the screen you're on: each screen has its own 1–10 (`+SHIFT` moves the window there; `hypr/lua/workspaces.lua`) |
@@ -324,6 +325,23 @@ log `qs log`, the look and colours `services/Theme.qml`.
 The Hyprland config is Lua, so dispatches from the shell and scripts are Lua as
 well: `hyprctl dispatch 'hl.dsp.focus({ workspace = "e+1" })'`, not
 `hyprctl dispatch workspace e+1` (that fails).
+
+---
+
+## Larp mode
+
+`SUPER+SHIFT+L` (or "Larp mode" in the launcher) opens the r/unixporn showcase on its own workspace: fetch,
+clock, bonsai, btop, aquarium and cava on another wallpaper. Press it again and it is gone. Your windows are
+not touched, and programs that aren't installed are left out.
+
+- `scripts/larp.sh` opens and closes it, `hypr/lua/larp.lua` has the layout, gaps and transparency,
+  `scripts/larp/` the fetch and btop configs.
+- It is made for screenshots, so there is no user@host, process list, disk or address. While it shows, the bar
+  leaves out deadlines, Claude items and everything but music in the player, and notifications only go to the
+  history (critical ones still pop up).
+- The wallpaper is `arch-hoodie-girl-mono.png` in `~/Pictures/Wallpapers` (`LARP_WALLPAPER` for another one);
+  without the file yours stays.
+- `python3 tests/test_larp.py` tests it without touching the desktop.
 
 ---
 

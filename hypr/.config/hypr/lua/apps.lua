@@ -53,6 +53,7 @@ return {
     vault       = "~/.config/scripts/vault.sh",
     idle        = "~/.config/scripts/idle.sh",
     typing      = "~/.config/scripts/homerow.sh",
+    larp        = "~/.config/scripts/larp.sh",
     claudeScreen = "~/.config/scripts/claude-screen/capture.py",
 
     lock        = "hyprlock",

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Larp mode
+GenericName=r/unixporn showcase
+Comment=Show the r/unixporn showcase on its own workspace, or end it (SUPER+SHIFT+L)
+Exec=sh -c "\\$HOME/.config/scripts/larp.sh"
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;
+Keywords=unixporn;rice;showcase;screenshot;
