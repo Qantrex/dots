@@ -793,6 +793,7 @@ hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 | `agentic-lock [--trial [N]]` | the lock screen of `root-agentic`, with hyprlock as the fallback (see above); `--trial` unlocks by itself after N seconds. Its log: `~/.cache/agentic/lock.log` |
 | `agentic-shell workspaces` / `pin [<ws>] <thread>\|--clear` | which thread belongs to which workspace (JSON: a pin, else the folders of its windows' processes), and pinning one |
 | `atlas [topic]` | a map of the machine (repos, deadlines, keybinds, tools, packages, services, sessions) |
+| `night [--until HH:MM]` / `off` / `status` | laptop overnight mode on AC: ASUS profile Quiet, lock, screen off; ends at the `thread budget` cap's end (else 06:00) or after 20 min with every Claude session idle, then the profile goes back and it suspends, never during a build or a held `heavy.lock`. Unlocking ends it. State and log in `~/.local/state/night/` |
 | `claude-usage report/calibrate/estimate` | Claude usage from the local transcripts, priced at API rates |
 | `run-logged <cmd>` | run a command as usual and keep a clean log for Claude to read |
 | `ssh-unlock` | load the keys from `~/.ssh/config` into the agent (also at login): passphrases from the login keyring, else a window that offers to save them; `--save` / `--forget` manage the saved ones |

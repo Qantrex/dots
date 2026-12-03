@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Tests for bin/.local/bin/night. Everything runs in a throwaway HOME with asusctl, systemctl, systemd-run,
+loginctl, hyprctl, claude, thread and agentic-lock stubbed (each logs its call), so no real profile, screen,
+lock, timer or suspend is touched.
+
+Run: python3 tests/test_night.py
+"""
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+
+NIGHT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", ".local", "bin", "night")
+T0 = datetime(2026, 1, 5, 22, 30).timestamp()          # a Monday, 22:30 local time
+
+
+class Night(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="night-test-")
+        self.bin = os.path.join(self.dir, "stubbin")
+        local = os.path.join(self.dir, ".local", "bin")
+        os.makedirs(self.bin)
+        os.makedirs(local)
+        self.calls = os.path.join(self.dir, "calls")
+        self.agents = os.path.join(self.dir, "agents.json")
+        self.budget = os.path.join(self.dir, "budget.json")
+        self.power = os.path.join(self.dir, "AC0-online")
+        self.heavy = os.path.join(self.dir, "projects", "demo", "heavy.lock")
+        os.makedirs(os.path.dirname(self.heavy))
+        open(self.heavy, "w").close()
+        log = f'echo "$(basename "$0") $*" >> {self.calls}\n'
+        stubs = {
+            os.path.join(self.bin, "asusctl"): log + '[ "$2" = get ] && printf "Active profile: Balanced\\n\\nAC profile '
+                                                     'Performance\\n"\nexit 0',
+            os.path.join(self.bin, "systemctl"): log + "exit 0",
+            os.path.join(self.bin, "systemd-run"): log + "exit 0",
+            os.path.join(self.bin, "loginctl"): log + "exit 0",
+            os.path.join(self.bin, "hyprctl"): log + "exit 0",
+            os.path.join(local, "claude"): log + f"cat {self.agents}",
+            os.path.join(local, "thread"): f"cat {self.budget} 2>/dev/null || echo '{{}}'",
+            os.path.join(local, "agentic-lock"): log + "exit 0",
+        }
+        for path, body in stubs.items():
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(path, 0o755)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("NIGHT_", "XDG_"))}
+        self.env.update(HOME=self.dir, PATH=self.bin + os.pathsep + os.environ["PATH"],
+                        NIGHT_STATE_DIR=os.path.join(self.dir, "state"), NIGHT_POWER_GLOB=self.power,
+                        NIGHT_LOCK_GLOB=os.path.join(self.dir, "projects", "*", "heavy.lock"),
+                        NIGHT_BUILD_TOOLS="demo-build-tool", NIGHT_LOCK_WAIT="0.2", NIGHT_NOW=str(T0),
+                        NIGHT_LOCK_PROCS="demo-lockscreen", NIGHT_WATCH_WAIT="2")
+        self.plugged(True)
+        self.sessions(busy=["demo-core"])
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def plugged(self, yes):
+        with open(self.power, "w") as f:
+            f.write("1\n" if yes else "0\n")
+
+    def sessions(self, busy=(), idle=("main-chat",)):
+        with open(self.agents, "w") as f:
+            json.dump([{"sessionId": n, "name": n, "status": "busy"} for n in busy]
+                      + [{"sessionId": n, "name": n, "status": "idle"} for n in idle]
+                      + [{"sessionId": "demo-waits", "name": "demo-waits", "state": "blocked"}], f)
+
+    def night(self, *args, at=0, ok=True):
+        env = dict(self.env, NIGHT_NOW=str(T0 + at))
+        r = subprocess.run([sys.executable, NIGHT, *args], capture_output=True, text=True, env=env)
+        if ok and r.returncode:
+            raise AssertionError(f"night {' '.join(args)} failed: {r.stderr}")
+        return r
+
+    def called(self):
+        try:
+            return [l.strip() for l in open(self.calls)]
+        except OSError:
+            return []
+
+    def state(self):
+        try:
+            return json.load(open(os.path.join(self.dir, "state", "state.json")))
+        except OSError:
+            return None
+
+    def last(self):
+        return json.load(open(os.path.join(self.dir, "state", "last.json")))
+
+    def test_on_battery_it_refuses_and_changes_nothing(self):
+        self.plugged(False)
+        r = self.night("on", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("battery", r.stderr)
+        self.assertEqual([c for c in self.called() if "profile set" in c or "systemd-run" in c], [])
+        self.assertIsNone(self.state())
+
+    def test_on_sets_quiet_locks_screen_off_and_schedules_the_end_at_six(self):
+        self.night()                                               # bare `night` means on
+        calls = self.called()
+        self.assertIn("asusctl profile set Quiet", calls)
+        self.assertIn("loginctl lock-sessions", calls)
+        self.assertTrue(any(c.startswith("hyprctl dispatch hl.dsp.dpms") and '"off"' in c for c in calls))
+        self.assertIn("agentic-lock", calls)                       # no lock came up: it locks itself
+        end = [c for c in calls if "--unit night-end" in c][0]
+        self.assertIn("--on-calendar 2026-01-06 06:00:00", end)
+        self.assertTrue(any("--unit night-check" in c and "*:0/5" in c for c in calls))
+        self.assertTrue(any("--unit night-watch" in c and c.endswith(" watch") for c in calls))
+        st = self.state()
+        self.assertEqual(st["profile"], "Balanced")
+        r = self.night("on")                                       # twice: says so, changes nothing
+        self.assertIn("already on", r.stdout)
+        self.assertEqual(sum("profile set Quiet" in c for c in self.called()), 1)
+
+    def test_the_budget_cap_end_is_the_default_end_and_until_overrides_it(self):
+        with open(self.budget, "w") as f:
+            json.dump({"budget": {"until": datetime(2026, 1, 6, 5, 30).timestamp()}}, f)
+        self.night()
+        self.assertIn("2026-01-06 05:30:00", [c for c in self.called() if "--unit night-end" in c][0])
+        self.night("off")
+        open(self.calls, "w").close()
+        self.night("--until", "07:15")
+        self.assertIn("2026-01-06 07:15:00", [c for c in self.called() if "--unit night-end" in c][0])
+
+    def test_dry_run_runs_only_the_reads(self):
+        r = self.night("--dry-run")
+        self.assertIn("would run: asusctl profile set Quiet", r.stdout)
+        self.assertEqual(self.called(), ["asusctl profile get"])
+        self.assertIsNone(self.state())
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "state", "log")))
+
+    def test_off_restores_the_profile_and_clears_the_timers(self):
+        self.night()
+        open(self.calls, "w").close()
+        r = self.night("off", at=600)
+        self.assertIn("Balanced", r.stdout)
+        calls = self.called()
+        self.assertIn("asusctl profile set Balanced", calls)
+        for u in ("night-end.timer", "night-check.timer", "night-watch.service"):
+            self.assertIn(f"systemctl --user stop {u}", calls)
+        self.assertNotIn("systemctl suspend", calls)
+        self.assertIsNone(self.state())
+        self.assertEqual(self.last()["how"], "night off")
+        self.assertIn("Night mode is off", self.night("status").stdout)
+
+    def test_every_session_idle_for_twenty_minutes_ends_it_early_with_suspend(self):
+        self.night()
+        self.night("check", at=300)                                # a thread still works
+        self.assertIsNone(self.state()["idle_since"])
+        self.sessions(busy=())
+        self.night("check", at=600)
+        self.night("check", at=600 + 19 * 60)
+        self.assertNotIn("systemctl suspend", self.called())
+        self.sessions(busy=["demo-core"])                          # woken in between: the count starts over
+        self.night("check", at=600 + 20 * 60)
+        self.assertIsNone(self.state()["idle_since"])
+        self.sessions(busy=())
+        self.night("check", at=3000)
+        self.night("check", at=3000 + 20 * 60)
+        calls = self.called()
+        self.assertEqual(calls[-1], "systemctl suspend")
+        self.assertIn("asusctl profile set Balanced", calls)
+        self.assertLess(calls.index("asusctl profile set Balanced"), calls.index("systemctl suspend"))
+        self.assertIsNone(self.state())
+        self.assertTrue(self.last()["suspended"])
+
+    def test_a_held_heavy_lock_or_a_build_holds_off_the_suspend_at_the_end(self):
+        self.night()
+        self.sessions(busy=())
+        end = 7.5 * 3600                                           # 22:30 + 7.5 h = 06:00
+        with open(self.heavy) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.night("end", at=end)
+            self.night("check", at=end + 300)
+            self.assertNotIn("systemctl suspend", self.called())
+            self.assertTrue(self.state()["end_due"])
+        self.night("check", at=end + 600)                          # the check finished: now it sleeps
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+        self.assertEqual(self.last()["how"], "the end time")
+
+    def test_a_build_tool_process_counts_as_a_build(self):
+        self.night()
+        self.sessions(busy=())
+        tool = os.path.join(self.dir, "demo-build-tool")
+        shutil.copy("/bin/sleep", tool)
+        p = subprocess.Popen([tool, "30"])
+        try:
+            self.night("end", at=7.5 * 3600)
+            self.assertNotIn("systemctl suspend", self.called())
+        finally:
+            p.kill()
+            p.wait()
+        self.night("check", at=7.5 * 3600 + 300)
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+
+    def test_claude_agents_failing_never_ends_the_night_early(self):
+        self.night()
+        with open(self.agents, "w") as f:
+            f.write("not json")
+        for i in range(1, 8):
+            self.night("check", at=i * 600)
+        self.assertNotIn("systemctl suspend", self.called())
+
+    def test_unlocking_ends_night_mode_but_a_lock_that_never_came_does_not(self):
+        self.night()
+        open(self.calls, "w").close()
+        self.night("watch")                                        # no lock within the wait: night stays on
+        self.assertIsNotNone(self.state())
+        lock = os.path.join(self.dir, "demo-lockscreen")
+        shutil.copy("/bin/sleep", lock)
+        p = subprocess.Popen([lock, "30"])
+        try:
+            w = subprocess.Popen([sys.executable, NIGHT, "watch"], env=self.env)
+            try:
+                w.wait(timeout=1.5)
+                self.fail("watch ended while the lock was still up")
+            except subprocess.TimeoutExpired:
+                pass
+            self.assertIsNotNone(self.state())
+            p.kill()                                               # the owner unlocks
+            p.wait()
+            self.assertEqual(w.wait(timeout=15), 0)
+        finally:
+            for proc in (p, w):
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        self.assertIsNone(self.state())
+        self.assertEqual(self.last()["how"], "unlocked")
+        calls = self.called()
+        self.assertIn("asusctl profile set Balanced", calls)
+        self.assertNotIn("systemctl --user stop night-watch.service", calls)  # it doesn't stop itself
+        self.assertNotIn("systemctl suspend", calls)
+
+    def test_check_without_night_mode_stops_the_timers_and_nothing_else(self):
+        self.night("check")
+        calls = self.called()
+        self.assertIn("systemctl --user stop night-check.timer", calls)
+        self.assertFalse(any("asusctl" in c or c == "systemctl suspend" for c in calls))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

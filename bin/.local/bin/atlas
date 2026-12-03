@@ -691,6 +691,26 @@ def consult_items():
     return [{"source": "workflow", "level": "todo", "text": text, "detail": "say consult, or `thread start consult`"}]
 
 
+def night_items():
+    """`night` (overnight server mode): still on, or how the last night ended when that was in the last 12 h."""
+    d = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "night")
+    def load(n):
+        try:
+            return json.load(open(os.path.join(d, n), encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    st, last = load("state.json"), load("last.json")
+    if st:
+        return [{"source": "workflow", "level": "todo",
+                 "text": f"night mode still on (since {st.get('since_text')}, until {st.get('until_text')}): "
+                         f"ASUS profile Quiet", "detail": "`night off` ends it (unlocking does too)"}]
+    if last and time.time() - float(last.get("ended") or 0) < 12 * 3600:
+        return [{"source": "workflow", "level": "info",
+                 "text": f"last night: {last.get('since_text')} to {last.get('ended_text')}, ended by {last.get('how')}"
+                         + (", then suspended" if last.get("suspended") else ""), "detail": "`night status`"}]
+    return []
+
+
 def since_text(text, at):
     """"since Tue 09:50" or "since 2026-11-17" in a report, as "for N days"."""
     m = re.search(r"since (?:(\d{4}-\d\d-\d\d)|(mon|tue|wed|thu|fri|sat|sun)\w*\.?(?: (\d\d?:\d\d))?)", text, re.I)
@@ -781,7 +801,7 @@ def queue(as_json=False):
     with ThreadPoolExecutor(max_workers=5) as pool:
         futs = [pool.submit(f, *a) for f, a in ((school_items, (c,)), (thread_items, ()), (homelab_items, ()),
                                                  (plan_items, (c,)), (session_items, ()),
-                                                 (consult_items, ()))]
+                                                 (consult_items, ()), (night_items, ()))]
         groups = []
         for f in futs:
             try:
