@@ -1985,8 +1985,7 @@ def cmd_ask(args):
           + ". End your turn now; the main chat asks the owner and the answers arrive as a message.")
     note = night_note()
     if note:
-        print(note + " The main chat answers reversible questions itself with your recommended option and "
-              "keeps the rest for the morning.")
+        print(note + " Expect no answer before then; work on what doesn't depend on it.")
 
 
 def night_note():
