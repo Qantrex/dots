@@ -1774,6 +1774,10 @@ class BareTest(WatchBase):
         self.assertNotEqual(r.returncode, 0)
 
     def test_start_writes_nothing_into_the_folder_and_passes_the_prompt_as_given(self):
+        with open(os.path.join(self.e.dir, ".claude", "CLAUDE.md"), "w") as f:      # the owner's global rules
+            f.write("rules")
+        with open(os.path.join(self.work, "CLAUDE.md"), "w") as f:
+            f.write("more rules")
         r = self.bare("demo-simple", self.folder, "haiku", "--effort", "low", "--vs", self.vs, "--",
                       "Build a small key-value store.", "Keep it simple.")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1791,7 +1795,9 @@ class BareTest(WatchBase):
         guard = json.load(open(argv[argv.index("--settings") + 1]))
         self.assertTrue(guard["permissions"]["deny"])                       # the secret denies come along
         self.assertEqual([h["hooks"][0]["command"] for h in guard["hooks"]["PreToolUse"]], ["~/hooks/ci-budget.sh"])
-        self.assertEqual(set(guard), {"permissions", "hooks"})              # no other hook, no other setting
+        self.assertEqual(set(guard), {"permissions", "hooks", "claudeMdExcludes"})   # nothing else
+        self.assertEqual(sorted(guard["claudeMdExcludes"]),
+                         sorted([os.path.join(self.e.dir, ".claude", "CLAUDE.md"), os.path.join(self.work, "CLAUDE.md")]))
         self.assertNotIn(self.vs, json.dumps(guard))
         fm = open(os.path.join(self.e.threads, "demo-simple.md")).read()
         self.assertIn("origin: bare", fm)
@@ -1843,6 +1849,35 @@ class BareTest(WatchBase):
         self.assertIn("session closed", self.lines()[3])
         self.assertIn("status: stopped", open(os.path.join(self.e.threads, "demo-simple.md")).read())
         self.assertFalse(os.path.exists(os.path.join(self.e.dir, "state", "agentic", "progress", "demo-simple.json")))
+
+    def test_a_turn_cut_by_an_error_or_esc_still_ends_once(self):
+        # Esc and API or usage-limit errors write no turn_duration entry (45 of 45 in real transcripts, 2026-12-03)
+        self.record()
+        os.makedirs(os.path.join(self.e.dir, "state", "agentic", "progress"))
+        with open(os.path.join(self.e.dir, "state", "agentic", "progress", "demo-simple.json"), "w") as f:
+            json.dump({"name": "demo-simple", "state": "working", "since": int(time.time()), "signal": "bare"}, f)
+        err = dict(answer(30, "API Error: usage limit reached"), isApiErrorMessage=True, uuid="e1")
+        entries = [dict(prompt(0, "Build a demo."), uuid="p1"), dict(bash(5, "t1", "ls"), uuid="b1"), err]
+        self.e.transcript("s-bare", entries)
+        foot = ("─" * 40, "❯ ", "─" * 40, "  ⏵⏵ auto mode on")
+        self.live(["● API Error: usage limit reached", *foot])
+        for _ in range(3):
+            self.e.run("list")
+        self.assertEqual(self.progress()["state"], "idle")
+        self.assertEqual(len(self.lines()), 1)
+        self.assertIn("stopped on an error: API Error: usage limit reached", self.lines()[0])
+        entries += [dict(prompt(60, "Go on."), uuid="p2"),
+                    dict(prompt(70, "[Request interrupted by user]"), uuid="i1")]
+        self.e.transcript("s-bare", entries)
+        self.live(["  ⎿  Interrupted · What should Claude do instead?", *foot])
+        self.e.run("list")
+        self.e.run("list")
+        self.assertEqual(len(self.lines()), 2)
+        self.assertIn("was interrupted", self.lines()[1])
+        r = subprocess.run([sys.executable, THREAD, "send", "demo-simple", "go on"], capture_output=True, text=True,
+                           env=self.e.env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("bare run", r.stderr)
 
     def test_audit_lists_paths_outside_and_marks_the_compared_project(self):
         self.record()

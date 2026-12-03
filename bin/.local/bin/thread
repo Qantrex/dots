@@ -37,7 +37,8 @@
                                              with --setting-sources project --strict-mcp-config
                                              --disable-slash-commands --permission-mode auto and the prompt
                                              exactly as given: no thread rules, no state file of its own, no
-                                             CLAUDE.md, no user hooks. Only two of the owner's guards come along
+                                             CLAUDE.md (every one above the folder, ~/.claude/CLAUDE.md included,
+                                             is excluded), no user hooks. Only two of the owner's guards come along
                                              in a --settings file outside the folder: the read-deny list for
                                              secrets and the ci-budget hook. list, progress and watch follow it
                                              from outside (claude agents, its screen, its transcript) and give
@@ -514,6 +515,10 @@ def cmd_send(args):
     # Only Claude sessions: the main chat and threads with a state file, never a shell window.
     if name not in windows() or (name != "main" and read(name)[0] is None):
         print(f"thread send: no running session '{name}' (thread list)", file=sys.stderr)
+        sys.exit(2)
+    if name != "main" and read(name)[0].get("origin") == "bare":
+        print(f"thread send: '{name}' is a bare run; anything typed into it changes the baseline. The owner types "
+              f"into its window themselves if they want to (dock show {name}).", file=sys.stderr)
         sys.exit(2)
     pane = target(name)
     if not pane:
@@ -1072,6 +1077,8 @@ def cmd_resume(args):
             print(f"Profile '{fm['profile']}' is gone ({PROFILES}); resuming without its standing prompt.",
                   file=sys.stderr)
     if fm.get("origin") == "bare":           # the same bare flags, nothing added (thread bare)
+        if not os.path.isdir(fm.get("folder", "")):
+            sys.exit(f"'{name}': its folder {fm.get('folder')} is gone; a bare run resumes only there.")
         launch(name, folder, bare_args(name, fm) + (["--session-id", fm["session"]] if fresh else
                                                     ["--resume", fm["session"]]), role="bare")
         fm["status"] = "running"
@@ -2671,15 +2678,19 @@ AUDIT_NOISE = {"/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tt
 REL_UP_RE = re.compile(r"(?<![\w/.~-])(\.\.(?:/[^\s`'\"()\[\]<>,;|*&]*)?)")
 
 
-def bare_guard(name):
-    """The owner's guards a bare session keeps, from ~/.claude/settings.json: the read-deny list (secrets) and the
-    ci-budget hook (the hard CI limit). Written beside the run script, outside the folder, passed by --settings:
-    the session sees neither unless it hits one. Returns the file, or None when there is nothing to keep."""
+def bare_guard(name, folder):
+    """The --settings file of a bare session, beside the run script and outside its folder. It keeps two of the
+    owner's guards from ~/.claude/settings.json, the read-deny list (secrets) and the ci-budget hook (the hard CI
+    limit), which the session sees only when it hits one, and it keeps out every CLAUDE.md above the folder
+    (claudeMdExcludes), the owner's global one included. Returns the file, or None when there is nothing in it."""
     try:
         user = json.load(open(os.path.join(HOME, ".claude", "settings.json")))
     except (OSError, ValueError):
-        return None
+        user = {}
     guard = {}
+    above = instructions_above(folder)
+    if above:
+        guard["claudeMdExcludes"] = above
     deny = (user.get("permissions") or {}).get("deny") or []
     if deny:
         guard["permissions"] = {"deny": deny}
@@ -2701,18 +2712,19 @@ def bare_args(name, fm):
     args = list(BARE_FLAGS) + ["--model", fm.get("model", "opus")]
     if fm.get("effort"):
         args += ["--effort", fm["effort"]]
-    g = bare_guard(name)
+    g = bare_guard(name, fm["folder"])
     return args + (["--settings", g] if g else [])
 
 
 def instructions_above(folder):
-    """CLAUDE.md files a session in <folder> would load from the folders above it (--setting-sources project
-    still reads those). ~/.claude/CLAUDE.md is the user's own and stays out with the user source."""
+    """CLAUDE.md files a session in <folder> would load from the folders above it. --setting-sources project still
+    reads those, and ~/.claude/CLAUDE.md is one of them: at ~ it counts as that folder's .claude/CLAUDE.md, type
+    Project (checked 2026-12-03)."""
     out, d = [], os.path.dirname(os.path.abspath(folder))
     while True:
         for n in ("CLAUDE.md", "CLAUDE.local.md", os.path.join(".claude", "CLAUDE.md")):
             f = os.path.join(d, n)
-            if os.path.isfile(f) and f != os.path.join(HOME, ".claude", "CLAUDE.md"):
+            if os.path.isfile(f):
                 out.append(f)
         if d == os.path.dirname(d):
             return out
@@ -2790,10 +2802,6 @@ def cmd_bare(args):
             print(f"Moved the old {folder} to the trash.")
         elif os.path.exists(folder) and not os.path.isdir(folder):
             sys.exit(f"thread bare: {folder} is a file")
-        above = instructions_above(folder)
-        if above:
-            sys.exit("thread bare: a session there would load instructions from the folders above: "
-                     + ", ".join(above))
         os.makedirs(folder, exist_ok=True)
         r = subprocess.run(["git", "init", "-q", folder], capture_output=True, text=True)
         if r.returncode:
@@ -2827,12 +2835,15 @@ def cmd_bare(args):
 def bare_progress(name, sid):
     """A fresh progress file for a bare run, with the turns it already finished counted as told, so track_bare()
     reports only turns that end from now on."""
-    ended = last_answer(transcript_of(sid))[1] if transcript_of(sid) else None
+    tp = transcript_of(sid)
+    ended = last_answer(tp)[1] if tp else None
     os.makedirs(PROGRESS, exist_ok=True)
     p = {"name": name, "state": "working", "detail": "", "at": int(time.time()), "since": int(time.time()),
          "signal": "bare"}
     if ended:
         p["turn_end"] = ended.get("uuid")
+    elif tp and turn_cut(tp):
+        p["turn_end"] = turn_cut(tp)[0]
     with open(os.path.join(PROGRESS, name + ".json"), "w") as f:
         json.dump(p, f)
     rebuild_progress()
@@ -2865,6 +2876,31 @@ def last_answer(tpath):
                     answer = first_line(b["text"])
                     break
     return answer, ended
+
+
+def turn_cut(tpath):
+    """A turn that stopped without a turn_duration entry (Esc, an API or usage-limit error): (key, why) from the
+    transcript's last entry, or None."""
+    try:
+        with open(tpath, "rb") as f:
+            f.seek(max(0, os.path.getsize(tpath) - 200_000))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") not in ("user", "assistant") or not e.get("uuid"):
+            continue
+        c = (e.get("message") or {}).get("content")
+        text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))
+        if e.get("isApiErrorMessage"):
+            return "cut:" + e["uuid"], "stopped on an error: " + " ".join(text.split())[:160]
+        if "[Request interrupted by user" in text:
+            return "cut:" + e["uuid"], "was interrupted (Esc in its window)"
+        return "cut:" + e["uuid"], "stopped without finishing"
 
 
 def track_bare(ag, wins, now=None):
@@ -2904,21 +2940,28 @@ def track_bare(ag, wins, now=None):
             state = "idle"
         elif turn == "dialog":                  # mid-turn: a permission or question dialog
             state = "needs you"
+        elif turn in ("interrupted", "ended") and st == "idle":     # Esc or an error: no turn_duration entry
+            state = "idle"
         elif st == "working":
             state = "working"
         else:
             state = p.get("state") or "working"   # starting: no turn yet
-        detail = (last_tool(tpath) if tpath else "") if state == "working" else answer if state == "idle" else \
-            "a dialog waits on its screen"
+        detail = (last_tool(tpath) if tpath else "") if state == "working" else \
+            "a dialog waits on its screen" if state == "needs you" else \
+            answer if ended or not tpath else (turn_cut(tpath) or ("", "stopped"))[1]
         old = p.get("state")
         # One line per ended turn (its turn_duration entry, so a turn between two polls counts too) and one
         # when a dialog starts waiting mid-turn.
         line = None
+        cut = turn_cut(tpath) if state == "idle" and not ended and tpath else None
         if state == "idle" and ended and ended.get("uuid") != p.get("turn_end"):
             p["turn_end"] = ended.get("uuid")
             mins = round((ended.get("durationMs") or 0) / 60000)
             line = ("idle", f"'{name}': bare run's turn ended after {mins} min (vs {t.get('vs', '?')}): "
                             f"{answer or '(no text)'}")
+        elif cut and cut[0] != p.get("turn_end"):
+            p["turn_end"] = cut[0]
+            line = ("idle", f"'{name}': bare run's turn {cut[1]} (vs {t.get('vs', '?')}; dock show {name})")
         elif state == "needs you" and old != "needs you":
             line = ("needs", f"'{name}': bare run waits at a dialog on its screen (dock show {name})")
         if line:
