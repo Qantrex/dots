@@ -1941,6 +1941,11 @@ class BudgetTest(WatchBase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
+    def cap(self, which="week"):
+        caps = [c for c in json.load(open(self.file))["caps"] if c["meter"] == which]
+        self.assertLessEqual(len(caps), 1)
+        return caps[0] if caps else None
+
     def inbox(self):
         try:
             return open(self.added).read().splitlines()
@@ -1951,7 +1956,7 @@ class BudgetTest(WatchBase):
         self.meter(13)
         out = self.e.run("budget", "stop", "20", "--note", "set usage cap to 20% for today")
         self.assertIn("stop at 20 % of the week until midnight, now 13 % (7 points left)", out)
-        b = json.load(open(self.file))
+        b = self.cap()
         self.assertEqual(b["until"], (datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
                                       .timestamp() + 86400))              # a cap ends at midnight by default
         self.assertNotIn("Budget", self.step("a"))                         # under the cap: nothing
@@ -1980,14 +1985,15 @@ class BudgetTest(WatchBase):
     def test_relative_caps_5h_meter_expiry_and_off(self):
         self.meter(13, five=40)
         self.e.run("budget", "stop", "+5")
-        self.assertEqual(json.load(open(self.file))["percent"], 18)
+        self.assertEqual(self.cap()["percent"], 18)
         self.e.run("budget", "stop", "5h", "50", "--until", "reset")
-        b = json.load(open(self.file))
+        self.assertEqual(self.cap()["percent"], 18)                      # the weekly one stays beside it
+        b = self.cap("5h")
         self.assertEqual((b["meter"], b["percent"]), ("5h", 50))
         self.assertAlmostEqual(b["until"], time.time() + 9000, delta=5)
         self.meter(13, five=55)
         self.assertIn("5-hour window", self.step("a"))
-        b["until"] = time.time() - 1                                       # its time is over: no budget
+        b["until"] = time.time() - 1                   # its time is over: no budget (the one-object file of old)
         json.dump(b, open(self.file, "w"))
         self.assertEqual(self.e.run("budget", "--line"), "")
         self.assertIn("No budget set", self.e.run("budget"))
@@ -2012,7 +2018,7 @@ class BudgetTest(WatchBase):
     def test_a_spend_target_tells_the_main_chat_once_when_room_is_left_near_the_deadline(self):
         self.meter(40)
         self.e.run("budget", "spend", "90", "--until", "23:59")
-        b = json.load(open(self.file))
+        b = self.cap()
         b["set"], b["until"] = time.time() - 7200, time.time() + 4000      # 2 h in, over an hour to go
         json.dump(b, open(self.file, "w"))
         self.e.run("watch")
@@ -2027,6 +2033,44 @@ class BudgetTest(WatchBase):
         self.meter(91)                                                     # reached: it works like a cap
         self.assertIn("the spend target is passed", self.step("a"))
         self.assertIn("spend target reached", self.inbox()[-1])
+
+    def test_a_weekly_and_a_5h_cap_hold_together_and_warn_on_their_own(self):
+        self.meter(13, five=40)
+        self.e.run("budget", "stop", "85", "--note", "usage cap till midnight 85%")
+        out = self.e.run("budget", "stop", "90", "5h", "--until", "23:58", "--note", "90% session limit")
+        self.assertIn("stop at 85 % of the week until midnight", out)
+        self.assertIn("(stays)", out)
+        self.assertEqual((self.cap()["percent"], self.cap("5h")["percent"]), (85, 90))
+        shown = self.e.run("budget")
+        self.assertIn("Budget cap: stop at 85 % of the week", shown)
+        self.assertIn("Budget cap: stop at 90 % of the 5-hour window", shown)
+        line = self.e.run("budget", "--line")
+        self.assertIn(" | ", line)
+        self.assertIn('owner: "90% session limit"', self.e.run("progress", "--brief"))
+        self.assertIn('owner: "usage cap till midnight 85%"', self.e.run("progress", "--brief"))
+        j = json.loads(self.e.run("budget", "--json"))
+        self.assertEqual(len(j["budgets"]), 2)
+        self.assertEqual(j["budget"]["until"], max(c["until"] for c in j["budgets"]))   # the one that ends last
+        self.meter(50, five=91)                                             # only the 5-hour one is passed
+        warn = self.step("a")
+        self.assertIn("5-hour window", warn)
+        self.assertNotIn("of the week until", warn)
+        self.assertEqual(len(self.inbox()), 1)
+        self.meter(86, five=92)                                             # now the weekly one too
+        warn = self.step("a", "3/4")
+        self.assertIn("85 % of the week", warn)
+        self.assertNotIn("5-hour window", warn)                             # that one was told already
+        self.assertEqual(len(self.inbox()), 2)
+        week_id = self.cap()["id"]
+        self.e.run("budget", "stop", "95", "5h")                            # the same meter: replaces that one
+        self.assertEqual((self.cap()["id"], self.cap("5h")["percent"]), (week_id, 95))
+        self.e.run("budget", "off", "5h")
+        self.assertIsNone(self.cap("5h"))
+        self.assertEqual(self.cap()["id"], week_id)
+        self.assertNotEqual(subprocess.run([sys.executable, THREAD, "budget", "off", "day"], capture_output=True,
+                                           env=self.e.env).returncode, 0)
+        self.e.run("budget", "off")
+        self.assertFalse(os.path.exists(self.file))
 
     def test_progress_and_its_brief_form_show_it(self):
         self.meter(13)
