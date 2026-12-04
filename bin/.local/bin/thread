@@ -754,7 +754,8 @@ def lead_project(folder):
 
 def project_paragraph(name, proj):
     """The rules for a building thread in a project with a lead (lead-thread-plan.md section 6); "" for the
-    lead itself and outside a project."""
+    lead itself and outside a project. The defaults only: a lead's brief and the project's Decisions may differ,
+    and they win (2026-12-04: a brief with its own landing order next to this one read as two procedures)."""
     if not proj.get("project") or proj.get("lead") in (None, "", "none") or name == proj["lead"]:
         return ""
     lead, integ = proj["lead"], proj.get("integration") or "integration"
@@ -764,8 +765,11 @@ def project_paragraph(name, proj):
             "before you build. Work in your own worktree on your own branch, cut from the local branch "
             f"`{integ}`, and stay inside your module's paths; when you need a change in another module's files or "
             "in a shared file, ask its owner or the lead instead of making it. When the work is done: `git rebase "
-            f"{integ}`, `lead check`, `lead land`, then tell the lead in one message (branch, commit, what a "
-            "teammate should know). Never push, never start CI, never merge into another thread's branch: only "
+            f"{integ}`, `lead check` (it runs the project's checks and takes their locks itself), `lead land`, then "
+            "tell the lead in one message (branch, commit, what a teammate should know). Where the lead's brief or "
+            "the project file's Decisions say otherwise (a landing order, such as telling the lead before `lead "
+            "check`, or your write scope), theirs counts over this paragraph; the project file's shared-file rules "
+            "hold in any case. Never push, never start CI, never merge into another thread's branch: only "
             "the lead pushes. Messages about the code go to the lead or the owning thread directly, with "
             "SendMessage to its thread name as for any thread (`thread send` only for code, the owner's approvals, "
             "--now and threads that are stopped), not through the main chat. The owner's decisions still go "

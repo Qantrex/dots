@@ -1453,6 +1453,7 @@ class ProjectTest(ProfileTest):
         self.assertTrue(brief.endswith("The owner's decisions still go through `thread ask`."), brief[-200:])
         self.assertIn("run by the lead thread 'demo-lead'", brief)
         self.assertIn("SendMessage to its thread name", brief)
+        self.assertIn("Where the lead's brief or the project file's Decisions say otherwise", brief)
         self.e.run("stop", "demo-ui")
         self.e.run("resume", "demo-ui")
         args = self.launched("demo-ui")
