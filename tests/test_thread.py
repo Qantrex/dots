@@ -1763,6 +1763,12 @@ class SessionTest(WatchBase):
         self.assertNotIn("Session", self.step())
         self.assertIn("no session end", self.fits(600).stdout)
 
+    def test_the_tmux_session_name_stays_main(self):
+        # 2026-12-04 10:28: a SESSION constant for this file replaced the tmux session name, and every
+        # `thread send` and `thread answer` said the thread wasn't running (the tmux stub here ignores -t)
+        src = open(THREAD).read()
+        self.assertEqual(re.findall(r"^SESSION = (.+)$", src, re.M), ['"main"'])
+
     def test_a_thread_cannot_set_it(self):
         r = subprocess.run([sys.executable, THREAD, "session", "until", "23:59"], capture_output=True, text=True,
                            env=dict(self.e.env, AGENTIC_ROLE="thread"))

@@ -1481,7 +1481,7 @@ def budget_until(s, now, m, which):
 
 # ---- how long this session lasts (owner, 2026-12-04: the 09:40 power-off cut a check mid-run) -------------
 
-SESSION = os.path.join(STATE_DIR, "session.json")
+SESSION_FILE = os.path.join(STATE_DIR, "session.json")
 SESSION_WRAP = 15 * 60          # finish or save the step this long before the end
 SESSION_TELL = 4 * 3600         # a step shows the end from this long before it (a 4-hour soak must fit)
 SESSION_USAGE = ('thread session                                   the session end, if one is set\n'
@@ -1505,7 +1505,7 @@ def load_session(now=None):
     """The session setting of this boot, or None (none set, another boot, or its end is past)."""
     now = now or time.time()
     try:
-        s = json.load(open(SESSION))
+        s = json.load(open(SESSION_FILE))
     except (OSError, ValueError):
         return None
     if s.get("boot") != boot_id() or s.get("until") and now >= s["until"]:
@@ -1546,9 +1546,9 @@ def session_check(now=None):
                     session_line(s, now) + ": threads should wrap up now (finish or save the step)"],
                    stdin=subprocess.DEVNULL, capture_output=True)
     s["told"] = now
-    with open(SESSION + ".tmp", "w") as f:
+    with open(SESSION_FILE + ".tmp", "w") as f:
         json.dump(s, f)
-    os.replace(SESSION + ".tmp", SESSION)
+    os.replace(SESSION_FILE + ".tmp", SESSION_FILE)
 
 
 def cmd_session(args):
@@ -1587,7 +1587,7 @@ def cmd_session(args):
         sys.exit("A thread can't set the session; the main chat sets it from the owner's words.")
     if args[0] == "off":
         try:
-            os.remove(SESSION)
+            os.remove(SESSION_FILE)
         except OSError:
             pass
         print("Session end forgotten.")
@@ -1600,9 +1600,9 @@ def cmd_session(args):
         sys.exit(SESSION_USAGE)
     s.update(boot=boot_id(), set_at=now, note=note)
     os.makedirs(STATE_DIR, exist_ok=True)
-    with open(SESSION + ".tmp", "w") as f:
+    with open(SESSION_FILE + ".tmp", "w") as f:
         json.dump(s, f)
-    os.replace(SESSION + ".tmp", SESSION)
+    os.replace(SESSION_FILE + ".tmp", SESSION_FILE)
     print(session_line(s, now))
 
 
