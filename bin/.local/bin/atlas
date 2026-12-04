@@ -711,6 +711,16 @@ def night_items():
     return []
 
 
+def session_items():
+    """`thread session`: how long the laptop stays on this time, when the main chat set it."""
+    try:
+        line = subprocess.run(["thread", "session", "--line"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    line = line.strip()
+    return [{"source": "workflow", "level": "info", "text": line, "detail": "`thread session`"}] if line else []
+
+
 def since_text(text, at):
     """"since Tue 09:50" or "since 2026-11-17" in a report, as "for N days"."""
     m = re.search(r"since (?:(\d{4}-\d\d-\d\d)|(mon|tue|wed|thu|fri|sat|sun)\w*\.?(?: (\d\d?:\d\d))?)", text, re.I)
@@ -801,7 +811,8 @@ def queue(as_json=False):
     with ThreadPoolExecutor(max_workers=5) as pool:
         futs = [pool.submit(f, *a) for f, a in ((school_items, (c,)), (thread_items, ()), (homelab_items, ()),
                                                  (plan_items, (c,)), (session_items, ()),
-                                                 (consult_items, ()), (night_items, ()))]
+                                                 (consult_items, ()), (night_items, ()),
+                                                 (session_items, ()))]
         groups = []
         for f in futs:
             try:

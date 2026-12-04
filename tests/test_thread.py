@@ -1707,6 +1707,72 @@ class ConsultTest(WeekTest):
         self.assertNotIn("much later", out)
 
 
+class SessionTest(WatchBase):
+    """`thread session`: how long the laptop stays on this time, set by the main chat (owner, 2026-12-04)."""
+
+    def setUp(self):
+        super().setUp()
+        self.e.state("a", "s-a", progress="1/4 working")
+        self.file = os.path.join(self.e.dir, "state", "agentic", "session.json")
+
+    def until(self, minutes):
+        t = datetime.fromtimestamp(time.time() + minutes * 60 + 59)    # whole minutes, never earlier than asked
+        return self.e.run("session", "until", t.strftime("%Y-%m-%d %H:%M"), "--note", "on until noon")
+
+    def step(self):
+        r = subprocess.run([sys.executable, THREAD, "step", "2/4", "next"], capture_output=True, text=True,
+                           env=dict(self.e.env, AGENTIC_THREAD="a"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def fits(self, minutes):
+        return subprocess.run([sys.executable, THREAD, "session", "fits", str(minutes)], capture_output=True,
+                              text=True, env=self.e.env)
+
+    def test_steps_show_the_end_late_and_say_wrap_up_in_the_last_quarter_hour(self):
+        self.assertEqual(self.e.run("session", "--line"), "\n")
+        self.assertNotIn("Session", self.step())
+        self.until(360)
+        self.assertNotIn("Session", self.step())                        # 6 h left: nothing yet
+        self.until(120)
+        out = self.step()
+        self.assertIn("Session ends at", out)
+        self.assertIn("Start only runs that end 15 min before it", out)
+        self.assertEqual(self.fits(60).returncode, 0)
+        r = self.fits(240)                                               # a 4-hour soak does not fit
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("does not fit", r.stdout)
+        self.until(10)
+        self.assertIn("Wrap up now", self.step())
+        self.assertIn('owner: "on until noon"', self.e.run("progress", "--brief"))
+
+    def test_watch_tells_the_main_chat_once_and_overnight_or_another_boot_means_no_end(self):
+        self.until(10)
+        self.e.run("watch")
+        self.e.run("watch")
+        lines = [l for l in (open(self.added).read().splitlines() if os.path.exists(self.added) else [])
+                 if "--wake session" in l]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("wrap up now", lines[0])
+        s = json.load(open(self.file))
+        s["boot"] = "another-boot"
+        json.dump(s, open(self.file, "w"))
+        self.assertNotIn("Session", self.step())                        # set before a reboot: forgotten
+        self.e.run("session", "overnight")
+        self.assertIn("stays on overnight", self.e.run("session"))
+        self.assertNotIn("Session", self.step())
+        self.assertIn("no session end", self.fits(600).stdout)
+
+    def test_a_thread_cannot_set_it(self):
+        r = subprocess.run([sys.executable, THREAD, "session", "until", "23:59"], capture_output=True, text=True,
+                           env=dict(self.e.env, AGENTIC_ROLE="thread"))
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(os.path.exists(self.file))
+        self.e.run("session", "until", "23:59")
+        self.e.run("session", "off")
+        self.assertFalse(os.path.exists(self.file))
+
+
 class BudgetTest(WatchBase):
     """`thread budget`: one cap or spend target for the whole machine, set by the main chat from the owner's
     words (consult 2026-11-29, finding 2), measured against a stub usage.log and enforced by code."""

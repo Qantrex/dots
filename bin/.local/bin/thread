@@ -77,6 +77,13 @@
                                              done (4/7, 57 %), last action, its share of the weekly limit.
                                              A turn ended with Esc runs no Stop hook: list, progress and watch
                                              read the thread's screen and record that stop themselves
+  thread session [until <when>|overnight|off] [--note "<owner's words>"]
+                                             how long the laptop stays on this time (boot), set by the main
+                                             chat from the owner's words. Every `thread step` shows the end
+                                             when 4 h or less are left; in the last 15 min it says to finish or
+                                             save the step and start nothing new, and `thread watch` sends the
+                                             main chat one [session] line. `thread session fits <minutes>`
+                                             (exit 1: no) before a long run; `--line`, `--json`
   thread budget [stop|spend|off ...]         the usage budget for the whole machine, set by the main chat from
                                              the owner's words (never by a thread): `stop <X|+X> [5h] [--until
                                              <when>]` caps the weekly meter (5h: the 5-hour one) at X % (+X:
@@ -1235,6 +1242,9 @@ def cmd_step(args):
     warn = budget_check(name)
     if warn:
         print(warn)
+    sw = session_warning()
+    if sw:
+        print(sw)
 
 
 def history_path(name):
@@ -1342,6 +1352,9 @@ def cmd_progress(args):
         rows.append((p.get("at", 0), t["name"], state, p.get("since"), p.get("detail", ""), t.get("model", ""), t))
     b = load_budget()
     budget = ("Budget " + budget_line(b, meter())) if b else ""
+    sess = session_line(load_session())
+    if sess:
+        budget = (budget + "\n" if budget else "") + sess
     if not rows:
         print(budget if budget else "No thread is running." if "--brief" not in args else "")
         return
@@ -1464,6 +1477,133 @@ def budget_until(s, now, m, which):
         except ValueError:
             pass
     sys.exit(f"Unknown time '{s}'.\n" + BUDGET_USAGE)
+
+
+# ---- how long this session lasts (owner, 2026-12-04: the 09:40 power-off cut a check mid-run) -------------
+
+SESSION = os.path.join(STATE_DIR, "session.json")
+SESSION_WRAP = 15 * 60          # finish or save the step this long before the end
+SESSION_TELL = 4 * 3600         # a step shows the end from this long before it (a 4-hour soak must fit)
+SESSION_USAGE = ('thread session                                   the session end, if one is set\n'
+                 'thread session until <when> [--note "<owner\'s words>"]   when: HH:MM (the next one), '
+                 'YYYY-MM-DD HH:MM\n'
+                 'thread session overnight [--note ...]           the laptop stays on (no end)\n'
+                 'thread session off                              forget it\n'
+                 'thread session fits <minutes>                   exit 0 when a run that long ends 15 min before '
+                 'the end\n'
+                 'thread session --line | --json')
+
+
+def boot_id():
+    try:
+        return open("/proc/sys/kernel/random/boot_id").read().strip()
+    except OSError:
+        return ""
+
+
+def load_session(now=None):
+    """The session setting of this boot, or None (none set, another boot, or its end is past)."""
+    now = now or time.time()
+    try:
+        s = json.load(open(SESSION))
+    except (OSError, ValueError):
+        return None
+    if s.get("boot") != boot_id() or s.get("until") and now >= s["until"]:
+        return None
+    return s
+
+
+def session_line(s, now=None):
+    now = now or time.time()
+    if not s:
+        return ""
+    if s.get("overnight"):
+        return "Session: the laptop stays on overnight" + (f'; owner: "{s["note"]}"' if s.get("note") else "")
+    left = int((s["until"] - now) // 60)
+    return (f"Session ends at {datetime.fromtimestamp(s['until']):%H:%M} (in {left // 60} h {left % 60:02d} min), "
+            "the laptop goes off then" + (f'; owner: "{s["note"]}"' if s.get("note") else ""))
+
+
+def session_warning(now=None):
+    """The line a thread sees at its step: nothing while more than SESSION_TELL is left."""
+    now = now or time.time()
+    s = load_session(now)
+    if not s or s.get("overnight") or s["until"] - now > SESSION_TELL:
+        return ""
+    if s["until"] - now <= SESSION_WRAP:
+        return (session_line(s, now) + ". Wrap up now: finish or save this step (commit, write the state file), "
+                "start no check or run that can't end before it.")
+    return session_line(s, now) + ". Start only runs that end 15 min before it (thread session fits <minutes>)."
+
+
+def session_check(now=None):
+    """From `thread watch`: one [session] line for the main chat when the wrap-up window starts."""
+    now = now or time.time()
+    s = load_session(now)
+    if not s or s.get("overnight") or s["until"] - now > SESSION_WRAP or s.get("told"):
+        return
+    subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "session", "thread",
+                    session_line(s, now) + ": threads should wrap up now (finish or save the step)"],
+                   stdin=subprocess.DEVNULL, capture_output=True)
+    s["told"] = now
+    with open(SESSION + ".tmp", "w") as f:
+        json.dump(s, f)
+    os.replace(SESSION + ".tmp", SESSION)
+
+
+def cmd_session(args):
+    args, now = list(args), time.time()
+    note = ""
+    if "--note" in args:
+        i = args.index("--note")
+        note = " ".join(args[i + 1:i + 2])
+        del args[i:i + 2]
+    s = load_session(now)
+    if not args or args[0] in ("--line", "--json"):
+        if args and args[0] == "--json":
+            print(json.dumps({"session": s, "line": session_line(s, now) or None}))
+        else:
+            print(session_line(s, now) or ("" if args else "No session end set (thread session until <when>)."))
+        return
+    if args[0] in ("-h", "--help", "help"):
+        print(SESSION_USAGE)
+        return
+    if args[0] == "fits":
+        try:
+            mins = float(args[1])
+        except (IndexError, ValueError):
+            sys.exit(SESSION_USAGE)
+        if not s or s.get("overnight"):
+            print("fits: no session end set")
+            return
+        end = now + mins * 60
+        if end <= s["until"] - SESSION_WRAP:
+            print(f"fits: ends about {datetime.fromtimestamp(end):%H:%M}, {session_line(s, now)}")
+            return
+        print(f"does not fit: {mins:g} min would end about {datetime.fromtimestamp(end):%H:%M}; "
+              + session_line(s, now) + ". Start it in a later session, or something shorter.")
+        sys.exit(1)
+    if os.environ.get("AGENTIC_ROLE") == "thread":
+        sys.exit("A thread can't set the session; the main chat sets it from the owner's words.")
+    if args[0] == "off":
+        try:
+            os.remove(SESSION)
+        except OSError:
+            pass
+        print("Session end forgotten.")
+        return
+    if args[0] == "overnight":
+        s = {"overnight": True}
+    elif args[0] == "until" and len(args) > 1:
+        s = {"until": budget_until(" ".join(args[1:]), now, None, "week")}
+    else:
+        sys.exit(SESSION_USAGE)
+    s.update(boot=boot_id(), set_at=now, note=note)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(SESSION + ".tmp", "w") as f:
+        json.dump(s, f)
+    os.replace(SESSION + ".tmp", SESSION)
+    print(session_line(s, now))
 
 
 def load_budget(now=None):
@@ -3309,6 +3449,7 @@ def cmd_watch(args):
     settle(ag, wins, now)
     track_bare(ag, wins, now)
     budget_check(now=now)       # a cap passed while no thread steps, or room left near a spend deadline
+    session_check(now)          # the session's end is 15 min away
     inbox_retry(now)
     if retire_finished(ag, wins, now):
         wins = windows()
@@ -4455,6 +4596,8 @@ def main():
         cmd_model(rest)
     elif cmd == "budget":
         cmd_budget(rest)
+    elif cmd == "session":
+        cmd_session(rest)
     elif cmd == "step":
         cmd_step(rest)
     elif cmd == "present":
