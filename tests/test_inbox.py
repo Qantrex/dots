@@ -99,6 +99,24 @@ class InboxTest(unittest.TestCase):
         except OSError:
             return None
 
+    def test_parallel_writers_lose_nothing_and_leave_no_temp_files(self):
+        """Two units that fail in the same second both run `inbox add` (2026-12-04: one shared .tmp name, one
+        writer renamed the other's file away and crashed). 24 writers at once, plus an `ack` racing them."""
+        n = 24
+        procs = [subprocess.Popen([sys.executable, INBOX, "add", "broke", "systemd", f"unit u{i} failed"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+                 for i in range(n)]
+        procs.append(subprocess.Popen([sys.executable, INBOX, "ack"], stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True, env=self.env))
+        for p in procs:
+            out, err = p.communicate(timeout=60)
+            self.assertEqual(p.returncode, 0, err)
+            self.assertNotIn("Traceback", err)
+        with open(os.path.join(self.state, "inbox.jsonl")) as f:
+            texts = sorted(json.loads(line)["text"] for line in f)
+        self.assertEqual(texts, sorted(f"unit u{i} failed" for i in range(n)))
+        self.assertEqual([f for f in os.listdir(self.state) if f.endswith(".tmp")], [])
+
     def test_three_unasked_wakes_per_thread_then_held_back_with_a_retry_time(self):
         for i in range(3):
             self.assertTrue(self.needs("demo", f"step {i}").endswith("woken"))
