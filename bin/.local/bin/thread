@@ -2860,6 +2860,52 @@ def last_tool(tpath):
     return ""
 
 
+# A thread can wait on purpose with nothing running: a Monitor on a log, or a start time it named ("Round 2
+# starts at 18:20"). Until then it is waiting, not stalled (2026-12-04: a false [stalled] line at 18:15 for a
+# Monitor armed until 18:20 and an answer that said 18:20). Monitors end after timeout_ms (default 5 min, at
+# most 30); a named time counts when it lies at most WAIT_NAMED ahead of the answer that names it.
+WAIT_NAMED = 6 * 3600
+
+
+def waiting_until(tpath):
+    """The time a thread said or set up to wait until (a live Monitor's end, a clock time in its last answer),
+    from its transcript's last 200 KB, else 0."""
+    try:
+        with open(tpath, "rb") as f:
+            f.seek(max(0, os.path.getsize(tpath) - 200_000))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return 0.0
+    until, said = 0.0, None
+    for i, line in enumerate(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        ts = iso_ts(e.get("timestamp") or "")
+        if e.get("type") != "assistant" or not ts:
+            continue
+        for b in (e.get("message") or {}).get("content") or []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text":
+                said = (ts, b.get("text") or "")
+            elif b.get("type") == "tool_use" and b.get("name") == "Monitor" \
+                    and not any(f"<tool-use-id>{b.get('id')}</tool-use-id>" in l for l in lines[i + 1:]):
+                ms = min(float((b.get("input") or {}).get("timeout_ms") or 300_000), 1_800_000)
+                until = max(until, ts + ms / 1000)
+    if said:
+        ts, text = said
+        day = datetime.fromtimestamp(ts)
+        for h, m in re.findall(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", text):
+            at = day.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
+            if at.timestamp() <= ts:
+                at += timedelta(days=1)
+            if at.timestamp() - ts <= WAIT_NAMED:
+                until = max(until, at.timestamp())
+    return until
+
+
 def last_entry_ts(tpath, tail=262144):
     """The time of the transcript's newest entry that has a timestamp (from its last 256 KB), else 0."""
     try:
@@ -3637,7 +3683,7 @@ def background_stall(name, t, ag, w, act, now, cpu, tpath):
         busy, what = tree_state(work_tree(int(pid), cpu["snap"], cpu["kids"]), cpu)
     if busy or not w.get("busy_at"):
         w["busy_at"] = now
-    last = max(w["busy_at"], act)
+    last = max(w["busy_at"], act, waiting_until(tpath) if tpath else 0)
     if now - last >= STALL_AFTER and w.get("reported") != act:
         lt = last_tool(tpath) if tpath else ""
         text = (f"'{name}' looks stalled since {datetime.fromtimestamp(last):%H:%M}: "
@@ -3718,7 +3764,7 @@ def cmd_watch(args):
         if w.get("fp") != fp or "fp_at" not in w:
             w["fp"], w["fp_at"] = fp, now
         w.pop("busy_at", None)
-        last = max(w.get("fp_at", now), act)
+        last = max(w.get("fp_at", now), act, waiting_until(tpath) if tpath else 0)
         quiet = now - last
         # One line per quiet period: it ends only with new transcript or subagent progress, never with a
         # changed screen alone, so a screen that flickers can't report the same stall again.

@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 THREAD = os.environ.get("THREAD_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", ".local",
                                                       "bin", "thread")
@@ -439,6 +439,30 @@ class BackgroundStallTest(ProcWatchBase):
         self.assertIn("--wake stalled", lines[0])
         self.e.run("watch")                                          # the same spell: no second line
         self.assertEqual(len(open(self.added).read().splitlines()), 1)
+
+    def test_a_live_monitor_or_a_named_start_time_is_waiting(self):
+        self.thread_running("while :; do sleep 30; done")
+        monitor = {"type": "assistant", "timestamp": now_iso(-25 * 60), "message": {"content": [
+            {"type": "tool_use", "id": "m1", "name": "Monitor",
+             "input": {"command": "tail -n0 -F demo.log", "description": "demo", "timeout_ms": 1_800_000}}]}}
+        self.e.transcript("s-demo", [prompt(0), monitor])             # armed 25 min ago, until 5 min from now
+        self.assertEqual(self.lines_after_twenty_minutes(), [])
+        at = datetime.now() + timedelta(minutes=30)
+        said = {"type": "assistant", "timestamp": now_iso(-25 * 60),
+                "message": {"content": [{"type": "text", "text": f"Round 2 starts at {at:%H:%M}."}]}}
+        ended = {"type": "user", "timestamp": now_iso(-24 * 60), "message": {"content": "<task-notification>"
+                 "<tool-use-id>m1</tool-use-id><status>killed</status></task-notification>"}}
+        self.e.transcript("s-demo", [prompt(0), monitor, ended, said])
+        self.assertEqual(self.lines_after_twenty_minutes(), [])
+
+    def test_a_monitor_that_ended_and_a_past_time_still_stall(self):
+        self.thread_running("while :; do sleep 30; done")
+        monitor = {"type": "assistant", "timestamp": now_iso(-25 * 60), "message": {"content": [
+            {"type": "tool_use", "id": "m1", "name": "Monitor", "input": {"command": "tail -F demo.log"}}]}}
+        said = {"type": "assistant", "timestamp": now_iso(-25 * 60), "message": {"content": [
+            {"type": "text", "text": f"Landed at {datetime.now() - timedelta(minutes=40):%H:%M}."}]}}
+        self.e.transcript("s-demo", [prompt(0), monitor, said])      # default 5 min: long over
+        self.assertEqual(len(self.lines_after_twenty_minutes()), 1)
 
     def test_a_tree_that_uses_cpu_is_working(self):
         self.thread_running("sh -c 'while :; do :; done'; true")
