@@ -45,9 +45,10 @@ class Env:
     def close(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def state(self, name, session, status="running", progress="", origin=""):
+    def state(self, name, session, status="running", progress="", origin="", profile=""):
         fm = [f"name: {name}", "folder: /tmp", "model: opus", f"status: {status}"]
         fm += [f"origin: {origin}"] if origin else []
+        fm += [f"profile: {profile}"] if profile else []
         fm += [f"session: {session}", "started: 2026-01-05 11:00", "updated: 2026-01-05 11:00"]
         fm += [f"progress: {progress}"] if progress else []
         with open(os.path.join(self.threads, name + ".md"), "w") as f:
@@ -1846,16 +1847,17 @@ class SessionTest(WatchBase):
 
     def setUp(self):
         super().setUp()
-        self.e.state("a", "s-a", progress="1/4 working")
+        self.e.state("a", "s-a", progress="1/4 working", profile="lead")
+        self.e.state("b", "s-b", progress="1/4 working")
         self.file = os.path.join(self.e.dir, "state", "agentic", "session.json")
 
     def until(self, minutes):
         t = datetime.fromtimestamp(time.time() + minutes * 60 + 59)    # whole minutes, never earlier than asked
         return self.e.run("session", "until", t.strftime("%Y-%m-%d %H:%M"), "--note", "on until noon")
 
-    def step(self):
+    def step(self, name="a"):
         r = subprocess.run([sys.executable, THREAD, "step", "2/4", "next"], capture_output=True, text=True,
-                           env=dict(self.e.env, AGENTIC_THREAD="a"))
+                           env=dict(self.e.env, AGENTIC_THREAD=name))
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
@@ -1872,12 +1874,14 @@ class SessionTest(WatchBase):
         out = self.step()
         self.assertIn("Session ends at", out)
         self.assertIn("Start only runs that end 15 min before it", out)
+        self.assertNotIn("Session", self.step("b"))                     # a building thread never sees the end
         self.assertEqual(self.fits(60).returncode, 0)
         r = self.fits(240)                                               # a 4-hour soak does not fit
         self.assertEqual(r.returncode, 1)
         self.assertIn("does not fit", r.stdout)
         self.until(10)
         self.assertIn("Wrap up now", self.step())
+        self.assertNotIn("Session", self.step("b"))
         self.assertIn('owner: "on until noon"', self.e.run("progress", "--brief"))
 
     def test_watch_tells_the_main_chat_once_and_overnight_or_another_boot_means_no_end(self):

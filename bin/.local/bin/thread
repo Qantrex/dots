@@ -79,10 +79,11 @@
                                              read the thread's screen and record that stop themselves
   thread session [until <when>|overnight|off] [--note "<owner's words>"]
                                              how long the laptop stays on this time (boot), set by the main
-                                             chat from the owner's words. Every `thread step` shows the end
-                                             when 4 h or less are left; in the last 15 min it says to finish or
-                                             save the step and start nothing new, and `thread watch` sends the
-                                             main chat one [session] line. `thread session fits <minutes>`
+                                             chat from the owner's words. A lead's `thread step` shows the end
+                                             when 4 h or less are left (building threads never see it: the lead
+                                             or the main chat orders their work and tells them to stop); in the
+                                             last 15 min it says to wrap up, and `thread watch` sends the main
+                                             chat one [session] line. `thread session fits <minutes>`
                                              (exit 1: no) before a long run; `--line`, `--json`
   thread budget [stop|spend|off ...]         the usage budget for the whole machine, set by the main chat from
                                              the owner's words (never by a thread): `stop <X|+X> [5h] [--until
@@ -1280,9 +1281,9 @@ def cmd_step(args):
     warn = budget_check(name)
     if warn:
         print(warn)
-    sw = session_warning()
-    if sw:
-        print(sw)
+    sw = session_warning() if fm.get("profile") == "lead" else ""
+    if sw:                      # leads only: a building thread gets its order of work and the stop from its lead
+        print(sw)               # or the main chat, not the clock (owner, 2026-12-04)
 
 
 def history_path(name):
@@ -1577,7 +1578,7 @@ def session_line(s, now=None):
 
 
 def session_warning(now=None):
-    """The line a thread sees at its step: nothing while more than SESSION_TELL is left."""
+    """The line a lead thread sees at its step: nothing while more than SESSION_TELL is left."""
     now = now or time.time()
     s = load_session(now)
     if not s or s.get("overnight") or s["until"] - now > SESSION_TELL:
