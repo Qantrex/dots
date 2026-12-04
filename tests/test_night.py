@@ -55,7 +55,8 @@ class Night(unittest.TestCase):
                         NIGHT_STATE_DIR=os.path.join(self.dir, "state"), NIGHT_POWER_GLOB=self.power,
                         NIGHT_LOCK_GLOB=os.path.join(self.dir, "projects", "*", "heavy.lock"),
                         NIGHT_BUILD_TOOLS="demo-build-tool", NIGHT_LOCK_WAIT="0.2", NIGHT_NOW=str(T0),
-                        NIGHT_LOCK_PROCS="demo-lockscreen", NIGHT_WATCH_WAIT="2")
+                        NIGHT_LOCK_PROCS="demo-lockscreen", NIGHT_WATCH_WAIT="2",
+                        NIGHT_QS_LOCK=r"^demo-qs-lock$")                # never the real lock screen
         self.plugged(True)
         self.sessions(busy=["demo-core"])
 
@@ -223,6 +224,36 @@ class Night(unittest.TestCase):
         self.assertNotIn("systemctl suspend", self.called())
         self.night("check", at=3 * 3600 + 900)                     # still all idle 20 min on: now it sleeps
         self.night("check", at=3 * 3600 + 900 + 20 * 60)
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+
+    def test_a_5h_budget_cap_counts_as_used_up_at_its_own_percent(self):
+        reset = T0 + 3 * 3600
+        cap = {"kind": "stop", "meter": "5h", "percent": 90.0, "until": reset}
+        with open(self.budget, "w") as f:
+            json.dump({"budgets": [cap], "budget": cap, "meter": {"5h": 91.0, "5h_at": reset}}, f)
+        self.night()
+        self.assertIn("06:00", self.state()["until_text"])   # a 5h cap's end is not the night's
+        self.sessions(busy=())
+        for i in range(1, 30):
+            self.night("check", at=i * 300)
+            if T0 + i * 300 >= reset:
+                break
+        self.assertNotIn("systemctl suspend", self.called())
+        with open(self.budget, "w") as f:
+            json.dump({"budgets": [], "budget": None, "meter": {"5h": 0.0, "5h_at": reset + 5 * 3600}}, f)
+        self.night("check", at=3 * 3600 + 300)
+        wakes = [c for c in self.called() if c.startswith("inbox add --wake")]
+        self.assertEqual(len(wakes), 1)
+        self.assertIn("5-hour window reset", wakes[0])
+
+    def test_under_a_5h_cap_the_night_still_sleeps(self):
+        cap = {"kind": "stop", "meter": "5h", "percent": 90.0, "until": T0 + 3 * 3600}
+        with open(self.budget, "w") as f:
+            json.dump({"budgets": [cap], "budget": cap, "meter": {"5h": 80.0, "5h_at": T0 + 3 * 3600}}, f)
+        self.night()
+        self.sessions(busy=())
+        self.night("check", at=300)
+        self.night("check", at=300 + 20 * 60)
         self.assertEqual(self.called()[-1], "systemctl suspend")
 
     def test_claude_agents_failing_never_ends_the_night_early(self):

@@ -47,7 +47,7 @@ LOCK_WAIT = float(os.environ.get("NIGHT_LOCK_WAIT", "5"))
 UNITS = ("night-end.timer", "night-check.timer", "night-watch.service")   # never night-lock: that is the lock
 LOCK_PROCS = tuple(os.environ.get("NIGHT_LOCK_PROCS", "hyprlock").split(","))
 WATCH_WAIT = float(os.environ.get("NIGHT_WATCH_WAIT", "60"))
-QS_LOCK = re.compile(r"^qs -p \S*/quickshell/lock$")
+QS_LOCK = re.compile(os.environ.get("NIGHT_QS_LOCK") or r"^qs -p \S*/quickshell/lock$")
 DRY = False
 
 
@@ -123,9 +123,12 @@ def budget():
 
 
 def default_until(t):
-    """The end of the thread budget's cap when it ends within 14 h, else the next 06:00."""
+    """The end of the thread budget's cap when it ends within 14 h, else the next 06:00. A cap on the 5-hour
+    meter doesn't count: when it ends, work goes on."""
     try:
-        until = float((budget().get("budget") or {}).get("until") or 0)
+        b = budget()
+        caps = [c for c in b.get("budgets") or [] if c.get("meter") != "5h"] if "budgets" in b else [b.get("budget") or {}]
+        until = max([float(c.get("until") or 0) for c in caps] or [0])
         if t < until <= t + 14 * 3600:
             return until
     except (TypeError, ValueError):
@@ -135,13 +138,18 @@ def default_until(t):
 
 def five_hour_reset(t, until):
     """When the 5-hour window resets, if it is (nearly) used up and resets before the night's end, else None.
-    Sessions the limit cut off look idle, but nothing resumes them by itself after the reset."""
-    m = budget().get("meter") or {}
+    Sessions the limit cut off look idle, but nothing resumes them by itself after the reset. A `thread budget`
+    stop cap on the 5-hour meter stops the threads at its own percent, so it counts as used up there
+    (2026-12-04: a 90 % cap until the reset, and night would have slept through it at 85 to 94 %)."""
+    b = budget()
+    m = b.get("meter") or {}
     try:
         used, at = float(m.get("5h") or 0), float(m.get("5h_at") or 0)
-    except (TypeError, ValueError):
+        full = min([FIVE_HOUR_FULL] + [float(c["percent"]) for c in b.get("budgets") or []
+                                       if c.get("kind") == "stop" and c.get("meter") == "5h"])
+    except (TypeError, ValueError, KeyError):
         return None
-    return at if used >= FIVE_HOUR_FULL and t < at < until else None
+    return at if used >= full and t < at < until else None
 
 
 def at_clock(hhmm, t):
