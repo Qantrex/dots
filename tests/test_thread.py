@@ -366,9 +366,8 @@ class WatchTest(WatchBase):
         self.assertEqual(self.stalled_after_ten_minutes(), ["misc"])
 
 
-class BackgroundStallTest(WatchBase):
-    """A thread whose work runs in a background shell: stalled when that work uses no CPU for 20 min and the
-    transcript stays still; a busy tree, or a queue behind a busy lock holder, is not (consult 2026-12-03)."""
+class ProcWatchBase(WatchBase):
+    """Watch tests with real processes (a stand-in claude and its shell), killed by process group afterwards."""
 
     def setUp(self):
         super().setUp()
@@ -392,6 +391,11 @@ class BackgroundStallTest(WatchBase):
         self.procs.append(p)
         return p
 
+
+class BackgroundStallTest(ProcWatchBase):
+    """A thread whose work runs in a background shell: stalled when that work uses no CPU for 20 min and the
+    transcript stays still; a busy tree, or a queue behind a busy lock holder, is not (consult 2026-12-03)."""
+
     def thread_running(self, shell_cmd):
         """A stand-in claude whose shell child runs shell_cmd, shown with a background shell."""
         claude = self.start([sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen(['sh', '-c', "
@@ -410,6 +414,7 @@ class BackgroundStallTest(WatchBase):
         with open(watch + ".cpu.json") as f:
             c = json.load(f)
         c["at"] -= 600
+        c["mono"] -= 600
         with open(watch + ".cpu.json", "w") as f:
             json.dump(c, f)
         with open(os.path.join(watch, "demo.json")) as f:
@@ -435,11 +440,11 @@ class BackgroundStallTest(WatchBase):
         self.assertEqual(len(open(self.added).read().splitlines()), 1)
 
     def test_a_tree_that_uses_cpu_is_working(self):
-        self.thread_running("nice -n 19 sh -c 'while :; do :; done'; true")
+        self.thread_running("sh -c 'while :; do :; done'; true")
         self.assertEqual(self.lines_after_twenty_minutes(), [])
 
     def test_a_queue_behind_a_busy_lock_holder_waits(self):
-        self.start(["flock", self.lock, "nice", "-n", "19", "sh", "-c", "while :; do :; done"])
+        self.start(["flock", self.lock, "sh", "-c", "while :; do :; done"])
         time.sleep(0.3)
         self.thread_running(f"flock {self.lock} true; true")
         self.assertEqual(self.lines_after_twenty_minutes(), [])
@@ -453,6 +458,120 @@ class BackgroundStallTest(WatchBase):
         self.assertIn("waits for", lines[0])
         self.assertIn("demo.lock", lines[0])
         self.assertIn("which is idle", lines[0])
+
+
+def now_iso(sec=0.0):
+    return datetime.fromtimestamp(time.time() + sec, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class HungTest(ProcWatchBase):
+    """A Bash call in the foreground whose own processes use no CPU: one [hung] line after HUNG_AFTER of awake
+    time, shown in progress; a busy call is not hung; a suspend counts as no time at all (2026-12-04: a test
+    binary in a futex wait, most of its "30 min" a suspend)."""
+
+    def setUp(self):
+        super().setUp()
+        self.e.env["THREAD_HUNG_CPU"] = "0.001"                   # 0.3 s over the 5 min the test pretends
+
+    def calling(self, shell_cmd, footer="esc to interrupt"):
+        """A stand-in claude whose shell child runs shell_cmd as the transcript's unanswered Bash call."""
+        claude = self.start([sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen(['sh', '-c', "
+                             "sys.argv[1]]); time.sleep(120)", shell_cmd])
+        self.threads([("demo", "2/5 x", "busy")])
+        with open(self.agents, "w") as f:
+            json.dump([{"sessionId": "s-demo", "status": "busy", "pid": claude.pid}], f)
+        with open(os.path.join(self.e.dir, "screen-0"), "w") as f:
+            f.write(f"✻ Running\n❯\n  ⏵⏵ auto mode on · {footer}\n")
+        call = {"type": "assistant", "timestamp": now_iso(-1), "message": {"content": [
+            {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "cargo test -q demo"}}]}}
+        self.e.transcript("s-demo", [{"type": "user", "timestamp": now_iso(-5), "message": {"content": "go"}}, call])
+        time.sleep(0.5)
+
+    def shift(self, wall, awake=None, **fields):
+        """Pretend the last watch run was `wall` s ago, `awake` s of it awake; move fields of demo's state back."""
+        watch = os.path.join(self.e.dir, "state", "agentic", "watch")
+        with open(watch + ".cpu.json") as f:
+            c = json.load(f)
+        c["at"] -= wall
+        c["mono"] -= wall if awake is None else awake
+        with open(watch + ".cpu.json", "w") as f:
+            json.dump(c, f)
+        with open(os.path.join(watch, "demo.json")) as f:
+            w = json.load(f)
+        for k, v in fields.items():
+            if k in w:
+                w[k] -= v
+        with open(os.path.join(watch, "demo.json"), "w") as f:
+            json.dump(w, f)
+
+    def lines(self):
+        try:
+            with open(self.added) as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def five_idle_minutes(self):
+        self.e.run("watch")                     # the first snapshot
+        self.shift(300)
+        time.sleep(1)
+        self.e.run("watch")                     # the call is seen idle
+        self.shift(300, hung_at=300, fp_at=660)
+        time.sleep(1)
+        self.e.run("watch")
+
+    def test_an_idle_foreground_call_is_hung_once_and_progress_shows_it(self):
+        self.calling("sleep 120; true")
+        self.five_idle_minutes()
+        lines = self.lines()
+        self.assertEqual(len(lines), 1, lines)  # the screen rule, quiet for 11 min too, leaves it to this one
+        self.assertIn("--wake hung thread 'demo' hung? its Bash call `cargo test -q demo`", lines[0])
+        self.assertIn("`sleep 120`", lines[0])
+        self.assertIn("thread send --now demo", lines[0])
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)
+        out = self.e.run("progress", "--brief")
+        self.assertIn("demo working", out)
+        self.assertIn("hung? its Bash call used no CPU for 5+ min: `cargo test -q demo`", out)
+
+    def test_an_idle_call_next_to_a_background_shell_is_hung_too(self):
+        self.calling("sleep 120; true", footer="1 shell · esc to interrupt")
+        self.five_idle_minutes()
+        self.assertEqual(len(self.lines()), 1)
+        self.assertIn("hung?", self.lines()[0])
+
+    def test_a_call_that_uses_cpu_is_not_hung(self):
+        self.calling("sh -c 'while :; do :; done'; true")
+        self.five_idle_minutes()
+        self.assertEqual(self.lines(), [])
+        self.assertNotIn("hung?", self.e.run("progress", "--brief"))
+
+    def test_a_suspend_is_not_idle_time(self):
+        self.calling("sleep 120; true")
+        self.e.run("watch")
+        self.shift(300)
+        time.sleep(1)
+        self.e.run("watch")
+        self.shift(1620, awake=120, hung_at=1620)  # 27 min on the wall clock, 2 of them awake
+        time.sleep(1)
+        self.e.run("watch")
+        self.assertEqual(self.lines(), [])
+        self.shift(300, hung_at=300)               # 5 more awake minutes: now it is
+        time.sleep(1)
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_a_suspend_is_no_quiet_time_on_screen_either(self):
+        self.threads([("demo", "2/5 x", "busy")])
+        self.e.transcript("s-demo", [prompt(0)])
+        self.e.run("watch")
+        self.shift(1320, awake=300, fp_at=1320)    # 22 min on the wall clock, 5 awake
+        self.e.run("watch")
+        self.assertEqual(self.lines(), [])
+        self.shift(300, fp_at=300)                 # 5 more awake: 10 min quiet
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)
+        self.assertIn("quiet for 10 min", self.lines()[0])
 
 
 class InboxRetryTest(WatchBase):
@@ -730,6 +849,10 @@ elif a[0] == "send-keys":
     elif a[-1] == "Escape":
         s["esc"] += 1
         s["running"] = s["running"] and bool(os.environ.get("STUCK"))
+        if os.environ.get("ESC_WRITES"):    # Claude Code's interrupt entry, appended to the transcript
+            with open(os.environ["ESC_WRITES"], "a") as f:
+                f.write(json.dumps({"type": "user", "message": {"content": [
+                    {"type": "text", "text": "[Request interrupted by user for tool use]"}]}}) + "\n")
 json.dump(s, open(st, "w")); sys.exit(rc)
 '''
 
@@ -828,6 +951,16 @@ class SendTest(unittest.TestCase):
         code, p, _ = self.send("hello", "--now")                       # nothing running: no Esc, plain send
         self.assertEqual((code, p["sent"], p["esc"]), (0, ["hello"], 0))
         self.assertEqual(self.out, "")
+
+    def test_now_trusts_the_transcript_when_a_queued_message_started_the_next_turn_at_once(self):
+        """2026-12-04: Esc stopped a hung call, a message queued earlier began a turn at once; the pane still read
+        "esc to interrupt" and --now typed nothing. The interrupt entry in the transcript says it stopped."""
+        path = self.e.transcript("s-demo", [prompt(0)])
+        code, p, err = self.send("stop", "--now", RUNNING=1, STUCK=1, ESC_WRITES=path)
+        self.assertEqual((code, p["esc"], p["queued"]), (0, 1, ["stop"]), err)
+        self.assertIn("waits behind their turn", self.out)
+        code, p, err = self.send("stop", "--now", RUNNING=1, STUCK=1)   # the interrupt before does not count
+        self.assertEqual((code, p["typed"], p["queued"]), (6, "", []))
 
     def test_now_never_presses_esc_twice_types_nothing_when_it_did_not_stop_and_spares_main(self):
         code, p, err = self.send("stop", "--now", RUNNING=1, STUCK=1)

@@ -536,7 +536,7 @@ def cmd_send(args):
     took = turn_time(pane) if busy else ""
     note = ""
     if busy and now:
-        ok, note = interrupt(pane)
+        ok, note = interrupt(pane, transcript_of(read(name)[0].get("session", "")))
         if not ok:
             print(f"thread send: '{name}' did not stop its turn after Esc; nothing typed, look at it in its "
                   f"terminal (dock show {name})", file=sys.stderr)
@@ -559,13 +559,46 @@ def turn_time(pane):
     return ""
 
 
-def interrupt(pane):
+def size_of(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return -1
+
+
+def interrupted_after(tpath, offset):
+    """Whether Claude Code wrote its interrupt entry ("[Request interrupted by user ...]") into the transcript
+    after byte `offset` (its size before the Esc). Only what came after counts, so no clock or tail size matters:
+    a new turn can append megabytes of request records within seconds."""
+    if offset < 0:
+        return False
+    try:
+        with open(tpath, "rb") as f:
+            f.seek(offset)
+            new = f.read().decode("utf-8", "ignore")
+    except OSError:
+        return False
+    for line in new.splitlines():
+        if "[Request interrupted by user" in line:
+            try:
+                if json.loads(line).get("type") == "user":
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def interrupt(pane, tpath=""):
     """Press Esc once in a thread whose turn is running and wait until it ended: Esc stops the tool call in
     progress, a foreground command included (its processes end), and the input is free again. Ctrl+X Ctrl+S
     ("send now") would deliver a queued message too, but it moves the running command to the background,
     where it goes on (checked 2026-11-26 on a session of its own: a retry loop kept running). Never Esc twice:
     at an empty input that opens the rewind menu. (stopped, note): messages queued earlier go out with the
-    interrupt and start a turn again, so the new one may still wait behind them."""
+    interrupt and start a turn again, so the new one may still wait behind them. Whether Esc stopped the turn
+    comes from the transcript's interrupt entry: the screen keeps no lines that scrolled off (2026-12-04: Esc
+    stopped a hung test, a message queued 30 min before started the next turn at once, and the pane, still
+    "esc to interrupt", made --now give up and type nothing)."""
+    before = size_of(tpath) if tpath else -1
     if subprocess.run(["tmux", "send-keys", "-t", pane, "Escape"]).returncode:
         return False, ""
     end = time.time() + 8
@@ -576,8 +609,9 @@ def interrupt(pane):
             shells = re.search(r"\d+ shells?", "\n".join(sh(["tmux", "capture-pane", "-p", "-t", pane]).splitlines()[-8:]))
             return True, f"; {shells.group(0)} it started in the background still run" if shells else ""
     # Still running: earlier queued messages went out with the Esc and began a new turn, or Esc had no effect.
-    return any("Interrupted" in l for l in sh(["tmux", "capture-pane", "-p", "-t", pane]).splitlines()[-30:]), \
-        "; messages queued before went out first, so this one waits behind their turn"
+    stopped = interrupted_after(tpath, before) \
+        or any("Interrupted" in l for l in sh(["tmux", "capture-pane", "-p", "-t", pane]).splitlines()[-30:])
+    return stopped, "; messages queued before went out first, so this one waits behind their turn"
 
 
 def message(raw):
@@ -1332,6 +1366,18 @@ def usage_module():
         return None
 
 
+def hung_note(t):
+    """'hung? ...' when the last watch run found this thread's Bash call idle (hung_check) and the call still runs."""
+    try:
+        h = json.load(open(os.path.join(WATCH, t["name"] + ".json"))).get("hung")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    call = pending_bash(transcript_of(t.get("session", ""))) if h else None
+    if not call or call[0] != h.get("call"):
+        return ""
+    return f"hung? its Bash call used no CPU for {h.get('minutes', '?')}+ min: `{h.get('cmd', '')[:60]}`"
+
+
 def cmd_progress(args):
     """What every running thread is doing, from the progress the session hook writes (code, no tokens)."""
     ag, wins = agents(), windows()
@@ -1374,7 +1420,7 @@ def cmd_progress(args):
                 pass
         print("Threads right now (from code): " + "; ".join(
             f"{n} {s}" if silent(t) else
-            f"{n} {s}" + (f" for {ago(since)}" if since else "")
+            f"{n} {s}" + (f" for {ago(since)}" if since else "") + (f" ({h})" if (h := hung_note(t)) else "")
             + (f", step {st[0]}/{st[1]}" if (st := steps(t)) else "") + (f", last: {d[:80]}" if d else "")
             for at, n, s, since, d, m, t in rows))
         return
@@ -1410,6 +1456,8 @@ def cmd_progress(args):
             except Exception:
                 pass
         print(f"{n:33} {s:10} {('for ' + ago(since)) if since else '':14} {m:6} {how}{cost}")
+        if h := hung_note(t):
+            print(f"{'':33} {h}")
         if d:
             print(f"{'':33} last: {d[:100]}")
 
@@ -2717,6 +2765,12 @@ QUIET = 600
 STALL_AFTER = 20 * 60
 STALL_CPU = float(os.environ.get("THREAD_STALL_CPU", "0.05"))
 SHELLS = {"bash", "zsh", "sh", "dash", "fish"}
+# A Bash call in the foreground whose own processes use (almost) no CPU is hung? (2026-12-04: a test binary in a
+# futex wait, 0 s of CPU). Claude Code ends a Bash call at its timeout (at most 10 min of awake time), so the
+# check has to come before that: HUNG_AFTER awake. A wait for a remote host (ssh) also looks idle here, hence
+# the question mark and the command in the line. All times count awake time only: a suspend is not idleness.
+HUNG_AFTER = float(os.environ.get("THREAD_HUNG_AFTER", "300"))
+HUNG_CPU = float(os.environ.get("THREAD_HUNG_CPU", "0.01"))
 
 
 def last_tool(tpath):
@@ -3395,24 +3449,119 @@ def tree_state(tree, cpu):
 
 
 def cpu_context(now):
-    """One snapshot per watch run, against the previous run's (watch.cpu.json). None when there is no recent
-    previous snapshot to compare with: then nothing counts as idle yet."""
-    snap = proc_snapshot()
+    """(context, slept): one snapshot per watch run, against the previous run's (watch.cpu.json), and how many
+    seconds of the time since then the laptop was suspended (wall clock minus the monotonic clock, which stops
+    in a suspend). The context is None when there is no recent previous snapshot to compare with: then nothing
+    counts as idle yet. Its "awake" is the awake time between the two snapshots, "used"(pids) the CPU seconds
+    the processes used in it, "busy"(pids) the STALL_CPU test."""
+    snap, mono, boot = proc_snapshot(), time.monotonic(), boot_id()
     f = WATCH + ".cpu.json"
     try:
         old = json.load(open(f))
     except (OSError, ValueError):
         old = {}
     with open(f + ".tmp", "w") as fh:
-        json.dump({"at": now, "procs": {str(q): [v[1], v[2]] for q, v in snap.items()}}, fh)
+        json.dump({"at": now, "mono": mono, "boot": boot, "procs": {str(q): [v[1], v[2]] for q, v in snap.items()}},
+                  fh)
     os.replace(f + ".tmp", f)
     gap = now - float(old.get("at") or 0)
-    if not 0 < gap <= 3 * 600:
-        return None
+    same = old.get("boot") == boot and old.get("mono") is not None
+    awake = mono - float(old["mono"]) if same else gap
+    slept = gap - awake if same and 0 < awake < gap else 0.0
+    if not 0 < awake <= 3 * 600:
+        return None, slept
     prev = old.get("procs") or {}
-    limit = STALL_CPU * gap
-    return {"prev": prev, "snap": snap, "kids": proc_kids(snap), "locks": file_locks(),
-            "busy": lambda pids: cpu_used(pids, prev, snap) >= limit}
+    used = lambda pids: cpu_used(pids, prev, snap)
+    return {"prev": prev, "snap": snap, "kids": proc_kids(snap), "locks": file_locks(), "awake": awake,
+            "used": used, "busy": lambda pids: used(pids) >= STALL_CPU * awake}, slept
+
+
+def pending_bash(tpath):
+    """(tool_use id, command, wall time) of the transcript's newest tool call when it is a Bash call in the
+    foreground that has no result yet, else None."""
+    try:
+        with open(tpath, "rb") as f:
+            f.seek(max(0, os.path.getsize(tpath) - 400_000))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return None
+    pending = {}
+    for line in lines:
+        if '"tool_use' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        for b in (e.get("message") or {}).get("content") or []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use":
+                i = b.get("input") or {}
+                pending[b.get("id")] = (b.get("name"), " ".join(str(i.get("command", "")).split()),
+                                        bool(i.get("run_in_background")), iso_ts(e.get("timestamp", "")) or 0.0)
+            elif b.get("type") == "tool_result":
+                pending.pop(b.get("tool_use_id"), None)
+    if not pending:
+        return None
+    tid, (name, cmd, bg, ts) = list(pending.items())[-1]
+    return (tid, cmd, ts) if name == "Bash" and not bg and ts else None
+
+
+def boot_wall():
+    try:
+        return next(int(l.split()[1]) for l in open("/proc/stat") if l.startswith("btime "))
+    except (OSError, StopIteration, ValueError):
+        return 0
+
+
+def call_shell(claude_pid, since, snap, kids):
+    """The shell a session started for its tool call of time `since`: its first shell child that started from
+    a few seconds before then on (start ticks count from boot, suspends included, like btime)."""
+    hz, bt = os.sysconf("SC_CLK_TCK"), boot_wall()
+    best = None
+    for k in kids.get(claude_pid, []):
+        try:
+            comm = open(f"/proc/{k}/comm").read().strip()
+        except OSError:
+            continue
+        start = bt + snap[k][1] / hz
+        if comm in SHELLS and since - 5 <= start <= since + 300 and (best is None or start < best[1]):
+            best = (k, start)
+    return best[0] if best else None
+
+
+def hung_check(name, t, ag, w, act, now, cpu, tpath):
+    """A working thread's Bash call in the foreground: hung? when its own processes used less than HUNG_CPU of
+    a core for HUNG_AFTER of awake time. One [hung] line per call. True when such a call was found: then this
+    check owns the thread for the run (the screen and background rules would only report the same wait)."""
+    pid = (ag.get(t.get("session", "")) or {}).get("pid")
+    call = pending_bash(tpath) if tpath and pid and cpu else None
+    shell = call_shell(int(pid), call[2], cpu["snap"], cpu["kids"]) if call else None
+    if not shell:
+        for k in ("hung_call", "hung_at", "hung"):
+            w.pop(k, None)
+        return False
+    used = cpu["used"]
+    busy, what = tree_state(subtree(shell, cpu["kids"]),
+                            dict(cpu, busy=lambda pids: used(pids) >= HUNG_CPU * cpu["awake"]))
+    if busy:
+        w["hung_call"], w["hung_at"] = call[0], now
+        w.pop("hung", None)
+        return True
+    if w.get("hung_call") != call[0]:      # first seen idle: idle since the last snapshot or the call's start
+        w["hung_call"], w["hung_at"] = call[0], now - min(cpu["awake"], max(0.0, now - call[2]))
+    idle = now - w["hung_at"]
+    if idle < HUNG_AFTER:
+        return True
+    w["hung"] = {"call": call[0], "minutes": int(idle // 60), "what": what, "cmd": call[1][:80]}
+    if w.get("hung_told") != call[0]:
+        text = (f"'{name}' hung? its Bash call `{call[1][:80]}` has used no CPU for {int(idle // 60)} min "
+                f"(awake time): {what}. `thread send --now {name} ...` interrupts it")
+        subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "hung", "thread", text[:400]],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        w["hung_told"], w["reported"] = call[0], act
+    return True
 
 
 def background_stall(name, t, ag, w, act, now, cpu, tpath):
@@ -3440,7 +3589,9 @@ def cmd_watch(args):
     the same for 10 minutes. Each quiet spell gives one inbox line with a wake. A thread idle at its prompt is
     never quiet: its turn ended, and its stop already told the main chat. A thread waiting on its background work (a render queue, a watcher) is
     not quiet on screen; it stalls only when that work and its transcript stay still for STALL_AFTER (see
-    background_stall; a wait for something outside the machine looks the same). Code only, no Claude call."""
+    background_stall; a wait for something outside the machine looks the same). A Bash call in the foreground is
+    judged by its own processes instead (hung_check). Time the laptop spent suspended never counts. Code only,
+    no Claude call."""
     if os.path.exists(os.path.join(os.path.dirname(PROGRESS), "off")):
         return
     os.makedirs(WATCH, exist_ok=True)
@@ -3454,7 +3605,7 @@ def cmd_watch(args):
     if retire_finished(ag, wins, now):
         wins = windows()
     seen = set()
-    cpu = cpu_context(now)
+    cpu, slept = cpu_context(now)
     for t in all_threads():
         name = t["name"]
         st = live_state(t, ag, wins)
@@ -3479,35 +3630,35 @@ def cmd_watch(args):
                                 text=True).stdout
         tpath = (glob.glob(os.path.join(HOME, ".claude/projects/*", t.get("session", "x") + ".jsonl")) or [""])[0]
         act = max(last_entry_ts(tpath), newest_mtime(tpath[:-6])) if tpath else 0.0
+        try:
+            w = json.load(open(wf))
+        except (OSError, ValueError):
+            w = {}
+        for k in ("fp_at", "busy_at", "hung_at"):     # a suspend since the last run is not quiet time
+            if slept and k in w:
+                w[k] += slept
+        seen.add(name)
+        owned = hung_check(name, t, ag, w, act, now, cpu, tpath)
         if in_background(screen, p):
-            try:
-                w = json.load(open(wf))
-            except (OSError, ValueError):
-                w = {}
-            seen.add(name)
-            background_stall(name, t, ag, w, act, now, cpu, tpath)
+            if not owned:
+                background_stall(name, t, ag, w, act, now, cpu, tpath)
             with open(wf + ".tmp", "w") as f:
                 json.dump(w, f)
             os.replace(wf + ".tmp", wf)
             continue
-        seen.add(name)
         # The spinner and its timer change while nothing happens; leave them out of the fingerprint.
         norm = re.sub(r"[0-9]+|[✻✽✶✳✢·*●◐◑◒◓⏺]", "", screen)
         fp = hashlib.sha1(norm.encode()).hexdigest()
         # Progress (act, above) is a new transcript entry or a change in its subagents, not the file's time: Claude
         # Code also appends bookkeeping records without a timestamp (17:19 on 2026-11-21 that started a second report).
-        try:
-            w = json.load(open(wf))
-        except (OSError, ValueError):
-            w = {"fp": fp, "fp_at": now}
-        if w.get("fp") != fp:
+        if w.get("fp") != fp or "fp_at" not in w:
             w["fp"], w["fp_at"] = fp, now
         w.pop("busy_at", None)
         last = max(w.get("fp_at", now), act)
         quiet = now - last
         # One line per quiet period: it ends only with new transcript or subagent progress, never with a
         # changed screen alone, so a screen that flickers can't report the same stall again.
-        if quiet >= QUIET and w.get("reported") != act:
+        if quiet >= QUIET and w.get("reported") != act and not owned:
             lt = last_tool(tpath) if tpath else ""
             text = (f"'{name}': quiet for {int(quiet // 60)} min mid-turn (nothing changed on screen, in the "
                     f"transcript or its subagents)" + (f"; last tool call: {lt}" if lt else ""))
