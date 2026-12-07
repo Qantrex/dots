@@ -46,6 +46,18 @@
                                              the session closes. `thread resume` reopens it the same way
   thread bare <name> --adopt <session id> <folder> --vs <folder>
                                              record a bare session started by hand (writes the state file only)
+  thread verdict <name> <repo> [model] [--effort E] [--ref <rev>] --reader "<target reader>"
+                                             a fresh verdict on a project: a bare session (as above) in a clean
+                                             clone of <repo> at <rev> (default HEAD; committed work only, no
+                                             remote, under ~/.cache/agentic/verdict/), asked only "please rate
+                                             this project 1-10 as <reader>. what holds it back, and what would
+                                             move it up?". It also may not read the repo itself or the thread
+                                             system's notes. Its answer reaches nobody by itself: the one who
+                                             started it collects it with --wait
+  thread verdict <name> --wait [--out <file>]
+                                             waits (at most 60 min) until the verdict's turn has ended, writes
+                                             its answer to <file> (default ~/.local/share/agentic/threads/.run/
+                                             <name>.verdict.md) and prints it; exit 1 when it stopped without one
   thread bare-audit <name> [--all] [--json]  every tool call of the bare run's newest transcript (--all: every
                                              transcript of its folder) that touches a path outside its folder,
                                              subagents included; paths of the --vs project marked !!. Exit 1
@@ -271,7 +283,8 @@ def keep_path(name):
 def write(name, fm, body):
     os.makedirs(DIR, exist_ok=True)
     fm["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-    keys = ["name", "folder", "model", "effort", "advisor", "status", "origin", "vs", "profile", "report", "archive",
+    keys = ["name", "folder", "model", "effort", "advisor", "status", "origin", "vs", "verdict", "ref", "profile",
+            "report", "archive",
             "session", "started", "updated", "progress", "needs"]
     head = "\n".join(f"{k}: {fm[k]}" for k in keys if k in fm)
     with open(path(name) + ".tmp", "w", encoding="utf-8") as f:
@@ -3022,7 +3035,7 @@ AUDIT_NOISE = {"/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tt
 REL_UP_RE = re.compile(r"(?<![\w/.~-])(\.\.(?:/[^\s`'\"()\[\]<>,;|*&]*)?)")
 
 
-def bare_guard(name, folder):
+def bare_guard(name, folder, deny_more=()):
     """The --settings file of a bare session, beside the run script and outside its folder. It keeps two of the
     owner's guards from ~/.claude/settings.json, the read-deny list (secrets) and the ci-budget hook (the hard CI
     limit), which the session sees only when it hits one, and it keeps out every CLAUDE.md above the folder
@@ -3035,7 +3048,7 @@ def bare_guard(name, folder):
     above = instructions_above(folder)
     if above:
         guard["claudeMdExcludes"] = above
-    deny = (user.get("permissions") or {}).get("deny") or []
+    deny = ((user.get("permissions") or {}).get("deny") or []) + list(deny_more)
     if deny:
         guard["permissions"] = {"deny": deny}
     pre = [h for h in (user.get("hooks") or {}).get("PreToolUse") or []
@@ -3056,7 +3069,10 @@ def bare_args(name, fm):
     args = list(BARE_FLAGS) + ["--model", fm.get("model", "opus")]
     if fm.get("effort"):
         args += ["--effort", fm["effort"]]
-    g = bare_guard(name, fm["folder"])
+    def rule(d):              # permission rules: ~/ for the home folder, // for another absolute path
+        return "Read(" + ("~" + d[len(HOME):] if d.startswith(HOME + "/") else "/" + d) + "/**)"
+    more = [rule(fm["vs"]), rule(DATA)] if fm.get("verdict") and fm.get("vs") else []
+    g = bare_guard(name, fm["folder"], more)
     return args + (["--settings", g] if g else [])
 
 
@@ -3174,6 +3190,132 @@ def cmd_bare(args):
     launch(name, folder, bare_args(name, fm) + ["--session-id", sid, prompt], role="bare")
     print(f"Bare run '{name}' started ({model}{', effort ' + effort if effort else ''}) in {folder} vs {vs}: "
           f"tmux window {SESSION}:{name}. Nothing is sent to it; `thread bare-audit {name}` when it is done.")
+
+
+VERDICTS = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agentic", "verdict")
+VERDICT_PROMPT = "please rate this project 1-10 as {reader}. what holds it back, and what would move it up?"
+VERDICT_WAIT = 3600
+
+
+def cmd_verdict(args):
+    """A fresh verdict (consult 2026-12-07, finding 1): a plain session asked to rate a finished project raised in
+    ten minutes what weeks of defect hunts had not (the English, evidence missing from the docs).
+    Same flags and guards as a bare run; the folder is a clean clone, so it sees what a visitor would."""
+    usage = ('thread verdict <name> <repo> [model] [--effort low..max] [--ref <rev>] --reader "<target reader>"\n'
+             'thread verdict <name> --wait [--out <file>]')
+    opts, rest = {}, []
+    while args:
+        a = args.pop(0)
+        if a == "--wait":
+            opts["wait"] = True
+        elif a in ("--effort", "--ref", "--reader", "--out"):
+            if not args:
+                sys.exit(f"thread verdict: {a} needs a value\n{usage}")
+            opts[a[2:]] = args.pop(0)
+        elif a.startswith("-"):
+            sys.exit(usage)
+        else:
+            rest.append(a)
+    if opts.get("wait"):
+        if len(rest) != 1:
+            sys.exit(usage)
+        return verdict_wait(slug(rest[0]), opts.get("out"))
+    if len(rest) not in (2, 3) or not (opts.get("reader") or "").strip():
+        sys.exit(usage)
+    name, repo = slug(rest[0]), os.path.abspath(os.path.expanduser(rest[1]))
+    model, effort = (rest[2] if len(rest) > 2 else "opus"), opts.get("effort", "")
+    if model not in MODELS:
+        sys.exit(f"model: one of {', '.join(sorted(MODELS))}")
+    if effort and effort not in EFFORTS:
+        sys.exit(f"--effort: one of {', '.join(EFFORTS)}")
+    sha = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", opts.get("ref", "HEAD") + "^{commit}"],
+                         capture_output=True, text=True).stdout.strip()
+    if not sha:
+        sys.exit(f"thread verdict: no commit {opts.get('ref', 'HEAD')} in {repo}")
+    ag, wins = agents(), windows()
+    old, _ = read(name)
+    if old and live_state(old, ag, wins) not in ("stopped", "left open"):
+        sys.exit(f"'{name}' runs (dock show {name}); stop it first or pick another name.")
+    if name in wins or name == "main":
+        sys.exit(f"A tmux window called '{name}' already exists; pick another name.")
+    home = os.path.join(VERDICTS, name)
+    folder = os.path.join(home, os.path.basename(repo.rstrip("/")))
+    if os.path.isdir(home):                  # an earlier verdict of this name: its clone is ours to replace
+        shutil.rmtree(home)
+    os.makedirs(home)
+    for cmd in (["git", "clone", "-q", "--no-checkout", repo, folder], ["git", "-C", folder, "checkout", "-q", sha],
+                ["git", "-C", folder, "remote", "remove", "origin"]):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f"thread verdict: {' '.join(cmd[:4])}: {r.stderr.strip()}")
+    if old:
+        keep = path(name)[:-3] + "." + datetime.now().strftime("%Y%m%d-%H%M") + ".old"
+        os.replace(path(name), keep)
+    sid = str(uuid.uuid4())
+    reader = " ".join(opts["reader"].split())
+    fm = {"name": name, "folder": folder, "model": model, "status": "running", "origin": "bare", "vs": repo,
+          "verdict": reader, "ref": sha[:12], "session": sid, "started": datetime.now().strftime("%Y-%m-%d %H:%M")}
+    if effort:
+        fm["effort"] = effort
+    prompt = VERDICT_PROMPT.format(reader=reader)
+    write(name, fm, body_template(f"Fresh verdict on {repo} at {sha[:12]}, as {reader}: one plain session in a "
+                                  f"clean clone, never messaged or steered. `thread verdict {name} --wait` collects "
+                                  f"its answer.", folder))
+    os.makedirs(RUN, exist_ok=True)
+    with open(os.path.join(RUN, name + ".prompt"), "w", encoding="utf-8") as f:
+        f.write(prompt)
+    log_event(name, "start", fm, folder=folder, kind="verdict", vs=repo)
+    bare_progress(name, sid)
+    launch(name, folder, bare_args(name, fm) + ["--session-id", sid, prompt], role="bare")
+    print(f"Verdict '{name}' started ({model}{', effort ' + effort if effort else ''}) on {repo} at {sha[:12]}, "
+          f"as {reader}: tmux window {SESSION}:{name}. `thread verdict {name} --wait` collects the answer.")
+
+
+def turn_answer(tpath):
+    """The newest assistant text of the newest turn, whole (last_answer gives only its first line)."""
+    try:
+        lines = open(tpath, encoding="utf-8", errors="ignore").read().splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        c = (e.get("message") or {}).get("content")
+        if e.get("type") == "user" and isinstance(c, str):
+            return ""
+        if e.get("type") == "assistant":
+            for b in reversed(c or []):
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+                    return b["text"].strip()
+    return ""
+
+
+def verdict_wait(name, out=None):
+    fm, _ = read(name)
+    if not fm or not fm.get("verdict"):
+        sys.exit(f"No verdict run '{name}' (thread verdict <name> <repo> --reader ...).")
+    out = out or os.path.join(RUN, name + ".verdict.md")
+    end = time.time() + float(os.environ.get("THREAD_VERDICT_WAIT", VERDICT_WAIT))
+    while True:
+        tpath = transcript_of(fm.get("session", ""))
+        ended = last_answer(tpath)[1] if tpath else None
+        cut = turn_cut(tpath) if tpath and not ended else None
+        if ended or cut:
+            break
+        if live_state(fm, agents(), windows()) in ("stopped", "left open") or time.time() >= end:
+            break
+        time.sleep(float(os.environ.get("THREAD_VERDICT_POLL", "15")))
+    text = turn_answer(tpath) if tpath and ended else ""
+    if not text:
+        why = f"its turn {cut[1]}" if cut else "its session is gone" if not ended and tpath else "no answer yet"
+        print(f"'{name}': no verdict ({why}; dock show {name}).", file=sys.stderr)
+        return 1
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(f"# Verdict '{name}' on {fm.get('vs')} at {fm.get('ref')}, as {fm['verdict']}\n\n{text}\n")
+    print(text + f"\n\n(saved: {out})")
+    return 0
 
 
 def bare_progress(name, sid):
@@ -3308,6 +3450,9 @@ def track_bare(ag, wins, now=None):
             line = ("idle", f"'{name}': bare run's turn {cut[1]} (vs {t.get('vs', '?')}; dock show {name})")
         elif state == "needs you" and old != "needs you":
             line = ("needs", f"'{name}': bare run waits at a dialog on its screen (dock show {name})")
+        if line and t.get("verdict") and line[0] == "idle":     # its starter collects it with --wait
+            log_event(name, "stop", t, label="idle", detail="", by="bare")
+            line, changed = None, True
         if line:
             log_event(name, "stop", t, label=line[0], detail="", by="bare")
             subprocess.run([inbox, "add", "--wake", line[0], "thread", line[1]], stdin=subprocess.DEVNULL,
@@ -4831,6 +4976,8 @@ def main():
         cmd_bare(rest)
     elif cmd == "bare-audit":
         sys.exit(cmd_bare_audit(rest))
+    elif cmd == "verdict":
+        sys.exit(cmd_verdict(rest))
     elif cmd == "profiles":
         cmd_profiles(rest)
     elif cmd == "show":

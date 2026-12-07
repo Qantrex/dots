@@ -2159,6 +2159,43 @@ class BareTest(WatchBase):
     def progress(self):
         return json.load(open(os.path.join(self.e.dir, "state", "agentic", "progress", "demo-simple.json")))
 
+    def test_a_verdict_asks_a_clean_clone_one_question_and_wait_collects_the_answer(self):
+        git = lambda *a: subprocess.run(["git", "-C", self.vs, *a], capture_output=True, check=True)
+        git("init", "-q")
+        with open(os.path.join(self.vs, "README.md"), "w") as f:
+            f.write("demo")
+        git("add", "README.md")
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "FEAT: demo")
+        open(os.path.join(self.vs, "draft.md"), "w").close()                # not committed: no visitor sees it
+        r = subprocess.run([sys.executable, THREAD, "verdict", "demo-verdict", self.vs, "haiku"], capture_output=True,
+                           text=True, env=self.e.env)
+        self.assertNotEqual(r.returncode, 0)                                 # no --reader
+        r = subprocess.run([sys.executable, THREAD, "verdict", "demo-verdict", self.vs, "haiku", "--reader",
+                            "a developer who might use it"], capture_output=True, text=True, env=self.e.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fm = open(os.path.join(self.e.threads, "demo-verdict.md")).read()
+        folder = re.search(r"^folder: (.+)$", fm, re.M).group(1)
+        self.assertEqual(sorted(os.listdir(folder)), [".git", "README.md"])
+        self.assertEqual(subprocess.run(["git", "-C", folder, "remote"], capture_output=True, text=True).stdout, "")
+        run = os.path.join(self.e.threads, ".run")
+        argv = shlex.split(open(os.path.join(run, "demo-verdict.sh")).read().splitlines()[-1])
+        self.assertEqual(argv[-1], "please rate this project 1-10 as a developer who might use it. what holds it "
+                                   "back, and what would move it up?")
+        guard = json.load(open(argv[argv.index("--settings") + 1]))
+        deny = guard["permissions"]["deny"]
+        self.assertIn("Read(~/.ssh/id_*)", deny)
+        self.assertIn("Read(~" + self.vs[len(self.e.dir):] + "/**)", deny)    # not the repo itself
+        sid = re.search(r"^session: (.+)$", fm, re.M).group(1)
+        self.e.transcript(sid, [prompt(0, argv[-1]), answer(60, "7/10.\n\nWhat holds it back: the English."),
+                                {"type": "system", "subtype": "turn_duration", "durationMs": 60000, "uuid": "u1",
+                                 "timestamp": iso(61)}])
+        out = os.path.join(self.e.dir, "verdict.md")
+        r = subprocess.run([sys.executable, THREAD, "verdict", "demo-verdict", "--wait", "--out", out],
+                           capture_output=True, text=True, env=dict(self.e.env, THREAD_VERDICT_POLL="0.1"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("What holds it back: the English.", r.stdout)
+        self.assertIn("What holds it back: the English.", open(out).read())
+
     def test_a_folder_with_files_is_refused_and_stays_as_it_was(self):
         os.makedirs(self.folder)
         with open(os.path.join(self.folder, "keep.txt"), "w") as f:
