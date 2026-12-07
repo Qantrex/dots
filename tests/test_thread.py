@@ -1845,10 +1845,29 @@ class ConsultTest(WeekTest):
                                  prompt(300, 'Owner, word for word: "continue". Note from main-chat: go on'),
                                  usage(310, "r2"),
                                  prompt(400, 'Owner, word for word: "continue". Note from main-chat: go on now'),
-                                 usage(410, "r3"), prompt(500, "make it blue please"), usage(510, "r4")])
+                                 usage(410, "r3"), prompt(500, "make it blue please"), usage(510, "r4"),
+                                 # a lead's and the main chat's own words, sent the same to several threads
+                                 prompt(600, "demo-lead: PAUSE. The cap is passed, stop at a safe point."),
+                                 usage(610, "r5"),
+                                 prompt(700, "demo-lead: PAUSE. The cap is passed, stop at a safe point."),
+                                 usage(710, "r6"),
+                                 prompt(800, "demo-lead here. Steps 3 and 4 are yours now."), usage(810, "r7"),
+                                 prompt(900, "main-chat: the laptop shuts down at 09:40."), usage(910, "r8"),
+                                 prompt(1000, "From the PC main chat (demo-pc): messaging test"), usage(1010, "r9"),
+                                 prompt(1100, "This session ends at 11:10 (owner, word for word: \"approx\")"),
+                                 usage(1110, "r10"),
+                                 prompt(1200, "prog"), usage(1210, "r11"),
+                                 prompt(1300, "are we still at step 13?"), usage(1310, "r12"),
+                                 prompt(1400, "how is the demo and the other one going"), usage(1410, "r13")])
+        self.e.state("demo-lead", "s9")
         self.e.events([{"thread": "demo", "session": "s1", "event": "start", "ts": 0}])
         self.consult("--since", "2026-01-05", "--until", "2026-01-06")
         p = self.pack("2026-01-06")
+        for relay in ("PAUSE", "Steps 3 and 4", "shuts down", "messaging test", "This session ends"):
+            self.assertNotIn(relay, p)
+        for ask in ("prog", "are we still at step 13?", "how is the demo and the other one going"):
+            self.assertIn(f"[progress] {ask}", p)
+        self.assertIn("Messages the owner typed in threads (4)", p)
         self.assertIn("[complaint] are you dumb?", p)
         self.assertIn("[complaint] this result is really bad", p)
         self.assertNotIn("[complaint] Version", p)

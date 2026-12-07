@@ -4359,10 +4359,21 @@ def settings_advisor():
 
 # How the main chat words a relay (main-CLAUDE.md): a typed one whose send isn't matched by its words still
 # isn't the owner (consult 2026-12-03: 6 of 20 "owner" prompts in threads were these).
-RELAY_TEXT = re.compile(r"^\s*(owner,? word for word|new job from the owner)|\bnote from (the )?main[- ]chat\b", re.I)
+# Consult 2026-12-07: also a lead's or the main chat's own name in front ("demo-lead: ...", "demo-lead here.",
+# "main-chat: ..."), the other machine's main chat ("From the PC main chat (host): ...") and a relay that quotes
+# the owner further in ("This session ends at ... (owner, word for word: ...").
+RELAY_TEXT = re.compile(r"^\s*(owner,? word for word|new job from the owner|from the (\w+'?s? )?main[- ]chat\b)"
+                        r"|\bnote from (the )?main[- ]chat\b|\bowner,? word for word\b", re.I)
+SENDER_HEAD = re.compile(r"^\s*([a-z0-9][a-z0-9._-]*)(:\s| here\b)")
 
 
-def classify(prompts, target, sends, brief_first=False, opens=(), start_key=""):
+def relay_text(text, names=()):
+    """Typed in another session's words: the main chat's relay wording, or a known session's name in front."""
+    m = SENDER_HEAD.match(text)
+    return bool(RELAY_TEXT.search(text[:400]) or m and (m.group(1) in names or m.group(1) == "main-chat"))
+
+
+def classify(prompts, target, sends, brief_first=False, opens=(), start_key="", names=()):
     """Who wrote each prompt of a session: "owner", "relay" (a `thread send` or SendMessage from another session,
     matched by its words and time), "code" or "brief" (the first message of a session `thread start` began, or a
     profile's start task, which `thread` types again on every resume). sends: {target: [[t, key, how, sender,
@@ -4385,8 +4396,8 @@ def classify(prompts, target, sends, brief_first=False, opens=(), start_key=""):
             out.append("brief")
             continue
         who = "owner"
-        if RELAY_TEXT.search(p.get("text", "")[:400]):
-            out.append("relay")             # the main chat's relay wording, typed by `thread send`
+        if relay_text(p.get("text", ""), names):
+            out.append("relay")             # the main chat's relay wording or a sender's name, typed by `thread send`
             continue
         if "key" in p:
             for s in sends.get(target, []):
@@ -4448,7 +4459,8 @@ def week_data(since, until=None):
     for s in sessions.values():
         tgt = "main" if s["main"] else s["thread"]
         s["who"] = classify(s["scan"]["prompts"], tgt, sends, brief_first=s["sid"] in started,
-                            opens=opens.get(s["sid"], ()), start_key=start_keys.get(s["thread"], "")) if tgt else \
+                            opens=opens.get(s["sid"], ()), start_key=start_keys.get(s["thread"], ""),
+                            names=set(fms)) if tgt else \
             ["owner" if not p.get("code") and p["src"] != "peer" else "code" for p in s["scan"]["prompts"]]
         s["dollars"] = sum(r[2] for r in s["reqs"])
         s["advisor"] = sum(1 for r in s["reqs"] if r[1].endswith("(advisor)"))
@@ -4617,8 +4629,9 @@ def cmd_week(args):
 # its findings elsewhere and closes the consult with its decisions, which the next pack checks.
 CONSULTS = os.path.join(CONSULT, "consults.json")
 TAGS = {
-    "progress": re.compile(r"\b(progress|how far|status|eta|still (running|working)|is it done|what is (still )?"
-                           r"(open|unfinished)|in progress)\b", re.I),
+    "progress": re.compile(r"\b(progress|pro+g+r?e?s+|prog|how far|status|eta|still (running|working)|is it done|"
+                           r"what is (still )?(open|unfinished)|in progress|still (at|on) step|"
+                           r"how('?s| is| are)\b.{0,60}\bgoing)\b", re.I),
     "show": re.compile(r"\b(show (me|it|the|them)|let me see|i want to see|where is the|look at this|open it)\b", re.I),
     "correction": re.compile(r"^(no\b|nope\b|not\b|dont\b|don't\b|didnt\b|didn't\b|i didnt\b|i said\b|wrong\b|stop\b|"
                              r"instead\b|undo\b|revert\b)|\b(i didn'?t say|doesn'?t make (any )?sense|not what i|"
