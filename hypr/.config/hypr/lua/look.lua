@@ -125,6 +125,15 @@ hl.config({
         -- "wide color gamut is enabled but the display is not in 10-bit mode" (2026-12-01).
         cm_auto_hdr = 0,
     },
+
+    -- X11 apps (Steam, and every Proton game) render at the monitor's real
+    -- resolution instead of being drawn at 1/1.25 and stretched, which looked
+    -- soft on the 1440p screen and would upscale fullscreen games too. The apps
+    -- scale themselves from Xft.dpi, set at login by scripts/xwayland-dpi.sh
+    -- (Steam ignores STEAM_FORCE_DESKTOPUI_SCALING and -forcedesktopscaling).
+    xwayland = {
+        force_zero_scaling = true,
+    },
 })
 
 -- Curves, then the animations that use them.
