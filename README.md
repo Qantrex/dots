@@ -36,6 +36,9 @@ Managed with [GNU Stow](https://www.gnu.org/software/stow/) for clean symlinks a
 | `nautilus` | Nautilus right-click scripts: Open in yazi, Open terminal here |
 | `desktop-entries` | `yazi.desktop` and `micro-foot.desktop`: open in a foot window, so folders / text files can default to them |
 | `btop` / `cava` | btop settings and `theme.theme`, cava config, both from the theme |
+| `mangohud` | In-game overlay (`theme/templates/MangoHud.conf`): one compact line, hidden until Right Shift + F12, greys with gold/love when FPS or load get bad |
+| `gamemode` | `gamemode.ini`: priority, performance CPU governor, and `scripts/game-mode.sh`, which turns Hyprland's blur, glow and animations off while a game runs and puts the saved values back after |
+| `millennium` | Steam's Quick CSS for Millennium (`theme/templates/steam-quick.css`): recolours the Simply Dark theme to the palette. See [Gaming](#gaming) |
 | `mpv` / `imv` / `zathura` | Video, image and PDF viewers, black with Iosevka text |
 | `fastfetch` | White logo, grey keys |
 | `scripts` | Helper scripts (`set-default-apps.sh` sets what opens folders, images, PDFs, audio, text) |
@@ -94,7 +97,7 @@ or, with the repo already cloned, `~/dotfiles/install.sh`. It:
 5. sets up oh-my-zsh and its plugins and makes zsh the login shell
 6. enables the services and the greetd + tuigreet login screen
 7. applies the Discord, Spotify and (optionally) Firefox themes, and offers
-   Steam and Prism Launcher (`setup_gaming`, turns on multilib)
+   Steam, Prism Launcher and the gaming tools (`setup_gaming`, turns on multilib; see [Gaming](#gaming))
 8. offers the one-time root scripts: firewall, ASUS power profiles,
    maintenance, boot tuning (off by default -- written for this laptop)
 
@@ -402,6 +405,40 @@ gpumode status  # mode, initramfs size, MODULES line
 In nvidia mode the modules are needed for early KMS; in integrated mode they
 are blacklisted and never load, but mkinitcpio would still pack them plus
 ~109 MB of GSP firmware — a 142 MB versus 48 MB initramfs.
+
+---
+
+## Gaming
+
+Steam with GE-Proton as the default for every Windows game, MangoHud and gamemode
+on through launch options, and the other launchers set to the same defaults.
+
+- **Sharp X11 apps.** `xwayland.force_zero_scaling` (look.lua) lets Steam and Proton
+  games render at the screen's real resolution instead of being upscaled from 1/1.25.
+  They scale themselves from `Xft.dpi`, which `scripts/xwayland-dpi.sh` sets at
+  login (96 x the largest monitor scale). Steam ignores `STEAM_FORCE_DESKTOPUI_SCALING`
+  and `-forcedesktopscaling`; it only follows `Xft.dpi`.
+- **GE-Proton.** Downloaded with ProtonPlus into
+  `~/.local/share/Steam/compatibilitytools.d`, chosen in Steam under Settings >
+  Compatibility. After a new GE release: download it in ProtonPlus, pick it there,
+  and change Heroic's default (Settings > Wine) too.
+- **Launch options.** Per game, in Properties: `mangohud gamemoderun %command%`, with
+  `PROTON_ENABLE_NVAPI=1` in front for DLSS games.
+- **gamemode and MangoHud.** See the `gamemode` and `mangohud` rows above. Check
+  with `gamemoded -t`; while a game runs, `gamemoded -s` says "active".
+- **Steam's look.** Millennium (AUR `millennium`, hooks in through a `libXtst.so.6`
+  link in Steam's folder) with the Simply Dark theme cloned into
+  `~/.local/share/Steam/millennium/themes/simply-dark` and set as `activeTheme` in
+  `~/.config/millennium/config.json`. The `millennium` package here links
+  `quick.css`, which swaps Simply Dark's colour variables for the palette. The
+  store pages are Valve's website and keep their own colours.
+- **Other launchers.** Heroic (`~/.config/heroic/config.json`) uses Steam's GE-Proton,
+  MangoHud, gamemode and DLSS, and installs into `~/Games/Heroic`. Lutris
+  (`~/.local/share/lutris/system.yml`) installs into `~/Games` with gamemode and
+  MangoHud. BoilR adds both libraries to Steam as shortcuts, and SGDBoop sets their
+  artwork from SteamGridDB. SteamTinkerLaunch is registered as a compatibility tool
+  for per-game tweaks. These settings live outside the repo because the apps
+  rewrite their files.
 
 ---
 

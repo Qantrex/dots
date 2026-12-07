@@ -59,4 +59,5 @@ PKG_LAPTOP=(tlp acpi)
 PKG_ASUS=(asusctl)                              # powerprofile.sh / the shell's Power tile
 
 # Optional, needs the multilib repo -- see setup_gaming() in lib.sh.
-PKG_GAMING=(steam prismlauncher)
+PKG_GAMING=(steam prismlauncher gamemode lib32-gamemode mangohud lib32-mangohud goverlay protonplus protontricks
+  steamtinkerlaunch heroic-games-launcher-bin lutris boilr sgdboop-bin millennium)
