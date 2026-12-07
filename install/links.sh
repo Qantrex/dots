@@ -38,6 +38,7 @@ LINKS=(
   ".local/bin/ssh-unlock|bin"
   ".local/bin/rbw-pinentry|bin"
   ".local/bin/inbox|bin"
+  ".local/bin/peer|bin"
   ".local/bin/context|bin"
   ".local/bin/desk|bin"
   ".local/bin/journal|bin"

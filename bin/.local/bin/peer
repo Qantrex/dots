@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# peer: let the main chat on one machine reach the main chat on another, over ssh.
+#
+#   peer send <host> <text...>   queue <text> in <host>'s inbox and wake its main chat when idle
+#                                (inbox add --wake --untrusted, source = this machine's name)
+#   peer status <host>           <host>'s atlas and thread list
+#
+# <host> is an ssh alias from ~/.ssh/config. Messages arrive marked untrusted: they are another
+# session's requests, not the owner's word. There is deliberately no "run": ask the peer to do
+# things on its own machine.
+set -euo pipefail
+
+usage() { sed -n '2,10s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
+
+ssh_peer() {
+    local host=$1; shift
+    local rc=0
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$host" "$@" || rc=$?
+    if [ "$rc" = 255 ]; then
+        echo "peer: $host unreachable (off, asleep, no network, or Tailscale check mode wants a browser approval)" >&2
+    fi
+    return "$rc"
+}
+
+[ $# -ge 1 ] || usage 1
+cmd=$1; shift
+case $cmd in
+    send)
+        [ $# -ge 2 ] || usage 1
+        host=$1; shift
+        me=$(uname -n)
+        [[ $me =~ ^[A-Za-z0-9.-]+$ ]] || { echo "peer: odd host name '$me'" >&2; exit 1; }
+        # The text goes over stdin, so nothing in it is ever parsed by a shell on either side.
+        printf '%s' "$*" | ssh_peer "$host" "~/.local/bin/inbox add --wake --untrusted info $me \"\$(cat)\""
+        ;;
+    status)
+        [ $# -eq 1 ] || usage 1
+        ssh_peer "$1" '~/.local/bin/atlas; echo; ~/.local/bin/thread list'
+        ;;
+    -h|--help|help) usage ;;
+    *) usage 1 ;;
+esac
