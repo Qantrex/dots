@@ -755,6 +755,24 @@ class PlanTotalTest(unittest.TestCase):
         first = e.run("status").stdout.splitlines()[0]
         self.assertTrue(first.startswith("3 of 4 plan steps landed"), first)
 
+    def test_now_follows_the_count_reaches_the_bar_cache_and_goes_once_its_step_landed(self):
+        e = self.e
+        e.run("step", "1", "2")
+        r = e.run("now", "step 3: files done, recovery test runs, review 1 of 2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"^2 of 4 plan steps landed; now \(\w+ \d\d:\d\d\): step 3: files done, recovery "
+                                   r"test runs, review 1 of 2; in work: none")
+        self.assertIn("; now (", e.run("status").stdout.splitlines()[0])
+        bar = json.load(open(os.path.join(e.dir, "state", "agentic", "leads.json")))["demo"]
+        self.assertEqual((bar["landed"], bar["total"], bar["now"]),
+                         (2, 4, "step 3: files done, recovery test runs, review 1 of 2"))
+        e.run("step", "3a", "3b")                                   # step 3 landed: its words are history
+        self.assertNotIn("now (", self.total()["line"])
+        bar = json.load(open(os.path.join(e.dir, "state", "agentic", "leads.json")))["demo"]
+        self.assertEqual((bar["landed"], bar["now"]), (3, ""))
+        e.run("now", "--clear")
+        self.assertNotEqual(e.run("now").returncode, 0)
+
     def test_steps_by_hand_and_taken_back(self):
         e = self.e
         r = e.run("step", "1", "3a", "3b")

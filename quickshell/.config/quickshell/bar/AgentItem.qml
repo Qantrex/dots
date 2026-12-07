@@ -31,6 +31,7 @@ BarItem {
         const parts = [];
         if (needs.length > 0) parts.push("Needs you: " + needs.map(n => n.name).join(", "));
         if (ClaudeThreads.tooltip !== "") parts.push("Threads\n" + ClaudeThreads.tooltip);
+        if (ClaudeLeads.tooltip !== "") parts.push("Projects\n" + ClaudeLeads.tooltip);
         if (ClaudeUsage.high) parts.push("Usage\n" + ClaudeUsage.tooltip);
         parts.push("Click: show it in my terminal · middle: its own terminal · right: dismiss waiting");
         return parts.join("\n\n");

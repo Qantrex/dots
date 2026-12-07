@@ -40,6 +40,12 @@ Only the lead pushes to the shared remote; a pre-push hook refuses every push th
                                              every project whose file, landings or steps changed in the last
                                              day (`thread progress --brief`). Also the first line of
                                              `lead status`, and in every landing line
+  lead now "<text>" | --clear                where the step in work stands, in the lead's words ("step 14: round
+                                             2 fixed, soak ends Wed 22:06, push gate 2 of 5"): it follows the
+                                             count in `lead total` and shows in the Claude status line of
+                                             sessions that are no thread (the main chat), from leads.json in
+                                             $XDG_STATE_HOME/agentic. Dropped once the step it starts with
+                                             ("step 14") has landed
   lead ready <branch> [--on <ref>] --note "<line>" [--rewrite]
                                              sign-off of a pull request branch (the lead, or by hand)
   lead ready --publish --note "<line>"       sign-off of the line itself, pushed under publish_as
@@ -729,6 +735,53 @@ def record_steps(p, ids, what, sign="+"):
         f.write(f"{now()} {sign} {','.join(ids)} {what} by {me() or os.environ.get('USER', 'hand')}\n")
 
 
+# The step in work, in the lead's words (consult 2026-12-07, finding 3: "13 of 14" stood for three days while
+# step 14 ran, and the owner asked for progress about six times a day). plan_total puts it after the count and
+# keeps leads.json current for the status line, which must not run git or the plan parser itself.
+LEADS_BAR = os.path.join(STATE, "agentic", "leads.json")
+
+
+def read_now(p):
+    try:
+        n = json.load(open(os.path.join(p.dir, "now.json")))
+        return n if (n.get("text") or "").strip() else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def write_bar(p, t):
+    try:
+        os.makedirs(os.path.dirname(LEADS_BAR), exist_ok=True)
+        try:
+            bar = json.load(open(LEADS_BAR))
+        except (OSError, ValueError):
+            bar = {}
+        bar[p.name] = {"landed": len(t["landed"]), "total": t["total"], "now": t.get("now") or "",
+                       "now_at": t.get("now_at") or 0, "at": int(time.time())}
+        tmp = f"{LEADS_BAR}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(bar, f)
+        os.replace(tmp, LEADS_BAR)
+    except (OSError, TypeError, KeyError):
+        pass
+
+
+def cmd_now(args):
+    p = need_project()
+    f = os.path.join(p.dir, "now.json")
+    if args == ["--clear"]:
+        if os.path.exists(f):
+            os.remove(f)
+    elif args and not args[0].startswith("-"):
+        with open(f + ".tmp", "w") as fh:
+            json.dump({"text": " ".join(" ".join(args).split()), "at": int(time.time()), "by": me() or ""}, fh)
+        os.replace(f + ".tmp", f)
+    else:
+        die('lead now "<where the step in work stands>" | --clear')
+    print(plan_total(p)["line"])
+    return 0
+
+
 def plan_total(p, states=None):
     """{"line", "landed", "total", "parts", "in_work", "next", "error"}. states: {branch: state} when known
     (lead status has them), else read from git."""
@@ -761,13 +814,22 @@ def plan_total(p, states=None):
     todo = [i for i, _ in plan["steps"] if i not in done]
     count = f"{len(done)} of {len(plan['steps'])} plan steps landed" if rec else \
         f"{len(plan['steps'])} plan steps, none recorded as landed yet (lead step <ids> for those that did)"
+    n = read_now(p)
+    m = re.match(r"\s*step\s+([0-9]+[a-z]?)\b", (n or {}).get("text", ""), re.I)
+    if n and m and m.group(1) in done:              # that step landed: the words are history
+        n = None
+    if n:                                           # its own commas: a semicolon after it, not another comma
+        count += f"; now ({datetime.fromtimestamp(n.get('at') or 0):%a %H:%M}): {n['text'].rstrip('.;, ')};"
     text = (count
             + (f", parts: {'; '.join(partial)}" if partial else "")
-            + f", in work: {'; '.join(in_work) if in_work else 'none'}"
+            + f"{' ' if n else ', '}in work: {'; '.join(in_work) if in_work else 'none'}"
             + f", next landing: {nxt or 'none in work'}"
             + (f"; open: {', '.join(todo[:8])}{' ...' if len(todo) > 8 else ''}" if todo and rec else ""))
-    return {"line": text, "landed": done, "total": len(plan["steps"]), "parts": partial, "in_work": in_work,
-            "next": nxt, "open": [(i, names[i]) for i in todo], "error": None}
+    t = {"line": text, "landed": done, "total": len(plan["steps"]), "parts": partial, "in_work": in_work,
+         "next": nxt, "open": [(i, names[i]) for i in todo], "error": None,
+         "now": n["text"] if n else "", "now_at": (n or {}).get("at") or 0}
+    write_bar(p, t)
+    return t
 
 
 def cmd_step(args):
@@ -1447,7 +1509,7 @@ def cmd_stopped(args):
 
 COMMANDS = {"start": cmd_start, "init": cmd_init, "project": cmd_project, "status": cmd_status, "check": cmd_check,
             "land": cmd_land, "ready": cmd_ready, "gate": cmd_gate, "pre-push": cmd_pre_push,
-            "stopped": cmd_stopped, "step": cmd_step, "total": cmd_total}
+            "stopped": cmd_stopped, "step": cmd_step, "total": cmd_total, "now": cmd_now}
 
 
 def main(argv):
