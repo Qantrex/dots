@@ -283,7 +283,11 @@ class WatchBase(unittest.TestCase):
         self.wins = os.path.join(self.e.dir, "windows")
         stubs = {
             # capture-pane -p -t %<n>: the screen file of pane n if the test wrote one, else a still screen
-            os.path.join(self.bin, "tmux"): f'[ "$1" = list-windows ] && cat {self.wins}\n'
+            # list-windows with #{@asking} (the gold tabs): the windows.asking file; set-option is logged
+            os.path.join(self.bin, "tmux"): f'case "$*" in *@asking*) [ "$1" = list-windows ] && '
+                                            f'cat {self.wins}.asking 2>/dev/null; [ "$1" = set-option ] && '
+                                            f'echo "$*" >> {self.wins}.set; exit 0;; esac\n'
+                                            f'[ "$1" = list-windows ] && cat {self.wins}\n'
                                             f'[ "$1" = capture-pane ] && screen={self.e.dir}/screen-"${{4#%}}" && '
                                             'if [ -f "$screen" ]; then cat "$screen"; else echo "nothing happens"; fi\n'
                                             'exit 0',
@@ -1045,8 +1049,12 @@ class AskInWindowTest(WatchBase):
         os.makedirs(asking)
         for n in ("demo", "gone"):
             open(os.path.join(asking, n), "w").close()
+        with open(self.wins + ".asking", "w") as f:                    # gold tabs: demo asks, old's mark is gone
+            f.write("demo\t%1\t1\nold\t%2\t1\nplain\t%3\t\n")
         self.e.run("watch")
         self.assertEqual(sorted(os.listdir(asking)), ["demo"])          # young, and the owner is here
+        with open(self.wins + ".set") as f:
+            self.assertEqual(f.read().splitlines(), ["set-option -wu -t %2 @asking"])
         r = subprocess.run([sys.executable, THREAD, "handover"], capture_output=True, text=True, env=self.e.env)
         self.assertNotEqual(r.returncode, 0)
 

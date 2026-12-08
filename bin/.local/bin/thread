@@ -2332,6 +2332,7 @@ def handover(name, why):
     pane = target(name)
     if not pane:
         return False
+    sh(["tmux", "set-option", "-wu", "-t", pane, "@asking"])
     if not empty_prompt(pane):
         subprocess.run(["tmux", "send-keys", "-t", pane, "Escape"])
         end = time.time() + 8
@@ -2359,7 +2360,13 @@ def cmd_handover(args):
 
 def asking_check(now, wins):
     """`thread watch`: hand over the dialogs left open in thread windows once the owner is away; forget markers
-    of threads that no longer run."""
+    of threads that no longer run, and the gold tab (@asking) of a window whose mark is gone."""
+    for line in sh(["tmux", "list-windows", "-t", "=" + SESSION, "-F",
+                    "#{window_name}\t#{pane_id}\t#{@asking}"]).splitlines():
+        n, _, rest = line.partition("\t")
+        pane, _, on = rest.partition("\t")
+        if on and not os.path.exists(os.path.join(ASKING, n)):
+            sh(["tmux", "set-option", "-wu", "-t", pane, "@asking"])
     for f in glob.glob(os.path.join(ASKING, "*")):
         name = os.path.basename(f)
         if name not in wins:
