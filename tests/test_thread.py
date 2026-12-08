@@ -1013,6 +1013,44 @@ ROUND = {"questions": [
                                                               {"label": "High", "description": "h"}]}]}
 
 
+class AskInWindowTest(WatchBase):
+    """Threads ask in their own window; `thread owner-away` says when the owner can't see it, and `thread watch`
+    forgets the marker of a thread that no longer runs (owner, 2026-12-08)."""
+
+    def away(self, **env):
+        r = subprocess.run([sys.executable, THREAD, "owner-away"], capture_output=True, text=True,
+                           env={**self.e.env, "THREAD_QS_LOCK": "^demo-qs-lock$", **env})
+        return r.returncode, r.stdout.strip()
+
+    def test_owner_away_from_a_lock_screen_or_night_mode(self):
+        env = {"THREAD_LOCK_PROCS": "demo-lock-none"}
+        self.assertEqual(self.away(**env), (1, ""))
+        lock = os.path.join(self.e.dir, "demo-lock")
+        shutil.copy(shutil.which("sleep"), lock)
+        p = subprocess.Popen([lock, "30"])
+        try:
+            self.assertEqual(self.away(THREAD_LOCK_PROCS="demo-lock"), (0, "the screen is locked"))
+        finally:
+            p.kill()
+            p.wait()
+        night = os.path.join(self.e.dir, "state", "night")
+        os.makedirs(night, exist_ok=True)
+        with open(os.path.join(night, "state.json"), "w") as f:
+            json.dump({"until_text": "07:00"}, f)
+        self.assertEqual(self.away(**env), (0, "night mode is on"))
+
+    def test_the_brief_says_ask_here_and_watch_drops_a_marker_without_a_thread(self):
+        self.threads([("demo", "1/3 working", "busy")])
+        asking = os.path.join(self.e.dir, "state", "agentic", "asking")
+        os.makedirs(asking)
+        for n in ("demo", "gone"):
+            open(os.path.join(asking, n), "w").close()
+        self.e.run("watch")
+        self.assertEqual(sorted(os.listdir(asking)), ["demo"])          # young, and the owner is here
+        r = subprocess.run([sys.executable, THREAD, "handover"], capture_output=True, text=True, env=self.e.env)
+        self.assertNotEqual(r.returncode, 0)
+
+
 class AskTest(unittest.TestCase):
     """`thread ask` tells the main chat itself, so a thread that keeps working after asking is heard."""
 
@@ -1475,7 +1513,7 @@ class ProjectTest(ProfileTest):
         self.e.run("start", "demo-ui", self.repo, "haiku", "--", "build the menu")
         brief = self.launched("demo-ui")[0]
         self.assertTrue(brief.startswith("build the menu"))
-        self.assertTrue(brief.endswith("The owner's decisions still go through `thread ask`."), brief[-200:])
+        self.assertTrue(brief.endswith("(AskUserQuestion in your window, `thread ask` while they are away)."), brief[-200:])
         self.assertIn("run by the lead thread 'demo-lead'", brief)
         self.assertIn("SendMessage to its thread name", brief)
         self.assertIn("Where the lead's brief or the project file's Decisions say otherwise", brief)
