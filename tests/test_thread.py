@@ -2189,6 +2189,85 @@ class BudgetTest(WatchBase):
         self.assertIn("Budget cap: stop at 20 % of the week", self.e.run("progress"))
         self.assertTrue(self.e.run("budget", "--line").startswith("cap: stop at 20 %"))
 
+    def test_a_resume_cap_pauses_threads_and_the_watch_continues_them_after_the_reset(self):
+        """`--resume`: past the cap each thread pauses at its next step; after the meter's reset the watch types
+        one message into each paused thread, nobody else, and only while the cap holds and no other cap is passed."""
+        self.threads([("a", "1/4 working", "idle"), ("b", "1/4 working", "idle"), ("c", "1/4 working", "idle")])
+        for i in range(3):
+            with open(os.path.join(self.e.dir, f"screen-{i}"), "w") as f:
+                f.write("done\n❯ \n")
+        tmux = os.path.join(self.bin, "tmux")
+        sent = os.path.join(self.e.dir, "sent")
+        body = open(tmux).read().replace("#!/bin/sh\n", f'#!/bin/sh\n[ "$1" = send-keys ] && echo "$*" >> {sent}\n'
+                                         'for last; do :; done\n', 1).replace('"${4#%}"', '"${last#%}"')  # also -e
+        open(tmux, "w").write(body)
+        told = os.path.join(self.e.dir, "state", "agentic", "budget-told.json")
+
+        def typed():
+            try:
+                return [l.split()[2] for l in open(sent) if "budget pause is over" in l]
+            except OSError:
+                return []
+
+        def reset_passed():                       # the reset each pause saw is over now
+            t = json.load(open(told))
+            for c in t["caps"].values():
+                c["paused"] = {n: time.time() - 1 for n in c.get("paused", {})}
+            json.dump(t, open(told, "w"))
+
+        end = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d 23:00")
+        for bad in (["--until", "reset"], ["--until", end, "spend"]):
+            args = ["budget", "spend" if "spend" in bad else "stop", "60", "5h", "--resume"] + bad[:2]
+            r = subprocess.run([sys.executable, THREAD, *args], capture_output=True, text=True, env=self.e.env)
+            self.assertNotEqual(r.returncode, 0, args)
+        self.meter(13, five=50)
+        out = self.e.run("budget", "stop", "60", "5h", "--until", end, "--resume", "--note", "pause at 60, go on at 0")
+        self.assertIn("pause at 60 % of the 5-hour window and resume at its reset", out)
+        self.assertTrue(self.cap("5h")["resume"])
+        self.assertNotIn("Budget", self.step("a"))
+        self.meter(13, five=61)
+        self.assertIn("Budget pause: the owner's cap is passed", self.step("a"))
+        self.assertIn("continues you with one message after the reset", self.step("b"))
+        self.assertNotIn("Budget", self.step("a", "3/4"))
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertIn("leave them paused until then", self.inbox()[0])
+        self.e.run("watch")
+        self.assertEqual(typed(), [])                                      # its reset is still ahead
+        self.meter(13, five=3, five_reset=18000)                           # the new window, first points in
+        self.e.run("watch")
+        self.assertEqual(typed(), [])                                      # the pause saw a later reset
+        reset_passed()
+        self.e.run("watch")
+        self.assertEqual(sorted(typed()), ["%0", "%1"])                    # a and b, never c
+        self.assertIn("continued a, b with one message each", self.inbox()[-1])
+        self.e.run("watch")
+        self.assertEqual(len(typed()), 2)                                  # once only
+        self.meter(13, five=65)                                            # a second crossing: again
+        self.assertIn("Budget pause", self.step("a"))
+        reset_passed()
+        self.meter(13, five=1)
+        self.e.run("watch")
+        self.assertEqual(typed()[2:], ["%0"])
+        self.e.run("budget", "stop", "20")                                 # another cap passed holds it
+        self.meter(25, five=70)
+        self.assertIn("Budget pause", self.step("a"))
+        reset_passed()
+        self.meter(25, five=2)
+        self.e.run("watch")
+        self.assertEqual(len(typed()), 3)
+        self.e.run("budget", "off", "week")
+        self.e.run("watch")
+        self.assertEqual(typed()[3:], ["%0"])
+        self.meter(13, five=80)                                            # a cap whose time is over: nothing
+        self.assertIn("Budget pause", self.step("b"))
+        reset_passed()
+        b = self.cap("5h")
+        b["until"] = time.time() - 1
+        json.dump({"caps": [b]}, open(self.file, "w"))
+        self.meter(13, five=1)
+        self.e.run("watch")
+        self.assertEqual(len(typed()), 4)
+
 
 def turn_end(sec, uid, ms=60000):
     return {"type": "system", "subtype": "turn_duration", "durationMs": ms, "timestamp": iso(sec), "uuid": uid}

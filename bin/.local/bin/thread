@@ -110,6 +110,9 @@
                                              the main chat hears once when 3 points or more are left in the
                                              last hour (at most the last quarter) before the deadline.
                                              `thread progress` and the status line show it; --line, --json.
+                                             `stop ... --resume` pauses instead: past the cap each thread ends
+                                             its turn at its next step, and `thread watch` continues each with
+                                             one message once the meter has reset, until the cap ends.
                                              A project's share is `lead`'s budget:, separate
   thread step [<name>] <done>/<total> [next] a thread records how far it is (inside a thread the name comes
                                              from $AGENTIC_THREAD), e.g. `thread step 4/7 parser tests`;
@@ -1517,13 +1520,17 @@ METERS = {"week": "the week", "5h": "the 5-hour window"}
 ROOM_MIN = 3            # points left under a spend target that are worth telling the main chat
 ROOM_BEFORE = 3600      # told at most this long before the deadline, and only in the last quarter of the span
 BUDGET_USAGE = ('thread budget                                      the budget and the meters\n'
-                'thread budget stop <X|+X> [5h] [--until <when>] [--note "<owner\'s words>"]\n'
+                'thread budget stop <X|+X> [5h] [--until <when>] [--resume] [--note "<owner\'s words>"]\n'
                 'thread budget spend <X|+X> [5h] --until <when> [--note "<owner\'s words>"]\n'
                 'thread budget off [week|5h]                        all of them, or the one on that meter\n'
                 '  X: % of the weekly meter (5h: of the 5-hour one); +X: X points above the reading now.\n'
                 '  when: HH:MM (the next one), YYYY-MM-DD [HH:MM], midnight, or reset (the meter\'s reset).\n'
                 '  A cap ends at midnight unless --until says otherwise. One per meter: a new one on the same meter\n'
-                '  replaces it, one on the other meter is added.')
+                '  replaces it, one on the other meter is added.\n'
+                '  --resume (a cap): threads pause at their next step once it is passed, and `thread watch` continues\n'
+                '  each with one message after the meter\'s reset, until the cap ends (so not --until reset).')
+RESUME_TEXT = ("The usage window has reset, so the budget pause is over. Continue where you stopped: read your state "
+               "file and go on with the next step.")
 
 
 def meter(now=None):
@@ -1741,7 +1748,9 @@ def when_text(ts, now):
 def budget_line(b, m, now=None):
     """One line: what the budget is and how close the meter is."""
     now = now or time.time()
-    what = (f"cap: stop at {b['percent']:g} % of {METERS[b['meter']]} until {when_text(b['until'], now)}"
+    what = (f"cap: pause at {b['percent']:g} % of {METERS[b['meter']]} and resume at its reset, until "
+            f"{when_text(b['until'], now)}" if b.get("resume") else
+            f"cap: stop at {b['percent']:g} % of {METERS[b['meter']]} until {when_text(b['until'], now)}"
             if b["kind"] == "stop" else
             f"spend: up to {b['percent']:g} % of {METERS[b['meter']]} by {when_text(b['until'], now)}")
     if m:
@@ -1761,9 +1770,9 @@ def budgets_line(bs, m, now=None):
     return " | ".join(budget_line(b, m, now) for b in bs)
 
 
-def budget_tell(text):
-    """One [needs] line that wakes the main chat. True when the inbox took it."""
-    cmd = [os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "needs", "budget", text[:300]]
+def budget_tell(text, level="needs"):
+    """One [needs] line (or another level) that wakes the main chat. True when the inbox took it."""
+    cmd = [os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", level, "budget", text[:300]]
     try:
         return os.access(cmd[0], os.X_OK) and subprocess.run(
             cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=20).returncode == 0
@@ -1807,10 +1816,23 @@ def budget_check(name="", now=None):
                             and left <= min(ROOM_BEFORE, (b["until"] - b["set"]) / 4):
                         t["room"] = budget_tell(f"room left under the spend target: {line}")
                     continue
+                back = datetime.fromtimestamp(m[b["meter"] + "_at"]).strftime("%H:%M")
                 if not t.get("main"):
-                    t["main"] = budget_tell(("cap passed" if b["kind"] == "stop" else "spend target reached")
-                                            + f": {line}. Threads are warned at their next `thread step`.")
-                if name and name not in t["threads"]:
+                    t["main"] = budget_tell(
+                        f"cap passed, threads pause at their next `thread step` and `thread watch` continues each "
+                        f"after the reset at {back}; leave them paused until then: {line}"
+                        if b.get("resume") else
+                        ("cap passed" if b["kind"] == "stop" else "spend target reached")
+                        + f": {line}. Threads are warned at their next `thread step`.")
+                if name and name not in t["threads"] and b.get("resume"):
+                    t["threads"].append(name)
+                    t.setdefault("paused", {})[name] = m[b["meter"] + "_at"]
+                    warns.append(f"Budget pause: the owner's cap is passed ({line}). Finish or park this step now, "
+                                 f"write where you are and what comes next into your state file, start nothing new "
+                                 f"(no background work), and end your turn with a one-line summary that says the "
+                                 f"budget paused you. `thread watch` continues you with one message after the "
+                                 f"reset at {back}.")
+                elif name and name not in t["threads"]:
                     t["threads"].append(name)
                     warns.append(f"Budget: {'the owner' + chr(39) + 's cap' if b['kind'] == 'stop' else 'the spend target'}"
                                  f" is passed ({line}). Finish or park this step, update your state file, and stop "
@@ -1822,6 +1844,78 @@ def budget_check(name="", now=None):
         return "\n".join(warns) or None
     except Exception:
         return None
+
+
+def told_update(fn):
+    """Change budget-told.json under its lock: fn(told) changes it in place and returns what to hand back."""
+    import fcntl
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(BUDGET_TOLD + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            told = json.load(open(BUDGET_TOLD, encoding="utf-8"))
+        except (OSError, ValueError):
+            told = {}
+        told.setdefault("caps", {})
+        out = fn(told)
+        tmp = f"{BUDGET_TOLD}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(told, f)
+        os.replace(tmp, BUDGET_TOLD)
+    return out
+
+
+def budget_resume(ag, wins, now=None):
+    """At `thread watch`: under a --resume cap, each thread its pause reached is continued with one message once
+    the meter's reset time it saw has passed (not on a reading of 0: the status line may already have written the
+    new window's first points), while the cap is in force and no other cap is passed. Only the paused names, never
+    other threads. Sent outside the lock, since typing takes seconds and every `thread step` waits on it; a
+    thread with a dialog open or no room yet is tried again at the next watch. Never fails the watch."""
+    try:
+        now = now or time.time()
+        bs, m = load_budgets(now), meter(now)
+        caps = {b["id"]: b for b in bs if b.get("resume") and b.get("id")}
+        if not caps or not m or any(b["kind"] == "stop" and m[b["meter"]] >= b["percent"] for b in bs):
+            return
+
+        def take(told):
+            due = []
+            for cid in caps:
+                paused = (told["caps"].get(cid) or {}).get("paused") or {}
+                for n, at in list(paused.items()):
+                    if now >= at:
+                        due.append((cid, n, at))
+                        del paused[n]
+            return due
+        due = told_update(take)
+        resumed, again, lost = [], [], []
+        for cid, n, at in due:
+            fm = read(n)[0]
+            prog = re.match(r"(\d+)/(\d+)", (fm or {}).get("progress", ""))
+            if fm is None or fm.get("origin") == "bare" or (prog and prog.group(1) == prog.group(2)) \
+                    or live_state(fm, ag, wins) == "working":
+                continue                       # gone, a bare run, finished, or already working again
+            r = subprocess.run([sys.executable, os.path.realpath(__file__), "resume", n, "--", RESUME_TEXT],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            if r.returncode == 0:
+                resumed.append(n)
+            elif r.returncode == 4:            # typed but not sent: pressing more keys there is not safe
+                lost.append(n)
+            else:
+                again.append((cid, n, at))
+        if again:
+            told_update(lambda told: [told["caps"].setdefault(cid, {}).setdefault("paused", {}).__setitem__(n, at)
+                                      for cid, n, at in again])
+        if resumed or lost:
+            budget_tell(("the usage window reset: " + (f"continued {', '.join(resumed)} with one message each"
+                                                        if resumed else "")
+                         + ("; " if resumed and lost else "")
+                         + (f"the message to {', '.join(lost)} is typed but not sent (look at it)" if lost else "")),
+                        "needs" if lost else "info")
+        for n in resumed:
+            _budget_log({"event": "resumed", "thread": n})
+    except Exception:
+        return
 
 
 def mark_told(cap_id):
@@ -1872,10 +1966,14 @@ def cmd_budget(args):
         _budget_log({"event": "off", **({"meter": rest[0]} if rest else {})})
         print("\n".join(["Budget " + budget_line(c, m, now) for c in keep]) if keep else "No budget any more.")
         return
-    note, until, which, pct = "", None, "week", None
+    note, until, which, pct, resume = "", None, "week", None, False
     i = 0
     while i < len(rest):
         a = rest[i]
+        if a == "--resume":
+            resume = True
+            i += 1
+            continue
         if a in ("--note", "--until") and i + 1 < len(rest):
             if a == "--note":
                 note = " ".join(rest[i + 1].split())[:200]
@@ -1890,8 +1988,11 @@ def cmd_budget(args):
         else:
             sys.exit(BUDGET_USAGE)
         i += 1
-    if kind not in ("stop", "spend") or pct is None or (kind == "spend" and not until):
+    if kind not in ("stop", "spend") or pct is None or (kind == "spend" and not until) or (resume and kind != "stop"):
         sys.exit(BUDGET_USAGE)
+    if resume and until and until.strip().lower() == "reset":
+        sys.exit("--resume continues the threads after the reset, so the cap has to last past it: give --until a "
+                 "time or a date (e.g. --until \"2026-12-10 23:00\"), not reset.")
     if pct.startswith("+"):
         if not m:
             sys.exit("+X needs a meter reading, and usage.log has none.")
@@ -1904,6 +2005,8 @@ def cmd_budget(args):
          "id": uuid.uuid4().hex[:8]}
     if note:
         b["note"] = note
+    if resume:
+        b["resume"] = True
     others = [c for c in load_budgets(now) if c["meter"] != which]
     write_caps(others + [b])
     _budget_log(dict(b, event="set"))
@@ -1912,7 +2015,10 @@ def cmd_budget(args):
         mark_told(b["id"])
     print("".join("Budget " + budget_line(c, m, now) + " (stays)\n" for c in others)
           + "Budget " + budget_line(b, m, now)
-          + (". Already passed: each thread is warned at its next step." if passed else
+          + (". Already passed: each thread pauses at its next step and is continued after the reset." if passed and resume
+             else ". Already passed: each thread is warned at its next step." if passed else
+             ". Once it is passed, threads pause at their next step and `thread watch` continues each with one "
+             "message after the reset; you get one inbox line." if resume else
              ". Threads are warned at their next step once it is passed; you get one inbox line." if kind == "stop"
              else ". You get one inbox line if room is left near the deadline, and threads are warned if it is "
                   "reached."))
@@ -3985,6 +4091,7 @@ def cmd_watch(args):
     settle(ag, wins, now)
     track_bare(ag, wins, now)
     budget_check(now=now)       # a cap passed while no thread steps, or room left near a spend deadline
+    budget_resume(ag, wins, now)  # threads a --resume cap paused, once its meter has reset
     session_check(now)          # the session's end is 15 min away
     inbox_retry(now)
     asking_check(now, wins)     # a dialog open in a thread window while the owner is away
