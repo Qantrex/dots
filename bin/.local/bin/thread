@@ -69,8 +69,9 @@
                                              files starting with _ (the template) and README.md are skipped
   thread show <name>                         the state file (goal, now, next, decisions, where, open)
   thread stop <name> | --all                 end the session (/exit); state and transcript stay
-  thread resume <name> | --open              reopen a thread where it was (claude --resume); --open: all
-                                             that a shutdown or crash left open (what `cr` did)
+  thread resume <name> [[--] brief] | --open reopen a thread where it was (claude --resume), with the brief as
+                                             its first message (a running thread gets it as `thread send`);
+                                             --open: all that a shutdown or crash left open (what `cr` did)
   thread model <name> <model>                switch the model (only while it's idle)
   thread send [--now] <name|main> <text...>  type a message into a thread or the main chat and send it, as if
                                              typed there (several lines stay several lines, one message).
@@ -1112,13 +1113,22 @@ def cmd_resume(args):
     force = "--force" in args
     args = [a for a in args if a != "--force"]
     if not args:
-        sys.exit("thread resume <name> [--force] | --open")
+        sys.exit("thread resume <name> [--force] [[--] brief] | --open")
     name = slug(args[0])
+    # Everything after the name is the brief, its first message once it is back (2026-12-09: it was dropped
+    # without a word, and resumed threads sat at an empty prompt).
+    rest = args[1:]
+    brief = message(" ".join(rest[1:] if rest[:1] == ["--"] else rest))
     fm, body = read(name)
     if fm is None:
         sys.exit(f"No thread '{name}' (thread list).")
+    if brief and fm.get("origin") == "bare":
+        sys.exit(f"thread resume: '{name}' is a bare run; a brief would change its baseline. Resume it without one.")
     ag, wins = agents(), windows()
     if live_state(fm, ag, wins) not in ("stopped", "left open"):
+        if brief:                                # already back: the brief goes in like `thread send`
+            cmd_send([name, brief])
+            return
         print(f"'{name}' is running: dock show {name}")
         return
     folder = fm.get("folder") or HOME
@@ -1140,7 +1150,7 @@ def cmd_resume(args):
         if p:
             fm["report"], fm["archive"] = p["report"], p["archive"]
             pargs, env = profile_launch(name, p, para)
-            first = first_message(p)             # its start task, again on every resume
+            first = first_message(p, brief)      # its start task, again on every resume, then the brief
             effort = p["effort"]
             extra, aenv = advisor_launch("", hub)
         else:
@@ -1159,13 +1169,15 @@ def cmd_resume(args):
         return
     if para and not fm.get("profile"):
         pargs = ["--append-system-prompt", para]
+    if brief and not first:
+        first = [brief]
     launch(name, folder, first + ["--session-id" if fresh else "--resume", fm["session"], "-n", name,
                           "--model", fm.get("model", "opus"), "--effort", effort, "--autocompact", AUTOCOMPACT]
            + extra + pargs, {**aenv, **env})
     fm["status"] = "running"
     write(name, fm, body)
     log_event(name, "resume", fm)
-    print(f"Thread '{name}' resumed in {folder}: `dock show {name}`.")
+    print(f"Thread '{name}' resumed in {folder}" + (" with the brief" if brief else "") + f": `dock show {name}`.")
 
 
 def screen_turn(pane):

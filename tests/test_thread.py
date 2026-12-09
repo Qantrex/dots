@@ -1410,6 +1410,26 @@ class ProfileTest(unittest.TestCase):
         self.assertNotEqual(self.run_rc("start", "x", self.e.dir, "--effort", "huge").returncode, 0)
         self.assertNotEqual(self.run_rc("start", "x", self.e.dir, "--advisor", "gpt").returncode, 0)
 
+    def test_resume_takes_a_brief_as_its_first_message(self):
+        """2026-12-09: `thread resume <name> "<brief>"` dropped the brief, and the thread sat at an empty prompt."""
+        self.e.run("start", "merger", self.e.dir, "haiku", "--", "merge")
+        self.e.run("stop", "merger")
+        out = self.e.run("resume", "merger", "go on with the second half")
+        self.assertIn("with the brief", out)
+        args = self.launched("merger")
+        self.assertEqual(args[0], "go on with the second half")
+        self.e.run("stop", "merger")
+        self.e.run("resume", "merger", "--", "and", "then", "stop")        # after --, words joined
+        self.assertEqual(self.launched("merger")[0], "and then stop")
+        self.e.run("stop", "merger")
+        self.e.run("resume", "merger")                                    # none: waits at its prompt
+        self.assertTrue(self.launched("merger")[0].startswith("--"))
+        self.profile("stock", f"model: haiku\nfolder: {self.e.dir}\nstart: Take stock.")
+        self.e.run("start", "stock")
+        self.e.run("stop", "stock")
+        self.e.run("resume", "stock", "price the helmet")                 # after the profile's start task
+        self.assertEqual(self.launched("stock")[0], "First: Take stock. Then: price the helmet")
+
     def test_a_state_file_rewritten_without_front_matter_gets_it_back(self):
         """2026-11-26: a profile thread wrote its state file anew without the front matter, and the next
         `thread step` kept only `updated:`; the thread lost its profile, model and silence."""
