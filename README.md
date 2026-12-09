@@ -833,6 +833,7 @@ hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 | `night [--until HH:MM]` / `off` / `status` | laptop overnight mode on AC: ASUS profile Quiet, lock, screen off; ends at the `thread budget` cap's end (else 06:00) or after 20 min with every Claude session idle, then the profile goes back and it suspends, never during a build or a held `heavy.lock`. Unlocking ends it. State and log in `~/.local/state/night/` |
 | `claude-usage report/calibrate/estimate` | Claude usage from the local transcripts, priced at API rates |
 | `run-logged <cmd>` | run a command as usual and keep a clean log for Claude to read |
+| `attention` | a short sound when Claude needs you (a question, a needs line, a waiting prompt); quiet at night, toggled in the control center or with `attention toggle`, per machine |
 | `ssh-unlock` | load the keys from `~/.ssh/config` into the agent (also at login): passphrases from the login keyring, else a window that offers to save them; `--save` / `--forget` manage the saved ones |
 | `rbw-pinentry` | rbw's pinentry: answers the database unlock from the login keyring, everything else goes to the normal pinentry; `--save` / `--forget` |
 

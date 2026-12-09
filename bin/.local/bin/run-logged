@@ -24,8 +24,26 @@ raw="$log.raw"
 start=$(date '+%F %T')
 status=130
 
+# A prompt that waits for the owner (a sudo password, [y/N]): the output stops on an unfinished line that asks
+# something. One short sound per prompt (~/.local/bin/attention; the bar toggles it, quiet at night).
+watch_prompt() {
+    local size last=-1 still=0 tail_
+    while kill -0 "$1" 2>/dev/null; do
+        sleep 2
+        size=$(stat -c %s "$raw" 2>/dev/null || echo 0)
+        if [[ $size != "$last" ]]; then last=$size; still=0; continue; fi
+        still=$((still + 2))
+        (( still == 4 )) || continue
+        [[ $(tail -c 1 "$raw" | od -An -tx1) == *0a* ]] && continue          # ends with a newline: no prompt
+        tail_=$(tail -c 300 "$raw" | sed -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' -e 's/.*\r//' | tail -n 1)
+        grep -qiE 'password|passphrase|\[y/n\]|\(y/n\)|yes/no|[?:] *$' <<<"$tail_" &&
+            "$HOME/.local/bin/attention" ring "run-logged-$1-$size" >/dev/null 2>&1
+    done
+}
+
 finish() {
     trap - EXIT INT HUP TERM
+    [[ -n ${watcher:-} ]] && kill "$watcher" 2>/dev/null
     {
         printf '== %s\n== started %s, finished %s, exit status %d\n\n' "$cmd" "$start" "$(date '+%F %T')" "$status"
         # Without escape codes, carriage-return redraws and the "Script started" lines.
@@ -41,6 +59,8 @@ trap finish EXIT
 trap 'exit 130' INT HUP TERM
 
 # `script` keeps the command on a real terminal, so it behaves as if run directly.
-script -q -e -c "$(printf '%q ' "$@")" "$raw"
+watch_prompt $$ &
+watcher=$!
+script -q -e -f -c "$(printf '%q ' "$@")" "$raw"
 status=$?
 exit "$status"

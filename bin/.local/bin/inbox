@@ -102,7 +102,18 @@ def add(level, source, text, untrusted=False, key=None, want_wake=False):
             e["key"] = key
         items.append(e)
         save(items)
+    if level in ("needs", "questions"):
+        ring("thread-" + wake_key(e))
     return e
+
+
+def ring(key):
+    """The short sound when Claude needs the owner (~/.local/bin/attention: the bar toggles it, quiet at night,
+    once per wait of a thread)."""
+    try:
+        subprocess.run([os.path.expanduser("~/.local/bin/attention"), "ring", key], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def fmt(e):

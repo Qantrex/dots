@@ -30,7 +30,12 @@ add_key() {
         3< <(printf '%s' "$pass")
 }
 ask() {  # ask TITLE: the passphrase window; empty on cancel
-    zenity --password --title="$1" 2>/dev/null
+    # One short sound, so the owner hears that a window waits (~/.local/bin/attention; the bar toggles it).
+    "$HOME/.local/bin/attention" ring ssh-unlock >/dev/null 2>&1
+    local rc=0
+    zenity --password --title="$1" 2>/dev/null || rc=$?
+    "$HOME/.local/bin/attention" clear ssh-unlock >/dev/null 2>&1
+    return $rc
 }
 save() {  # save KEY: store $pass for KEY in the login keyring
     printf '%s' "$pass" | secret-tool store --label="ssh passphrase ${1/#$HOME/\~}" \

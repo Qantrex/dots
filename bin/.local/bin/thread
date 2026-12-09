@@ -2156,6 +2156,9 @@ def tell_needs(name, fm, text):
             return False
     except (OSError, subprocess.SubprocessError):
         return False
+    bell = os.path.join(HOME, ".local/bin/attention")
+    if silent(fm) and os.access(bell, os.X_OK):  # the inbox rings for a [needs] line; a silent one rings here
+        subprocess.run([bell, "ring", "thread-" + name], capture_output=True)
     os.makedirs(RUN, exist_ok=True)
     with open(told_path(name), "w", encoding="utf-8") as f:
         f.write(text)

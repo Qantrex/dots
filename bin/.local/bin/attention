@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# A short, quiet sound on this machine when Claude needs the owner: a thread asking in its window, a [needs] or
+# [questions] inbox line, the main chat (or any session) waiting on a question, ssh-unlock or a run-logged
+# command waiting for input. The bar's control center toggles it (scripts/attention.sh), per machine.
+#   attention ring <key>      one sound for <key>, unless: the sound is off, night mode is on, <key> rang
+#                             already and was not cleared (no repeats while the same thing waits; a key rings
+#                             again after 2 h), or any sound played in the last 45 s (one event, one sound)
+#   attention clear <key>     the thing behind <key> is answered: the next ring for it sounds again
+#   attention on|off|toggle   switch the sound (default on)
+#   attention get             print on/off
+#   attention status          the bar's JSON
+# State: ~/.local/state/attention/sound (on/off), rung/<key> (what rang when).
+
+set -u
+dir="${XDG_STATE_HOME:-$HOME/.local/state}/attention"
+sound_file="$dir/sound"
+rung="$dir/rung"
+SOUND=${ATTENTION_SOUND:-/usr/share/sounds/freedesktop/stereo/message.oga}
+GAP=45            # seconds: one sound for a burst (a [questions] line, then the main chat's question)
+REPEAT=7200       # seconds: a key that was never cleared rings again after this
+
+current() { [[ $(cat "$sound_file" 2>/dev/null) == off ]] && echo off || echo on; }
+keyfile() { printf '%s/%s' "$rung" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-120)"; }
+age() { echo $(( $(date +%s) - $(stat -c %Y "$1" 2>/dev/null || echo 0) )); }
+refresh_bar() { command -v qs >/dev/null && qs ipc call bar refresh attention >/dev/null 2>&1; return 0; }
+
+night_on() { [[ -e ${XDG_STATE_HOME:-$HOME/.local/state}/night/state.json ]]; }
+
+# The default output of this machine (no device named), so the laptop and the PC both just work. Without the
+# freedesktop sound theme (package sound-theme-freedesktop): libcanberra's event sound, else nothing.
+play() {
+    if [[ ! -r $SOUND ]]; then
+        command -v canberra-gtk-play >/dev/null &&
+            setsid -f canberra-gtk-play -i message </dev/null >/dev/null 2>&1
+        return 0
+    fi
+    if command -v pw-play >/dev/null; then
+        setsid -f pw-play --volume 0.5 "$SOUND" </dev/null >/dev/null 2>&1
+    elif command -v paplay >/dev/null; then
+        setsid -f paplay --volume 32768 "$SOUND" </dev/null >/dev/null 2>&1
+    fi
+}
+
+ring() {
+    local key=${1:?attention ring <key>} k last="$dir/last"
+    [[ $(current) == on ]] || return 0
+    night_on && return 0
+    mkdir -p "$rung"
+    k=$(keyfile "$key")
+    [[ -e $k ]] && (( $(age "$k") < REPEAT )) && return 0
+    touch "$k"
+    [[ -e $last ]] && (( $(age "$last") < GAP )) && return 0
+    touch "$last"
+    play
+}
+
+set_state() {
+    mkdir -p "$dir"
+    echo "$1" > "$sound_file"
+    refresh_bar
+    notify-send -a "Sound" -t 2000 -h "string:x-canonical-private-synchronous:attention" \
+        "Attention sound $1" 2>/dev/null
+    [[ $1 == on ]] && { rm -f "$dir/last"; play; }      # a sample, so the owner hears what it sounds like
+    return 0
+}
+
+case "${1:-status}" in
+    ring)   ring "${2:-}" ;;
+    clear)  [[ -n ${2:-} ]] && rm -f "$(keyfile "$2")" ;;
+    on|off) set_state "$1" ;;
+    toggle) if [[ $(current) == on ]]; then set_state off; else set_state on; fi ;;
+    get)    current ;;
+    status) s=$(current); n=""; night_on && n=" (quiet now: night mode)"
+            printf '{"text":"%s","alt":"%s","class":"%s","tooltip":"%s"}\n' \
+                "$([[ $s == on ]] && printf '󰂞' || printf '󰂛')" "$s" "$s" \
+                "Attention sound: $s$n\n\nClick: toggle" ;;
+    *)      sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

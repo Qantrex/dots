@@ -56,6 +56,18 @@ class InboxTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
+    def test_needs_and_questions_ring_the_attention_sound(self):
+        rung = os.path.join(self.dir, "rung")
+        bell = os.path.join(self.dir, ".local", "bin", "attention")
+        with open(bell, "w") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> {rung}\n')
+        os.chmod(bell, 0o755)
+        self.run_inbox("add", "needs", "thread", "'demo': needs: plug in the board")
+        self.run_inbox("add", "questions", "thread", "'other': 2 questions (A, B), round r1")
+        self.run_inbox("add", "info", "thread", "'demo': done")
+        with open(rung) as f:
+            self.assertEqual(f.read().splitlines(), ["ring thread-demo", "ring thread-other"])
+
     def run_inbox(self, *args):
         r = subprocess.run([sys.executable, INBOX, *args], capture_output=True, text=True, env=self.env)
         if r.returncode not in (0, 1):

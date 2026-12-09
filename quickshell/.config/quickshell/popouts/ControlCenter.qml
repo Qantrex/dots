@@ -184,6 +184,16 @@ Column {
         }
         Tile {
             Layout.fillWidth: true
+            visible: Scripts.attention.enabled
+            readonly property bool on_: Scripts.attention.state !== "off"
+            icon: on_ ? "󰂞" : "󰂛"
+            title: "Claude sound"
+            subtitle: !on_ ? "Off" : (Scripts.attention.tooltip.indexOf("night mode") >= 0 ? "On · quiet at night" : "On")
+            on: on_
+            onToggled: Scripts.run("attention", ["toggle"])
+        }
+        Tile {
+            Layout.fillWidth: true
             icon: "󰅶"
             title: "Caffeine"
             subtitle: Shell.caffeine ? "Stays awake" : "Off"

@@ -69,6 +69,15 @@ Island {
             onRightClicked: Scripts.run("vault", ["lock"])
         }
 
+        // The sound when Claude needs the owner is off.
+        Flag {
+            visible: Scripts.attention.enabled && Scripts.attention.loaded && Scripts.attention.state === "off"
+            icon: "󰂛"
+            tint: Theme.fgMuted
+            tip: "Claude sound is off\nClick: turn it on"
+            onLeftClicked: Scripts.run("attention", ["toggle"])
+        }
+
         Flag {
             visible: Scripts.touchpad.enabled && Scripts.touchpad.state === "off"
             icon: "󰍾"

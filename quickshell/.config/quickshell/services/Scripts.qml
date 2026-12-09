@@ -17,12 +17,15 @@ Singleton {
     readonly property ScriptState touchpad: ScriptState { name: "touchpad"; interval: 0; enabled: Host.isLaptop }
     readonly property ScriptState powerprofile: ScriptState { name: "powerprofile"; interval: 30000; enabled: Host.isLaptop }
     readonly property ScriptState ai: ScriptState { name: "ai"; file: "ai-webui"; interval: 10000; enabled: Host.isLaptop }
+    // The sound when Claude needs the owner (~/.local/bin/attention), on every machine with its own state;
+    // the slow timer catches night mode.
+    readonly property ScriptState attention: ScriptState { name: "attention"; interval: 60000 }
 
-    function byName(n) { return ({ vault, touchpad, powerprofile, ai })[n] ?? null; }
+    function byName(n) { return ({ vault, touchpad, powerprofile, ai, attention })[n] ?? null; }
     function refresh(n) {
         const s = byName(n);
         if (s) s.refresh();
-        else for (const x of [vault, touchpad, powerprofile, ai]) x.refresh();
+        else for (const x of [vault, touchpad, powerprofile, ai, attention]) x.refresh();
     }
     // Runs `<script> <args...>`; the script itself triggers the refresh.
     function run(n, args) {
