@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Obsidian
+Comment=Obsidian (kept running out of sight by vault-sync, so the vault syncs; this brings it here)
+Exec=sh -c "\\$HOME/.local/bin/vault-sync open \\"\\$@\\"" sh %U
+Terminal=false
+Type=Application
+Icon=obsidian
+StartupWMClass=md.obsidian.Obsidian
+MimeType=application/pdf;text/markdown;application/x-obsidian-canvas;application/x-obsidian-base;x-scheme-handler/obsidian;
+Categories=Office;

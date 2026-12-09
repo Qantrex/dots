@@ -44,6 +44,11 @@ hl.on("hyprland.start", function()
 
     -- (`agentic on` above also starts the focus recorder for `journal`, unless agentic is off.)
 
+    -- Obsidian kept running out of sight (virtual screen AGENT), so LiveSync syncs ~/Notes while I don't use
+    -- it: notes that Claude threads write reach the other machine (`vault-sync`; the launcher brings it here).
+    -- After the environment import above, so it starts with WAYLAND_DISPLAY.
+    hl.exec_cmd("systemctl --user start vault-sync.service")
+
     -- Wallpaper: start hyprpaper without a config file, wait for its socket, then
     -- set the last picked wallpaper over IPC. hyprpaper.conf only turns off the
     -- splash text (on by default since hyprpaper 0.8); the old preload/wallpaper

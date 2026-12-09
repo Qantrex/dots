@@ -491,6 +491,11 @@ def school_refresh():
     with open(SCHOOL_CACHE + ".tmp", "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
     os.replace(SCHOOL_CACHE + ".tmp", SCHOOL_CACHE)
+    # Tracker notes are vault notes: only into a vault that is synced, or the other machine's edits conflict
+    # (2026-12-07: 11 conflicts). The next refresh tries again.
+    guard = os.path.expanduser("~/.local/bin/vault-sync")
+    if os.access(guard, os.X_OK) and subprocess.run([guard, "ready"], capture_output=True).returncode != 0:
+        return
     sh([exe, "sync"], timeout=180)
 
 

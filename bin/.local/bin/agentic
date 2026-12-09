@@ -167,6 +167,8 @@ doctor)
     a=$(jq -r '.advisorModel // "unset"' "$st" 2>/dev/null)
     [[ $a == fable ]] || echo "advisorModel in ~/.claude/settings.json is '$a', not fable"
     "$HOME/.local/bin/ssh-unlock" --check >/dev/null 2>&1 || echo "ssh keys not loaded (ssh-unlock opens the passphrase window)"
+    # LiveSync runs only inside Obsidian: notes written while it is closed never reach the other machine.
+    [[ -x $bin/vault-sync ]] && "$bin/vault-sync" check
     for f in "${XDG_DATA_HOME:-$HOME/.local/share}"/agentic/threads/*.md; do
         [[ -e $f ]] || continue
         [[ $(head -1 "$f") == --- ]] || continue        # a note a thread saved here, not a thread

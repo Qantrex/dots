@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Keeps Obsidian running, so LiveSync (which runs only inside Obsidian) syncs ~/Notes also while I'm not using it:
+# notes that Claude threads write reach the other machine. When it isn't running, it starts on the virtual
+# screen AGENT (Hyprland workspace "agent", where it never shows up); the launcher's Obsidian entry brings that
+# window to my workspace. LiveSync's own settings stay as they are.
+#   vault-sync keep          the loop (vault-sync.service, started at login): every 20 s, start Obsidian out of
+#                            sight if it isn't running, and note that it ran
+#   vault-sync open [<uri>]  open Obsidian for me (the launcher's entry): its window comes from the virtual screen
+#                            to my workspace, or it starts here
+#   vault-sync ready         exit 0 when a tool may write notes now: Obsidian has run for 2 min (LiveSync has
+#                            caught up), else say why and exit 1 (`atlas` skips its scheduled `moodle sync`:
+#                            on 2026-12-07 one ran against a stale vault and made 11 conflicts)
+#   vault-sync check         one line per problem, nothing when all is well (`agentic doctor`): notes changed
+#                            while Obsidian wasn't running, the keeper not running
+# State: ~/.local/state/vault-sync/seen (touched while Obsidian runs).
+
+set -u
+VAULT=${VAULT_SYNC_DIR:-$HOME/Notes}
+state="${XDG_STATE_HOME:-$HOME/.local/state}/vault-sync"
+seen="$state/seen"
+CLASS=md.obsidian.Obsidian
+EVERY=${VAULT_SYNC_EVERY:-20}
+WARM=${VAULT_SYNC_WARM:-120}     # seconds Obsidian runs before its vault counts as caught up
+
+running() { pgrep -f 'obsidian/app\.asar' >/dev/null; }
+dsp() { hyprctl dispatch "$1" >/dev/null 2>&1; }
+windows() { hyprctl clients -j 2>/dev/null | jq -r --arg c "$CLASS" '.[] | select(.class == $c) | "\(.address)\t\(.workspace.name)"'; }
+
+start_hidden() {
+    # Through Hyprland, so the window opens on the virtual screen without taking focus.
+    dsp "hl.dsp.exec_cmd(\"obsidian\", { workspace = \"name:agent silent\" })"
+}
+
+keep() {
+    mkdir -p "$state"
+    local tries=0
+    while :; do
+        if running; then
+            touch "$seen"; tries=0
+        elif [[ -n ${WAYLAND_DISPLAY:-} ]] && hyprctl version >/dev/null 2>&1 && [[ -d $VAULT ]]; then
+            # A start that never comes up (broken install) is retried at most every 5 min, not every 20 s.
+            if (( tries < 3 || tries % 15 == 0 )); then start_hidden; fi
+            tries=$((tries + 1))
+        fi
+        sleep "$EVERY"
+    done
+}
+
+open_() {
+    local a cur
+    if running; then
+        cur=$(hyprctl activeworkspace -j | jq -r .id)
+        while IFS=$'\t' read -r a ws; do
+            [[ $ws == agent ]] && dsp "hl.dsp.window.move({ workspace = $cur, follow = false, window = \"address:$a\" })"
+        done < <(windows)
+        a=$(windows | head -1 | cut -f1)
+        [[ -n $a ]] && dsp "hl.dsp.focus({ window = \"address:$a\" })"
+        (( $# )) || exit 0
+    fi
+    exec obsidian "$@"           # starts it here, or hands the obsidian:// link to the running one
+}
+
+ready() {
+    local pid up
+    pid=$(pgrep -o -f 'obsidian/app\.asar')
+    if [[ -z $pid ]]; then echo "vault-sync: Obsidian isn't running, so ~/Notes may be behind the other machine" >&2; return 1; fi
+    up=$(ps -o etimes= -p "$pid" | tr -d ' ')
+    if (( ${up:-0} < WARM )); then echo "vault-sync: Obsidian started ${up}s ago; LiveSync may still be catching up" >&2; return 1; fi
+    return 0
+}
+
+check() {
+    if ! systemctl --user is-active -q vault-sync.service 2>/dev/null; then
+        echo "Obsidian isn't kept running, so ~/Notes may not sync (systemctl --user start vault-sync.service)"
+    fi
+    running && return 0
+    [[ -d $VAULT ]] || return 0
+    local n since
+    if [[ -e $seen ]]; then
+        n=$(find "$VAULT" \( -name .git -o -name .obsidian -o -name .trash \) -prune -o -type f -newer "$seen" -print 2>/dev/null | wc -l)
+        since=$(date -d "@$(stat -c %Y "$seen")" '+%d.%m. %H:%M')
+    else
+        n=$(find "$VAULT" \( -name .git -o -name .obsidian -o -name .trash \) -prune -o -type f -mmin -60 -print 2>/dev/null | wc -l)
+        since="the last hour (never seen running)"
+    fi
+    if (( n > 0 )); then
+        echo "Obsidian isn't running: $n files in ~/Notes changed since $since are not synced (vault-sync open, or wait for vault-sync.service)"
+    fi
+    return 0
+}
+
+case "${1:-}" in
+    keep)  keep ;;
+    open)  shift; open_ "$@" ;;
+    check) check ;;
+    ready) ready ;;
+    *)     sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

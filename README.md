@@ -834,6 +834,7 @@ hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 | `claude-usage report/calibrate/estimate` | Claude usage from the local transcripts, priced at API rates |
 | `run-logged <cmd>` | run a command as usual and keep a clean log for Claude to read |
 | `attention` | a short sound when Claude needs you (a question, a needs line, a waiting prompt); quiet at night, toggled in the control center or with `attention toggle`, per machine |
+| `vault-sync` | keeps Obsidian running out of sight (virtual screen AGENT, `vault-sync.service`) so LiveSync syncs `~/Notes` while you don't use it; the launcher's Obsidian entry brings it to your workspace; `vault-sync ready` tells scheduled note writers (atlas's `moodle sync`) whether the vault has caught up |
 | `ssh-unlock` | load the keys from `~/.ssh/config` into the agent (also at login): passphrases from the login keyring, else a window that offers to save them; `--save` / `--forget` manage the saved ones |
 | `rbw-pinentry` | rbw's pinentry: answers the database unlock from the login keyring, everything else goes to the normal pinentry; `--save` / `--forget` |
 

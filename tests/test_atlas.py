@@ -18,6 +18,49 @@ ATLAS = os.environ.get("ATLAS_BIN") or os.path.join(os.path.dirname(os.path.absp
                                                     "bin", "atlas")
 
 
+class SchoolSyncGuardTest(unittest.TestCase):
+    """The scheduled `moodle sync` writes vault notes only into a synced vault (`vault-sync ready`): on 2026-12-07
+    one ran against a stale vault and made 11 conflicts."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="atlas-test-")
+        self.stubs = os.path.join(self.dir, "stubs")
+        local = os.path.join(self.dir, ".local", "bin")
+        os.makedirs(self.stubs)
+        os.makedirs(local)
+        self.log = os.path.join(self.dir, "moodle.log")
+        self.ready = os.path.join(self.dir, "ready")
+        for path, body in {
+            os.path.join(self.stubs, "moodle"): f'''echo "$1" >> {self.log}
+case "$1" in list) echo "[]" ;; due) echo '{{"items": []}}' ;; esac''',
+            os.path.join(local, "vault-sync"): f'[ "$1" = ready ] && [ -e {self.ready} ]',
+        }.items():
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(path, 0o755)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTIC_")}
+        self.env.update(HOME=self.dir, XDG_DATA_HOME=os.path.join(self.dir, "data"),
+                        XDG_STATE_HOME=os.path.join(self.dir, "state"), XDG_CACHE_HOME=os.path.join(self.dir, "cache"),
+                        XDG_CONFIG_HOME=os.path.join(self.dir, "config"),
+                        PATH=self.stubs + os.pathsep + os.environ["PATH"])
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def refresh(self):
+        code = ("from importlib.machinery import SourceFileLoader; "
+                f"SourceFileLoader('atlas', {ATLAS!r}).load_module().school_refresh()")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(self.log) as f:
+            return f.read().split()
+
+    def test_no_note_sync_into_a_vault_that_is_not_synced(self):
+        self.assertEqual(self.refresh(), ["list", "due"])               # the cache is refreshed, the notes not
+        open(self.ready, "w").close()
+        os.remove(self.log)
+        self.assertEqual(self.refresh(), ["list", "due", "sync"])
+
+
 class ParkedTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="atlas-test-")

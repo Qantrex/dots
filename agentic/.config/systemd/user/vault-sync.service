@@ -1,0 +1,9 @@
+[Unit]
+Description=Keep Obsidian running out of sight, so LiveSync syncs ~/Notes (vault-sync)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/vault-sync keep
+Restart=always
+RestartSec=10
