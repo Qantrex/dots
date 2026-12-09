@@ -13,12 +13,16 @@ BarItem {
     hpad: 6
     spacing: 4
 
-    // What needs me, each once: {name, target} (target: a tmux pane or a thread's name, for `dock show`).
+    // What needs me, each once: {name, target} (target: a tmux pane or a thread's name, for `dock show`). A
+    // session that ended its turn waits for me, except a thread: its own state says (one that is just done
+    // ended its turn too), and a needs older than 12 h is listed apart (ClaudeThreads.stale).
     readonly property var needs: {
         const seen = [], out = [];
         const add = (n, t) => { if (n && seen.indexOf(n) < 0) { seen.push(n); out.push({ name: n, target: t }); } };
-        ClaudeWaiting.list.forEach(s => add(s.name, s.pane || (s.name === "main-chat" ? "main" : s.name)));
-        ClaudeThreads.live.filter(t => t.state === "needs you").forEach(t => add(t.name, t.name));
+        const needing = n => ClaudeThreads.needing.some(t => t.name === n);
+        ClaudeWaiting.list.filter(s => !ClaudeThreads.isThread(s.name) || needing(s.name) || (s.why || "").startsWith("asks:"))
+            .forEach(s => add(s.name, s.pane || (s.name === "main-chat" ? "main" : s.name)));
+        ClaudeThreads.needing.forEach(t => add(t.name, t.name));
         return out;
     }
     readonly property int working: ClaudeThreads.working
@@ -31,6 +35,7 @@ BarItem {
         const parts = [];
         if (needs.length > 0) parts.push("Needs you: " + needs.map(n => n.name).join(", "));
         if (ClaudeThreads.tooltip !== "") parts.push("Threads\n" + ClaudeThreads.tooltip);
+        if (ClaudeThreads.staleTooltip !== "") parts.push("Still open from before (atlas queue)\n" + ClaudeThreads.staleTooltip);
         if (ClaudeLeads.tooltip !== "") parts.push("Projects\n" + ClaudeLeads.tooltip);
         if (ClaudeUsage.high) parts.push("Usage\n" + ClaudeUsage.tooltip);
         parts.push("Click: show it in my terminal · middle: its own terminal · right: dismiss waiting");
