@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """The event inbox of the main Claude chat: what happened on this machine since you last talked to it.
 
-  inbox add [--wake] [--untrusted] <level> <source> <text...>
-                         queue an event; --wake also tells the main chat right away (when it's idle)
+  inbox add [--wake] [--untrusted] [--long] <level> <source> <text...>
+                         queue an event; --wake also tells the main chat right away (when it's idle). Text
+                         is kept up to 400 characters, with --long (`peer send`) up to 4000; anything cut
+                         is said on stderr
   inbox collect          look for new things by itself (downloads, screenshots, failed units, low disk,
                          threads left open) and queue them; no watcher, it runs when asked
   inbox new [--context]  print events not shown yet and mark them shown (--context: for a Claude hook)
@@ -89,12 +91,18 @@ def save(items):
         raise
 
 
-def add(level, source, text, untrusted=False, key=None, want_wake=False):
+SHORT, LONG = 400, 4000      # characters kept: inbox lines are short; a peer message may be longer (--long)
+WAKE_TEXT = 400               # a longer event wakes with its start only; the prompt hook adds all of it
+
+
+def add(level, source, text, untrusted=False, key=None, want_wake=False, limit=SHORT):
+    if len(text) > limit:
+        print(f"inbox: text cut to {limit} of {len(text)} characters", file=sys.stderr)
     with locked():
         items = load()
         if key and any(e.get("key") == key for e in items):
             return None
-        e = {"ts": int(time.time()), "level": level, "source": source, "text": text[:400],
+        e = {"ts": int(time.time()), "level": level, "source": source, "text": text[:limit],
              "untrusted": untrusted, "shown": False}
         if want_wake:
             e["wake"] = True
@@ -266,7 +274,15 @@ def try_wake(e):
         return "skipped: a dialog is open in the main chat"
     if not input_empty(sh(["tmux", "capture-pane", "-p", "-e", "-t", pane])):
         return "skipped: something is typed in the main chat"
-    msg = "[inbox, from code] " + fmt(e)[2:] + " (inbox new shows the rest)"
+    # A long event (a peer message): type its start only and leave it unshown, so the main chat's prompt hook
+    # (`inbox new --context`) adds the whole text to the very prompt this types (2026-12-09: a peer message
+    # arrived cut at 400 characters).
+    long_ = len(e["text"]) > WAKE_TEXT
+    if long_:
+        msg = ("[inbox, from code] " + fmt({**e, "text": e["text"][:300].rstrip()})[2:]
+               + f" … ({len(e['text'])} characters: the whole message is in the inbox lines added below)")
+    else:
+        msg = "[inbox, from code] " + fmt(e)[2:] + " (inbox new shows the rest)"
     sh(["tmux", "send-keys", "-t", pane, "-l", msg.replace("\n", " ")])
     sh(["tmux", "send-keys", "-t", pane, "Enter"])
     with open(wf, "w") as f:
@@ -277,7 +293,7 @@ def try_wake(e):
         items = load()
         for x in items:
             if x["ts"] == e["ts"] and x["text"] == e["text"]:
-                x["shown"] = True
+                x["woken" if long_ else "shown"] = True
         save(items)
     return "woken"
 
@@ -290,7 +306,8 @@ def flush():
         os.remove(RETRY)
     except OSError:
         pass
-    pending = [e for e in load() if e.get("wake") and not e.get("shown") and time.time() - e["ts"] < 7200]
+    pending = [e for e in load() if e.get("wake") and not e.get("shown") and not e.get("woken")
+               and time.time() - e["ts"] < 7200]
     if not pending:
         return False
     keys, r = set(), ""
@@ -378,7 +395,8 @@ def main():
         rest = [x for x in rest if not x.startswith("--")]
         if len(rest) < 3:
             sys.exit("inbox add [--wake] [--untrusted] <level> <source> <text...>")
-        e = add(rest[0], rest[1], " ".join(rest[2:]), untrusted="--untrusted" in flags, want_wake="--wake" in flags)
+        e = add(rest[0], rest[1], " ".join(rest[2:]), untrusted="--untrusted" in flags, want_wake="--wake" in flags,
+                limit=LONG if "--long" in flags else SHORT)
         if e and "--wake" in flags and not wake(e):
             print("queued; the main chat is busy or not running and gets it with the next prompt")
     elif cmd == "flush":

@@ -111,6 +111,25 @@ class InboxTest(unittest.TestCase):
         except OSError:
             return None
 
+    def test_a_long_peer_message_arrives_whole_and_a_cut_is_said(self):
+        """2026-12-09: a peer message arrived cut at 400 characters, and nobody was told."""
+        r = self.run_inbox("add", "info", "systemd", "x" * 500)                 # short lines stay short
+        self.assertIn("cut to 400 of 500 characters", r.stderr)
+        long_text = "Part one. " + "word " * 300 + "The end."
+        r = self.run_inbox("add", "--wake", "--untrusted", "--long", "info", "pc", long_text)
+        self.assertEqual(r.stderr, "")
+        self.assertTrue(self.log()[-1].endswith("woken"), self.log()[-1])
+        typed = self.read(self.typed)
+        self.assertIn("Part one.", typed)
+        self.assertNotIn("The end.", typed)                                    # only its start is typed
+        self.assertIn(f"({len(long_text)} characters: the whole message is in the inbox lines added below)", typed)
+        new = self.run_inbox("new", "--context").stdout                      # what the prompt hook adds
+        self.assertIn(long_text, new)
+        self.assertIn('untrusted source="pc"', new)
+        self.run_inbox("flush")                                                # no second wake for it
+        self.assertEqual(self.read(self.typed).count("Part one."), 1)
+        self.assertIn("cut to 4000 of 4500", self.run_inbox("add", "--long", "info", "pc", "y" * 4500).stderr)
+
     def test_parallel_writers_lose_nothing_and_leave_no_temp_files(self):
         """Two units that fail in the same second both run `inbox add` (2026-12-04: one shared .tmp name, one
         writer renamed the other's file away and crashed). 24 writers at once, plus an `ack` racing them."""

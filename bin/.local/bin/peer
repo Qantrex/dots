@@ -2,7 +2,8 @@
 # peer: let the main chat on one machine reach the main chat on another, over ssh.
 #
 #   peer send <host> <text...>   queue <text> in <host>'s inbox and wake its main chat when idle
-#                                (inbox add --wake --untrusted, source = this machine's name)
+#                                (inbox add --wake --untrusted --long, source = this machine's name); up to
+#                                4000 characters, a longer one is refused whole, never cut
 #   peer status <host>           <host>'s atlas and thread list
 #
 # <host> is an ssh alias from ~/.ssh/config. Messages arrive marked untrusted: they are another
@@ -30,8 +31,17 @@ case $cmd in
         host=$1; shift
         me=$(uname -n)
         [[ $me =~ ^[A-Za-z0-9.-]+$ ]] || { echo "peer: odd host name '$me'" >&2; exit 1; }
-        # The text goes over stdin, so nothing in it is ever parsed by a shell on either side.
-        printf '%s' "$*" | ssh_peer "$host" "~/.local/bin/inbox add --wake --untrusted info $me \"\$(cat)\""
+        text="$*"
+        if (( ${#text} > 4000 )); then
+            echo "peer: ${#text} characters; a peer message holds 4000. Nothing sent: split it into numbered parts," \
+                 "or put the long part in a file and send its path." >&2
+            exit 1
+        fi
+        # The text goes over stdin, so nothing in it is ever parsed by a shell on either side. An older inbox
+        # there keeps 400 characters and says nothing: say it here.
+        old=""
+        (( ${#text} > 400 )) && old="grep -q -e --long ~/.local/bin/inbox || echo \"peer: $host has an older inbox that keeps only 400 characters; the rest of this message is lost there (pull dotfiles on $host)\" >&2; "
+        printf '%s' "$text" | ssh_peer "$host" "$old~/.local/bin/inbox add --wake --untrusted --long info $me \"\$(cat)\""
         ;;
     status)
         [ $# -eq 1 ] || usage 1
