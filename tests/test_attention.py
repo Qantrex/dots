@@ -10,6 +10,7 @@ import unittest
 
 BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", ".local", "bin")
 ATTENTION = os.path.join(BIN, "attention")
+SOUNDS = os.path.join(BIN, "..", "share", "attention")
 
 
 class AttentionTest(unittest.TestCase):
@@ -26,7 +27,8 @@ class AttentionTest(unittest.TestCase):
                 f.write("#!/bin/sh\n" + body + "\n")
             os.chmod(os.path.join(self.stubs, tool), 0o755)
         self.env = {**os.environ, "HOME": self.dir, "XDG_STATE_HOME": self.state,
-                    "PATH": self.stubs + os.pathsep + os.environ["PATH"]}
+                    "PATH": self.stubs + os.pathsep + os.environ["PATH"], "ATTENTION_SOUNDS": SOUNDS}
+        self.env.pop("ATTENTION_SOUND", None)
 
     def tearDown(self):
         shutil.rmtree(self.dir)
@@ -51,7 +53,7 @@ class AttentionTest(unittest.TestCase):
         self.run_("ring", "thread-demo")
         self.assertEqual(self.plays(), 1)
         with open(self.played) as f:
-            self.assertIn("--volume 0.5", f.read())
+            self.assertRegex(f.read(), r"--volume 1\.30 .*/two-tone\.oga")        # the default: two-tone at 130 %
         self.age(os.path.join(self.state, "attention", "last"), 60)
         self.run_("ring", "thread-demo")                     # the same thing still waits: quiet
         self.assertEqual(self.plays(), 1)
@@ -69,6 +71,25 @@ class AttentionTest(unittest.TestCase):
         self.age(os.path.join(self.state, "attention", "last"), 60)
         self.run_("ring", "thread-demo")
         self.assertEqual(self.plays(), 4)
+
+    def test_tone_and_volume_are_settings_of_this_machine(self):
+        self.assertIn("two-tone (chosen)", self.run_("tone"))
+        self.run_("tone", "knock")                          # chosen, and played once as a sample
+        self.run_("volume", "80")
+        self.assertEqual(self.run_("volume").strip(), "80")
+        self.assertIn("knock (chosen)", self.run_("tone"))
+        with open(os.path.join(self.state, "attention", "tone")) as f:
+            self.assertEqual(f.read().strip(), "knock")
+        self.run_("ring", "thread-demo")
+        with open(self.played) as f:
+            last = f.read().splitlines()[-1]
+        self.assertRegex(last, r"--volume 0\.80 .*/knock\.oga")
+        bad = subprocess.run([ATTENTION, "tone", "nope"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("knock (chosen)", self.run_("tone"))  # a wrong name changes nothing
+        bad = subprocess.run([ATTENTION, "volume", "300"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn('"tooltip":"Attention sound: on (knock, 80 %)', self.run_("status"))
 
     def test_off_and_night_mode_are_quiet(self):
         self.assertEqual(self.run_("get").strip(), "on")     # on by default

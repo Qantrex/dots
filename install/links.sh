@@ -36,6 +36,7 @@ LINKS=(
   ".local/bin/thread|bin"
   ".local/bin/run-logged|bin"
   ".local/bin/attention|bin"
+  ".local/share/attention|bin"
   ".local/bin/ssh-unlock|bin"
   ".local/bin/rbw-pinentry|bin"
   ".local/bin/inbox|bin"
