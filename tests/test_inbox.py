@@ -37,7 +37,7 @@ class InboxTest(unittest.TestCase):
             # The main chat's window, an empty prompt on its screen, and every send-keys kept in a file.
             os.path.join(bin_, "tmux"): f'case "$1" in\n'
                                         f'  list-windows) printf "main\\t0\\t%%1\\n" ;;\n'
-                                        f'  capture-pane) echo "❯ " ;;\n'
+                                        f'  capture-pane) cat {os.path.join(self.dir, "screen")} 2>/dev/null || echo "❯ " ;;\n'
                                         f'  send-keys) echo "$*" >> {self.typed} ;;\n'
                                         f'esac\nexit 0',
             os.path.join(local, "claude"): "cat " + os.path.join(self.dir, "agents.json"),
@@ -181,6 +181,28 @@ class InboxTest(unittest.TestCase):
         self.main_sends("SendMessage", "demo", ago=0)
         self.assertIn("skipped: wake limit (10 in 10 min)", self.needs("demo", "a reply"))
         self.assertAlmostEqual(self.retry_at(), time.time() - 109 + 601, delta=15)
+
+    def test_a_main_chat_busy_only_with_background_work_is_woken(self):
+        """2026-12-10: a background `peer send` hung, `claude agents` said busy, and no wake got through for an hour."""
+        with open(os.path.join(self.dir, "agents.json"), "w") as f:
+            json.dump([{"name": "main-chat", "status": "busy", "sessionId": "m1", "cwd": MAIN_CWD}], f)
+        screen = os.path.join(self.dir, "screen")
+        with open(screen, "w") as f:                                           # a turn that runs: no wake
+            f.write("✻ Working… (2m 3s)\n❯ \n  ⏵⏵ auto mode on · esc to interrupt\n")
+        self.run_inbox("add", "--wake", "info", "pc", "first")
+        self.assertIn("skipped: main chat is busy", self.log()[-1])
+        with open(screen, "w") as f:                                           # turn over, a shell still runs
+            f.write("✻ Brewed for 2m 14s · done 9:23 AM · 1 shell still running\n❯ \n  ⏵⏵ auto mode on · 1 shell\n")
+        self.run_inbox("add", "--wake", "info", "pc", "second")
+        self.assertTrue(self.log()[-1].endswith("woken"), self.log()[-1])
+        self.assertIn("second", self.read(self.typed))
+
+    def test_a_key_already_queued_is_not_added_again(self):
+        for _ in range(2):
+            self.run_inbox("add", "--key=pc-1", "info", "pc", "kept and sent")
+        self.run_inbox("add", "--key=pc-2", "info", "pc", "kept and sent")
+        texts = [json.loads(l)["text"] for l in open(os.path.join(self.state, "inbox.jsonl"))]
+        self.assertEqual(texts, ["kept and sent", "kept and sent"])
 
     def test_flush_skips_a_thread_at_its_limit_and_wakes_for_another(self):
         self.wakes([(300, "busy", False), (200, "busy", False), (100, "busy", False)])

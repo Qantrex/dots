@@ -5,23 +5,92 @@
 #                                (inbox add --wake --untrusted --long, source = this machine's name); up to
 #                                4000 characters, a longer one is refused whole, never cut
 #   peer status <host>           <host>'s atlas and thread list
+#   peer collect <host>|--all    fetch the messages <host> kept for this machine (--all: every host in
+#                                ~/.config/peer/collect, one per line: <host> [<this machine's name there>])
 #
 # <host> is an ssh alias from ~/.ssh/config. Messages arrive marked untrusted: they are another
 # session's requests, not the owner's word. There is deliberately no "run": ask the peer to do
-# things on its own machine.
+# things on its own machine. A send that can't get through (no answer in time, or a Tailscale SSH
+# check nobody approves) is kept in ~/.local/state/peer/outbox/<host>/ and exits 75; the other
+# machine collects it. A send or status to a listed host collects from it too.
 set -euo pipefail
 
-usage() { sed -n '2,10s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,16s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
 
+LIMIT=${PEER_TIMEOUT:-60}         # seconds for one ssh, connect to exit; the wake on the other side types for a few
+OUTBOX=${XDG_STATE_HOME:-$HOME/.local/state}/peer/outbox
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/peer/collect
+# From a timer there is no agent in the environment; the key may be only in the user's ssh-agent.
+agent=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ssh-agent.socket
+if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -S "$agent" ]; then export SSH_AUTH_SOCK=$agent; fi
+
+# One ssh with a time limit on all of it: ConnectTimeout ends at the connection, but Tailscale SSH in check mode
+# connects and then waits for a browser approval nobody gives (2026-12-10: a send hung for good and kept the
+# main chat that ran it busy). That prompt is seen within a second and ends the attempt (exit 255).
 ssh_peer() {
     local host=$1; shift
-    local rc=0
-    ssh -o BatchMode=yes -o ConnectTimeout=8 "$host" "$@" || rc=$?
-    if [ "$rc" = 255 ]; then
-        echo "peer: $host unreachable (off, asleep, no network, or Tailscale check mode wants a browser approval)" >&2
+    local rc=0 err pid
+    err=$(mktemp)
+    exec 4<&0                     # a job in the background would get /dev/null as its stdin, not the text
+    timeout "$LIMIT" ssh -o BatchMode=yes -o ConnectTimeout=8 "$host" "$@" <&4 2>"$err" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if grep -q "Tailscale SSH requires an additional check" "$err"; then
+            kill "$pid" 2>/dev/null || true
+            break
+        fi
+        sleep 0.2
+    done
+    wait "$pid" || rc=$?
+    if grep -q "Tailscale SSH requires an additional check" "$err"; then
+        echo "peer: $host wants a Tailscale SSH check (a browser approval), so ssh from here does not get through" >&2
+        rc=255
+    else
+        grep -v "^#" "$err" >&2 || true
+        if [ "$rc" = 124 ]; then
+            echo "peer: $host did not finish within $LIMIT s" >&2
+        elif [ "$rc" = 255 ]; then
+            echo "peer: $host unreachable (off, asleep, no network)" >&2
+        fi
     fi
+    rm -f "$err"
     return "$rc"
 }
+
+name_ok() { [[ $1 =~ ^[A-Za-z0-9.-]+$ ]]; }
+
+# The name this machine has in <host>'s outbox: the second word of its line in the collect file, else uname -n.
+my_name_at() {
+    local h n
+    [ -f "$CONF" ] && while read -r h n _; do
+        [ "$h" = "$1" ] && [ -n "$n" ] && { echo "$n"; return; }
+    done < <(grep -v '^[[:space:]]*#' "$CONF")
+    uname -n
+}
+
+# Messages kept for this machine on <host>: read them, put them in the inbox (the id as key, so one that also
+# arrived directly is not added twice), then delete only those there. A cut connection loses nothing.
+collect_from() {
+    local host=$1 me out line id b64 text done=()
+    me=$(my_name_at "$host")
+    name_ok "$me" || { echo "peer: odd name '$me' in $CONF" >&2; return 1; }
+    out=$(ssh_peer "$host" "~/.local/bin/peer outbox $me") || {
+        local rc=$?
+        [ "$rc" != 1 ] || echo "peer: $host has an older peer without an outbox (pull dotfiles on $host)" >&2
+        return "$rc"
+    }
+    while read -r id b64; do
+        name_ok "$id" && [ -n "$b64" ] || continue
+        text=$(printf '%s' "$b64" | base64 -d) || continue
+        ~/.local/bin/inbox add --wake --untrusted --long "--key=$id" info "${id%-*}" "$text" >/dev/null || continue
+        done+=("$id")
+    done <<< "$out"
+    (( ${#done[@]} )) || return 0
+    ssh_peer "$host" "~/.local/bin/peer outbox-done $me ${done[*]}" < /dev/null || return
+    echo "peer: ${#done[@]} kept message(s) collected from $host"
+}
+
+listed() { [ -f "$CONF" ] && grep -v '^[[:space:]]*#' "$CONF" | awk '{print $1}' | grep -qxF "$1"; }
 
 [ $# -ge 1 ] || usage 1
 cmd=$1; shift
@@ -41,11 +110,51 @@ case $cmd in
         # there keeps 400 characters and says nothing: say it here.
         old=""
         (( ${#text} > 400 )) && old="grep -q -e --long ~/.local/bin/inbox || echo \"peer: $host has an older inbox that keeps only 400 characters; the rest of this message is lost there (pull dotfiles on $host)\" >&2; "
-        printf '%s' "$text" | ssh_peer "$host" "$old~/.local/bin/inbox add --wake --untrusted --long info $me \"\$(cat)\""
+        # The id goes along as the inbox key: a send cut off after the other side stored it, and kept here too,
+        # is not added twice when the other side collects it.
+        id="$me-$(date +%s%N)"
+        rc=0
+        printf '%s' "$text" | ssh_peer "$host" "$old~/.local/bin/inbox add --wake --untrusted --long --key=$id info $me \"\$(cat)\"" || rc=$?
+        if [ "$rc" = 124 ] || [ "$rc" = 255 ]; then
+            mkdir -p "$OUTBOX/$host"
+            printf '%s' "$text" > "$OUTBOX/$host/$id.tmp" && mv "$OUTBOX/$host/$id.tmp" "$OUTBOX/$host/$id"
+            echo "peer: not delivered; kept in the outbox here. $host collects it when it reaches this machine" \
+                 "(peer collect, also from its watch every 5 min if this machine is in its ~/.config/peer/collect)" >&2
+            exit 75
+        fi
+        [ "$rc" = 0 ] || exit "$rc"
+        if listed "$host"; then collect_from "$host" || true; fi
         ;;
     status)
         [ $# -eq 1 ] || usage 1
         ssh_peer "$1" '~/.local/bin/atlas; echo; ~/.local/bin/thread list'
+        if listed "$1"; then collect_from "$1" || true; fi
+        ;;
+    collect)
+        [ $# -eq 1 ] || usage 1
+        if [ "$1" = --all ]; then
+            [ -f "$CONF" ] || exit 0
+            rc=0
+            for h in $(grep -v '^[[:space:]]*#' "$CONF" | awk '{print $1}'); do
+                collect_from "$h" || rc=1
+            done
+            exit "$rc"
+        fi
+        collect_from "$1"
+        ;;
+    outbox)                         # for collect on the other machine: "<id> <text in base64>" per kept message
+        [ $# -eq 1 ] && name_ok "$1" || usage 1
+        for f in "$OUTBOX/$1"/*; do
+            [ -f "$f" ] && [[ $f != *.tmp ]] || continue
+            printf '%s %s\n' "${f##*/}" "$(base64 -w0 < "$f")"
+        done
+        ;;
+    outbox-done)
+        [ $# -ge 2 ] && name_ok "$1" || usage 1
+        box=$1; shift
+        for id in "$@"; do
+            name_ok "$id" && rm -f "$OUTBOX/$box/$id"
+        done
         ;;
     -h|--help|help) usage ;;
     *) usage 1 ;;

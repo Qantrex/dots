@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """The event inbox of the main Claude chat: what happened on this machine since you last talked to it.
 
-  inbox add [--wake] [--untrusted] [--long] <level> <source> <text...>
+  inbox add [--wake] [--untrusted] [--long] [--key=<id>] <level> <source> <text...>
                          queue an event; --wake also tells the main chat right away (when it's idle). Text
                          is kept up to 400 characters, with --long (`peer send`) up to 4000; anything cut
-                         is said on stderr
+                         is said on stderr. --key: an event with that key already queued is not added again
   inbox collect          look for new things by itself (downloads, screenshots, failed units, low disk,
                          threads left open) and queue them; no watcher, it runs when asked
   inbox new [--context]  print events not shown yet and mark them shown (--context: for a Claude hook)
@@ -265,9 +265,14 @@ def try_wake(e):
     if not pane:
         return "skipped: no main chat window"
     st = next((a.get("status") for a in agents if a.get("name") == "main-chat"), None)
-    if st != "idle":
-        return f"skipped: main chat is {st or 'not listed'} (inbox flush at its next stop)"
     screen = sh(["tmux", "capture-pane", "-p", "-t", pane]).rstrip("\n").splitlines()
+    # `claude agents` says busy while a shell or agent the chat started runs in the background, also when its
+    # turn is over and it waits at its prompt (2026-12-10: a hung background `peer send` held every wake for an
+    # hour). The screen tells: no "esc to interrupt" in the footer, and the background work named there.
+    foot = "\n".join(screen[-8:])
+    background = st == "busy" and "esc to interrupt" not in foot and re.search(r"\d+ (shells?|background agents?)\b", foot)
+    if st != "idle" and not background:
+        return f"skipped: main chat is {st or 'not listed'} (inbox flush at its next stop)"
     if not screen:
         return f"skipped: could not read pane {pane}"
     if any(re.match(r"\s*❯ \d+\.", l) or "Enter to confirm" in l or "Esc to cancel" in l for l in screen[-15:]):
@@ -395,8 +400,9 @@ def main():
         rest = [x for x in rest if not x.startswith("--")]
         if len(rest) < 3:
             sys.exit("inbox add [--wake] [--untrusted] <level> <source> <text...>")
+        key = next((x[6:] for x in flags if x.startswith("--key=") and len(x) > 6), None)
         e = add(rest[0], rest[1], " ".join(rest[2:]), untrusted="--untrusted" in flags, want_wake="--wake" in flags,
-                limit=LONG if "--long" in flags else SHORT)
+                limit=LONG if "--long" in flags else SHORT, key=key)
         if e and "--wake" in flags and not wake(e):
             print("queued; the main chat is busy or not running and gets it with the next prompt")
     elif cmd == "flush":

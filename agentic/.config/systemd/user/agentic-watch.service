@@ -4,3 +4,5 @@ Description=Look for threads of the main Claude chat that went quiet (thread wat
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/thread watch
+# Peer messages another machine kept for this one (only hosts in ~/.config/peer/collect; a failure is ignored)
+ExecStart=-%h/.local/bin/peer collect --all
