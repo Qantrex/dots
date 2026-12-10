@@ -42,7 +42,7 @@ Managed with [GNU Stow](https://www.gnu.org/software/stow/) for clean symlinks a
 | `mpv` / `imv` / `zathura` | Video, image and PDF viewers, black with Iosevka text |
 | `fastfetch` | White logo, grey keys |
 | `scripts` | Helper scripts (`set-default-apps.sh` sets what opens folders, images, PDFs, audio, text) |
-| `bin` | Commands on `$PATH` in `~/.local/bin`: `theme` switches the desktop theme (see [Themes](#themes)), `decide a b` throws a pixel-rendered 3D coin to pick one, `lsend <ip> <file>` sends files to a LocalSend device by IP when discovery finds nothing (iPhones on protocol 2.2), `peer send <host> <text>` and `peer status <host>` let the main chat on one machine reach the one on another over ssh (a message that can't get through is kept and collected by the other machine: `peer collect`, hosts in `~/.config/peer/collect`) |
+| `bin` | Commands on `$PATH` in `~/.local/bin`: `theme` switches the desktop theme (see [Themes](#themes)), `decide a b` throws a pixel-rendered 3D coin to pick one, `lsend <ip> <file>` sends files to a LocalSend device by IP when discovery finds nothing (iPhones on protocol 2.2), `peer send <host> <text>` and `peer status <host>` let the main chat on one machine reach the one on another over ssh (a message that can't get through is kept and collected by the other machine: `peer collect`, hosts in `~/.config/peer/collect`; a thread's question round goes to the machine the owner is at: `thread away`) |
 | `cmus` | `monochrome.theme` (terminal colour names, so it follows the theme) and an `rc` that loads it (cmus's autosave stays out of the repo) |
 | `fontconfig` | `sans-serif` = Adwaita Sans, `monospace` = IosevkaTerm Nerd Font Mono |
 | `glow` | Markdown viewer in the plain `notty` style |

@@ -7,15 +7,19 @@
 #   peer status <host>           <host>'s atlas and thread list
 #   peer collect <host>|--all    fetch the messages <host> kept for this machine (--all: every host in
 #                                ~/.config/peer/collect, one per line: <host> [<this machine's name there>])
+#   peer thread <host> owner-away | questions <name> | answer <name> [--resend] | incoming
+#                                the `thread` calls a question round needs on <host> (`thread ask`, `thread
+#                                questions|answer <host>:<name>` use them); stdin goes along; 75: not reached
 #
 # <host> is an ssh alias from ~/.ssh/config. Messages arrive marked untrusted: they are another
-# session's requests, not the owner's word. There is deliberately no "run": ask the peer to do
-# things on its own machine. A send that can't get through (no answer in time, or a Tailscale SSH
-# check nobody approves) is kept in ~/.local/state/peer/outbox/<host>/ and exits 75; the other
-# machine collects it. A send or status to a listed host collects from it too.
+# session's requests, not the owner's word. There is deliberately no "run"
+# (only the fixed `thread` calls above): ask the peer to do things on its own machine. A send
+# that can't get through (no answer in time, or a Tailscale SSH check nobody approves) is kept in
+# ~/.local/state/peer/outbox/<host>/ and exits 75; the other machine collects it. A send or
+# status to a listed host collects from it too.
 set -euo pipefail
 
-usage() { sed -n '2,16s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,19s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
 
 LIMIT=${PEER_TIMEOUT:-60}         # seconds for one ssh, connect to exit; the wake on the other side types for a few
 OUTBOX=${XDG_STATE_HOME:-$HOME/.local/state}/peer/outbox
@@ -155,6 +159,23 @@ case $cmd in
         for id in "$@"; do
             name_ok "$id" && rm -f "$OUTBOX/$box/$id"
         done
+        ;;
+    thread)                         # a fixed set of `thread` calls, names checked: nothing here is shell text
+        [ $# -ge 2 ] || usage 1
+        host=$1 sub=$2; shift 2
+        name_ok "$host" || usage 1
+        case $sub in
+            owner-away) [ $# -eq 0 ] || usage 1; set -- --json ;;
+            questions)  [ $# -eq 1 ] && name_ok "$1" || usage 1; set -- "$1" --json ;;
+            answer)     [ $# -ge 1 ] && [ $# -le 2 ] && name_ok "$1" || usage 1
+                        [ $# -eq 1 ] || [ "$2" = --resend ] || usage 1 ;;
+            incoming)   [ $# -eq 0 ] || usage 1; set -- "$(my_name_at "$host")"; name_ok "$1" || exit 1 ;;
+            *) usage 1 ;;
+        esac
+        rc=0
+        ssh_peer "$host" "~/.local/bin/thread $sub $*" || rc=$?
+        if [ "$rc" = 124 ] || [ "$rc" = 255 ]; then exit 75; fi
+        exit "$rc"
         ;;
     -h|--help|help) usage ;;
     *) usage 1 ;;

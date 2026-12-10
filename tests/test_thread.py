@@ -1121,6 +1121,168 @@ class AskTest(unittest.TestCase):
         self.assertEqual(self.e.run("signal", "demo"), "questions\t2 questions\t\n")
 
 
+class TwoMachineAskTest(unittest.TestCase):
+    """The owner at the other machine (2026-12-10): a round asked while they are away from this one goes to the main
+    chat of the machine they are at, is read and answered from there through `peer thread`, and comes back here when
+    nobody is there to answer. Two throwaway homes, `pc` (asks) and `lap`; the stub ssh runs a command in the
+    other home, or fails like a machine that is off. A file `away` in a home is what `thread owner-away` says there
+    (empty: the owner is there); without it the flag and an always-open lock decide."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="thread-2m-")
+        stubs = os.path.join(self.dir, "stubs")
+        os.makedirs(stubs)
+        self.home = {h: os.path.join(self.dir, h) for h in ("pc", "lap")}
+        for h, other in (("pc", "lap"), ("lap", "pc")):
+            d = self.home[h]
+            local = os.path.join(d, ".local", "bin")
+            os.makedirs(local)
+            os.makedirs(os.path.join(d, "data", "agentic", "threads"))
+            for name in ("thread", "peer", "inbox"):
+                shutil.copy(os.path.join(os.path.dirname(THREAD), name), local)
+            with open(os.path.join(local, "claude"), "w") as f:
+                f.write("#!/bin/sh\necho '[]'\n")
+            os.chmod(os.path.join(local, "claude"), 0o755)
+            os.makedirs(os.path.join(d, "conf", "peer"))
+            with open(os.path.join(d, "conf", "peer", "collect"), "w") as f:
+                f.write(f"# the other machine\n{other} {h}\n")
+        with open(os.path.join(stubs, "tmux"), "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        # A home's environment; `away` there sets THREAD_AWAY, else no lock is ever seen.
+        with open(os.path.join(stubs, "homeenv"), "w") as f:
+            f.write('R=$1; shift\nexport HOME=$R XDG_DATA_HOME=$R/data XDG_STATE_HOME=$R/state XDG_CACHE_HOME=$R/cache '
+                    'XDG_CONFIG_HOME=$R/conf THREAD_LOCK_PROCS=no-such-lock THREAD_QS_LOCK=\'^no-such-qs$\'\n'
+                    'if [ -f "$R/away" ]; then export THREAD_AWAY="$(cat "$R/away")"; else unset THREAD_AWAY; fi\n'
+                    'exec "$@"\n')
+        with open(os.path.join(stubs, "ssh"), "w") as f:
+            f.write('#!/bin/bash\nwhile [ "$1" = -o ]; do shift 2; done\nR=$TEST_DIR/$1; shift\n'
+                    '[ -d "$R" ] && [ ! -e "$R/off" ] || { echo "ssh: connect: No route to host" >&2; exit 255; }\n'
+                    'exec bash "$TEST_DIR/stubs/homeenv" "$R" bash -c "$*"\n')
+        for n in ("tmux", "ssh"):
+            os.chmod(os.path.join(stubs, n), 0o755)
+        self.base = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTIC_", "CLAUDE", "TMUX", "XDG_"))}
+        self.base.update(PATH=stubs + os.pathsep + os.environ["PATH"], TEST_DIR=self.dir, TMUX_TMPDIR=self.dir)
+        fm = ["name: demo", "folder: /tmp", "model: opus", "status: running", "session: s-demo",
+              "started: 2026-01-05 11:00", "updated: 2026-01-05 11:00", "progress: 1/3 asking"]
+        with open(os.path.join(self.home["pc"], "data", "agentic", "threads", "demo.md"), "w") as f:
+            f.write("---\n" + "\n".join(fm) + "\n---\n\n## Goal\ndemo\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def away(self, h, why):
+        """What `thread owner-away` says on h: None = decided by the flag (no lock is ever up)."""
+        f = os.path.join(self.home[h], "away")
+        if why is None:
+            if os.path.exists(f):
+                os.remove(f)
+        else:
+            with open(f, "w") as fh:
+                fh.write(why)
+
+    def run_on(self, h, *args, stdin="", code=0):
+        r = subprocess.run(["bash", os.path.join(self.dir, "stubs", "homeenv"), self.home[h],
+                            os.path.join(self.home[h], ".local", "bin", "thread"), *args],
+                           input=stdin, capture_output=True, text=True, env=self.base, timeout=60)
+        self.assertEqual(r.returncode, code, f"thread {' '.join(args)} on {h}: {r.stdout}{r.stderr}")
+        return r.stdout
+
+    def questions_lines(self, h):
+        try:
+            with open(os.path.join(self.home[h], "state", "agentic", "inbox.jsonl")) as f:
+                return [e["text"] for e in map(json.loads, f) if e["level"] == "questions"]
+        except OSError:
+            return []
+
+    def round(self):
+        return json.load(open(os.path.join(self.home["pc"], "data", "agentic", "threads", "demo.questions.json")))
+
+    def test_a_round_goes_to_the_machine_the_owner_is_at_and_is_answered_from_there(self):
+        self.away("pc", "the screen is locked")
+        self.away("lap", "")
+        out = self.run_on("pc", "ask", "demo", stdin=json.dumps(ROUND))
+        self.assertIn("main chat on lap is told", out)
+        rnd = self.round()
+        self.assertEqual(rnd["forwarded"], "lap")
+        self.assertEqual(self.questions_lines("pc"), [])
+        self.assertEqual(self.questions_lines("lap"), [f"'pc:demo': 2 questions (Start, Budget), round {rnd['round']}"])
+        self.assertEqual(self.run_on("pc", "signal", "demo"), "questions\t2 questions\tnotified\n")   # no second line
+        got = json.loads(self.run_on("lap", "questions", "pc:demo", "--json"))
+        self.assertEqual((got["thread"], got["round"], got["questions"]), ("pc:demo", rnd["round"], rnd["questions"]))
+        ans = {"round": rnd["round"], "answers": {"Which start?": "A", "How much?": "free text; $(touch x) `y`"}}
+        self.run_on("lap", "answer", "pc:demo", stdin=json.dumps(ans), code=3)     # stored there; demo isn't running
+        self.assertEqual(self.round()["answers"], ans["answers"])
+        self.run_on("lap", "answer", "pc:demo", stdin=json.dumps(ans), code=4)     # a second answer is refused
+        self.assertFalse(os.path.exists(os.path.join(self.home["pc"], "x")))
+        self.assertIn("no open questions", self.run_on("lap", "questions", "pc:demo"))
+
+    def test_without_proof_the_owner_is_there_the_round_stays_here(self):
+        self.away("pc", "the screen is locked")
+        self.away("lap", "the screen is locked")
+        self.run_on("pc", "ask", "demo", stdin=json.dumps(ROUND))
+        self.assertNotIn("forwarded", self.round())
+        self.assertEqual(len(self.questions_lines("pc")), 1)
+        self.assertEqual(self.questions_lines("lap"), [])
+        os.remove(os.path.join(self.home["pc"], "data", "agentic", "threads", "demo.questions.json"))
+        self.away("lap", "")
+        open(os.path.join(self.home["lap"], "off"), "w").close()                 # present, but off now
+        self.run_on("pc", "ask", "demo", stdin=json.dumps(ROUND))
+        self.assertNotIn("forwarded", self.round())
+        self.assertEqual(len(self.questions_lines("pc")), 2)
+        self.assertEqual(self.questions_lines("lap"), [])
+        r = subprocess.run(["bash", os.path.join(self.dir, "stubs", "homeenv"), self.home["pc"],
+                            os.path.join(self.home["pc"], ".local", "bin", "thread"), "answer", "lap:demo"],
+                           input="{}", capture_output=True, text=True, env=self.base, timeout=60)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("lap was not reached", r.stderr)
+
+    def test_the_away_flag_sends_rounds_to_the_named_machine_and_ends_after_a_lock(self):
+        self.away("pc", None)
+        self.away("lap", "the screen is locked")             # the flag names lap: no check there
+        self.run_on("pc", "owner-away", code=1)
+        self.assertIn("the owner is at lap", self.run_on("pc", "away", "on"))   # the one other host
+        self.assertEqual(self.run_on("pc", "owner-away"), "the owner is at lap (thread away)\n")
+        self.assertEqual(json.loads(self.run_on("pc", "owner-away", "--json")), {"away": "the owner is at lap (thread away)"})
+        self.run_on("pc", "ask", "demo", stdin=json.dumps(ROUND))
+        self.assertEqual(self.round()["forwarded"], "lap")
+        self.assertEqual(len(self.questions_lines("lap")), 1)
+        self.run_on("pc", "watch")                            # unlocked all along: the flag stays
+        self.run_on("pc", "owner-away")
+        lock = os.path.join(self.dir, "demo-lock")
+        shutil.copy(shutil.which("sleep"), lock)
+        p = subprocess.Popen([lock, "30"])
+        try:
+            r = subprocess.run(["bash", os.path.join(self.dir, "stubs", "homeenv"), self.home["pc"], "env",
+                                "THREAD_LOCK_PROCS=demo-lock", os.path.join(self.home["pc"], ".local", "bin", "thread"),
+                                "watch"], capture_output=True, text=True, env=self.base, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        finally:
+            p.kill()
+            p.wait()
+        self.run_on("pc", "owner-away")                       # locked once: still on until the unlock is seen
+        self.run_on("pc", "watch")                            # unlocked again: the owner is back
+        self.run_on("pc", "owner-away", code=1)
+        self.assertIn("was not on", self.run_on("pc", "away", "off"))
+
+    def test_a_forwarded_round_nobody_answers_comes_back_once_the_owner_left_there(self):
+        self.away("pc", "the screen is locked")
+        self.away("lap", "")
+        self.run_on("pc", "ask", "demo", stdin=json.dumps(ROUND))
+        self.run_on("pc", "watch")                            # young: stays on lap
+        self.assertEqual(self.questions_lines("pc"), [])
+        rnd = self.round()
+        rnd["asked"] = (datetime.now() - timedelta(minutes=25)).isoformat(timespec="seconds")
+        with open(os.path.join(self.home["pc"], "data", "agentic", "threads", "demo.questions.json"), "w") as f:
+            json.dump(rnd, f)
+        self.run_on("pc", "watch")                            # old, but the owner is still at lap
+        self.assertEqual(self.questions_lines("pc"), [])
+        self.away("lap", "the screen is locked")
+        self.run_on("pc", "watch")
+        self.run_on("pc", "watch")                            # told here once
+        self.assertEqual(self.questions_lines("pc"), [f"'demo': 2 questions (Start, Budget), round {rnd['round']}"])
+        self.assertIn("returned", self.round())
+
+
 class NeedsTest(unittest.TestCase):
     """`thread needs` from the thread itself tells the owner at once, once per text (2026-11-26: a thread lost
     its link to a device and nobody heard until it stopped)."""
