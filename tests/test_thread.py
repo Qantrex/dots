@@ -2522,6 +2522,33 @@ class BareTest(WatchBase):
         self.assertIn("What holds it back: the English.", r.stdout)
         self.assertIn("What holds it back: the English.", open(out).read())
 
+    def test_a_verdict_still_working_after_a_failed_tool_call_is_not_given_up(self):
+        # 2026-12-10: `--wait` said "its turn stopped without finishing" twice while the verdict still worked,
+        # its last entry an `npx tsc` that exited 1.
+        self.record("demo-verdict")
+        with open(os.path.join(self.e.threads, "demo-verdict.md")) as f:
+            fm = f.read().replace("origin: bare\n", "origin: bare\nverdict: a developer\n")
+        with open(os.path.join(self.e.threads, "demo-verdict.md"), "w") as f:
+            f.write(fm)
+        failed = {"type": "user", "uuid": "u-res", "timestamp": iso(20), "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "Exit code 1\nerror TS2304"}]}}
+        self.e.transcript("s-bare", [prompt(0, "please rate this project"),
+                                     dict(tool(10, "t1", "Bash", command="npx tsc"), uuid="u-tool"), failed])
+        wait = lambda: subprocess.run([sys.executable, THREAD, "verdict", "demo-verdict", "--wait"],
+                                      capture_output=True, text=True,
+                                      env=dict(self.e.env, THREAD_VERDICT_POLL="0.1", THREAD_VERDICT_WAIT="0.5"))
+        self.live(["⏺ Bash(npx tsc)", "  ⎿  Exit code 1", "✻ Thinking… (esc to interrupt)"], state="busy",
+                  name="demo-verdict")
+        r = wait()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("it still works", r.stderr)
+        self.assertNotIn("stopped", r.stderr)
+        self.live(["⏺ Bash(npx tsc)", "  ⎿  Exit code 1", "❯ "], state="idle", name="demo-verdict")
+        r = wait()                                                  # at its prompt with no answer: cut
+        self.assertIn("its turn stopped without finishing", r.stderr)
+        self.live(None, name="demo-verdict")
+        self.assertIn("its session is gone", wait().stderr)
+
     def test_a_folder_with_files_is_refused_and_stays_as_it_was(self):
         os.makedirs(self.folder)
         with open(os.path.join(self.folder, "keep.txt"), "w") as f:

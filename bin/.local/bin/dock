@@ -29,6 +29,13 @@ first_waiting() {
 case ${1:-} in
 show)
     shift
+    # It switches the owner's own view, so only they and the main chat use it. A thread or a bare run that
+    # wants to see another session's screen reads it instead (2026-12-10: a thread's `dock show` switched it).
+    if [[ -n ${AGENTIC_ROLE:-} && ${AGENTIC_ROLE} != main ]]; then
+        echo "dock show is for the owner and the main chat: it switches the owner's view. To see a screen," \
+             "read it: tmux capture-pane -p -t $session:${1:-main} | tail -40" >&2
+        exit 2
+    fi
     focus_term=""; [[ ${1:-} == --focus ]] && { focus_term=1; shift; }
     name=${1:-main}
     [[ $name == --first ]] && name=$(first_waiting)

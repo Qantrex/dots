@@ -3748,16 +3748,25 @@ def verdict_wait(name, out=None):
     while True:
         tpath = transcript_of(fm.get("session", ""))
         ended = last_answer(tpath)[1] if tpath else None
-        cut = turn_cut(tpath) if tpath and not ended else None
+        ag, wins = agents(), windows()
+        st = live_state(fm, ag, wins)
+        # A turn without its turn_duration entry is cut only once it has visibly stopped (Esc, an API error), as
+        # track_bare judges it: while it runs, the transcript's last entry is just its latest step, a failed
+        # tool call included (2026-12-10: a verdict was given up twice while it still worked, after an
+        # `npx tsc` that exited 1).
+        turn = screen_turn(wins[name][2]) if name in wins else None
+        cut = turn_cut(tpath) if tpath and not ended and st == "idle" and turn in ("interrupted", "ended") else None
         if ended or cut:
             break
-        if live_state(fm, agents(), windows()) in ("stopped", "left open") or time.time() >= end:
+        if st in ("stopped", "left open") or time.time() >= end:
             break
         time.sleep(float(os.environ.get("THREAD_VERDICT_POLL", "15")))
     text = turn_answer(tpath) if tpath and ended else ""
     if not text:
-        why = f"its turn {cut[1]}" if cut else "its session is gone" if not ended and tpath else "no answer yet"
-        print(f"'{name}': no verdict ({why}; dock show {name}).", file=sys.stderr)
+        why = (f"its turn {cut[1]}" if cut else "its session is gone" if st in ("stopped", "left open")
+               else "no answer yet, it still works; run --wait again")
+        print(f"'{name}': no verdict ({why}; its screen: tmux capture-pane -p -t {SESSION}:{name} | tail -40).",
+              file=sys.stderr)
         return 1
     with open(out, "w", encoding="utf-8") as f:
         f.write(f"# Verdict '{name}' on {fm.get('vs')} at {fm.get('ref')}, as {fm['verdict']}\n\n{text}\n")
