@@ -8,6 +8,9 @@
 #                 but leaves the screens to swayidle and skips quiet mode
 #                 while a Steam game runs (a controller doesn't count as input)
 #   away --reclaim-now   push the apps' memory to swap once (test, by hand)
+#   away --max    like away, but without quiet mode, and later idle locks skip it
+#                 too until the next reboot (marker in $XDG_RUNTIME_DIR): server
+#                 mode with the CPU at full speed for overnight threads
 #
 # While the lock is up and the big local model (code/ha, ~9 GB of weights in
 # RAM) is loaded, the autostarted apps' memory (Firefox, Vesktop, Spotify,
@@ -33,7 +36,8 @@ case ${1:-} in
     '')     ;;
     --idle) idle=1 ;;
     --reclaim-now) reclaim=1 ;;
-    *)      sed -n '2,23s/^# \{0,1\}//p' "$0"; exit 2 ;;
+    --max)  touch "${XDG_RUNTIME_DIR:-/tmp}/away-max" ;;
+    *)      sed -n '2,26s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
 
 readonly APP_SLICE=/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/app.slice
@@ -90,7 +94,7 @@ started=0
 found=0; any_lock && found=1
 
 quiet=0
-if [[ -x /usr/local/sbin/pc-quiet ]] && ! { ((idle)) && pgrep -x reaper >/dev/null; }; then
+if [[ -x /usr/local/sbin/pc-quiet && ! -e ${XDG_RUNTIME_DIR:-/tmp}/away-max ]] && ! { ((idle)) && pgrep -x reaper >/dev/null; }; then
     sudo -n /usr/local/sbin/pc-quiet on && quiet=1
 fi
 
@@ -107,6 +111,8 @@ rec=$!
 if ((started && ! idle)); then
     sleep 1   # let the lock take the screens first
     hyprctl dispatch 'hl.dsp.dpms({ action = "off" })' >/dev/null
+    # The headless AGENT output carries the agents' Chrome: keep it on, or its screenshots stall.
+    hyprctl monitors -j | grep -q '"name": "AGENT"' && hyprctl dispatch 'hl.dsp.dpms({ action = "on", monitor = "AGENT" })' >/dev/null
 fi
 
 if ((started)); then
