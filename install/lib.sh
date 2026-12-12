@@ -496,6 +496,9 @@ run_root_scripts() {
      ask "Desktop: quiet mode for away (pc-quiet + sudoers line, setup-pc-quiet.sh)?" y; then
     run sudo "$s/setup-pc-quiet.sh" || FAILED+=("setup-pc-quiet.sh")
   fi
+  if ask "Input devices: udev rules for the Keychron Q1 and the ATK mouse (setup-input-devices.sh)?" y; then
+    run sudo "$s/setup-input-devices.sh" || FAILED+=("setup-input-devices.sh")
+  fi
   if ask "Maintenance: prune the pacman cache, enable paccache/fstrim timers (maintain.sh)?" y; then
     run sudo "$s/maintain.sh" || FAILED+=("maintain.sh")
   fi
