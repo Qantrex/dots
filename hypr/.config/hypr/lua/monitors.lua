@@ -12,6 +12,9 @@ if host.is_pc then
         mode     = "2560x1440@144",
         position = "0x0",
         scale    = 1.25,
+        -- Adaptive sync in fullscreen only (games), no tearing (owner, 2026-12-12): cap a game at
+        -- about 141 fps so it stays inside the range and vsync never adds lag.
+        vrr      = 2,
     })
 
     -- Side screen, in reversed portrait (transform 3 = 270 degrees).
