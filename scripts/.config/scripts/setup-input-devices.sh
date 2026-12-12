@@ -40,5 +40,7 @@ done
 if ((changed && !dry)); then
     udevadm control --reload-rules
     udevadm trigger --subsystem-match=hidraw --action=change
+    udevadm trigger --subsystem-match=usb --attr-match=idVendor=3434 --action=add
+    udevadm trigger --subsystem-match=usb --attr-match=idVendor=373b --action=add
     echo "udev rules reloaded"
 fi

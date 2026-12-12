@@ -1,3 +1,5 @@
 # Keychron (vendor 3434): the logged-in user may talk to the keyboard's raw HID interface, for
 # `q1` (lighting and keymap over VIA) and Keychron Launcher / usevia.app in Chrome (WebHID).
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3434", MODE="0660", TAG+="uaccess"
+# Never autosuspend the keyboard (TLP or powertop could otherwise; a woken keyboard drops keys).
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="3434", TEST=="power/control", ATTR{power/control}="on"

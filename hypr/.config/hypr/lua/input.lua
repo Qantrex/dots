@@ -20,6 +20,10 @@ hl.config({
 
         -- -1.0 to 1.0; 0 means libinput's default acceleration.
         sensitivity = 0,
+        -- PC (gaming, ATK F1 V3): no pointer acceleration, so the same hand movement always moves the
+        -- cursor the same distance; speed comes from the mouse's DPI. The laptop keeps libinput's
+        -- adaptive curve for the touchpad and the MX Master.
+        accel_profile = host.is_pc and "flat" or nil,
 
         touchpad = {
             natural_scroll = true,
