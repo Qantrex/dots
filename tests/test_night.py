@@ -431,5 +431,24 @@ class Night(unittest.TestCase):
         self.assertIn("Night mode is off", self.night("status").stdout)
 
 
+    def test_armed_doesnt_stay_up_for_a_used_up_five_hour_window(self):
+        with open(self.budget, "w") as f:
+            json.dump({"meter": {"5h": 100.0, "5h_at": T0 + 3 * 3600}}, f)
+        self.night("on", "--from", "23:00")
+        self.sessions(busy=())
+        self.spawn("demo-lockscreen")
+        self.env["NIGHT_AWAY"] = "0"
+        self.night("check", at=1800)
+        self.night("check", at=1800 + 20 * 60)
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+        self.assertFalse(any(c.startswith("inbox") for c in self.called()))
+
+    def test_an_armed_night_left_over_past_its_end_is_off(self):
+        self.night("on", "--from", "23:00")                        # 06:00 end, then the machine was off
+        self.assertIn("Night mode is off", self.night("status", at=8 * 3600).stdout)
+        self.assertIn("armed", self.night("on", "--from", "23:00", at=8 * 3600).stdout)
+        self.assertIn("2026-01-07 06:00:00", [c for c in self.called() if "--unit night-end" in c][-1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

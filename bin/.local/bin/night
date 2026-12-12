@@ -312,7 +312,8 @@ def current():
     """The night that is on, or armed: (state, path), or (None, None)."""
     for path in (STATE, ARMED):
         st = read_state(path)
-        if st:
+        # An armed night left over (the machine went off by hand before its end) is over at its end.
+        if st and not (path == ARMED and now() > float(st.get("until") or 0) + 600):
             return st, path
     return None, None
 
@@ -487,7 +488,8 @@ def cmd_check(args, at_end=False):
         st["told_5h"] = True
         st["idle_since"] = None
         log("5-hour window reset: told the main chat")
-    hold = None if (b or busy is None or busy) else five_hour_reset(t, st["until"])
+    # Armed: the threads were stopped on purpose, so a used-up 5-hour window is no reason to stay up for its reset.
+    hold = None if (armed or b or busy is None or busy) else five_hour_reset(t, st["until"])
     if hold and not st.get("told_5h"):
         if st.get("held_5h") != hold:
             log(f"every session idle, but the 5-hour window is used up and resets at "
