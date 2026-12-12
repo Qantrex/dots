@@ -203,9 +203,21 @@ git show 8122bbf:hypr/.config/hypr/_backup-hyprlang-2026-09-23/hyprland.conf
 the control centre (a crossed-out mouse in the bar means it is off). The state survives reloads and reboots
 (`~/.config/scripts/touchpad.sh`).
 
-On the Keychron Q1, `Fn+Esc` sends F13 and switches its lighting between solid white and a mint splash
-(`q1-light work|show|toggle`; it talks to the keyboard over VIA raw HID, which needs a udev rule giving the
-logged-in user access to vendor 3434's hidraw devices).
+The Keychron Q1's Fn layer sends F13-F16, which Hyprland binds (no `SUPER`):
+
+| Keys | Action |
+|---|---|
+| `Fn+Esc` | Lighting: solid white or a mint splash |
+| `Fn+Ins` | Talk to the main Claude chat: hold while speaking, like `SUPER+CTRL+D` |
+| `Fn+PgUp` | Screenshot region to file and clipboard |
+| `Fn+PgDn` | Ask Claude about a region |
+| `Fn+Home` | End (the Q1 ISO has no End key) |
+
+The keymap is stored in the keyboard. `q1 keys` compares it with the list in `bin/.local/bin/q1` and
+`q1 keys apply` writes it back, for example after a factory reset. The lighting goes dark while every
+screen is off and comes back with them (`q1 light follow`, `q1-light.service`). `q1` talks to the keyboard
+over VIA raw HID, which needs the udev rule from `sudo ~/.config/scripts/setup-input-devices.sh` (the
+installer offers it; it also allows ATK Hub in Chrome for the ATK mouse).
 
 ---
 

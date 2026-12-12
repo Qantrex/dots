@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Keychron Q1 (v1 ISO, QMK with VIA) over VIA raw HID. Needs the udev rule for vendor 3434.
+
+q1 light work      solid white, full brightness (saved in the keyboard)
+q1 light show      mint splash ripple from the pressed key (saved)
+q1 light toggle    switch between the two (Fn+Esc)
+q1 light get       print the current values
+q1 light off|on    dark and back, not saved: a replug brings the light back
+q1 light follow    keep the light off while every screen is off (q1-light.service)
+
+q1 keys            compare the Fn-layer keys below with the keyboard
+q1 keys apply      write the ones that differ, then read them back
+q1 keys dump FILE  save the whole keymap as JSON (layers x rows x cols)
+
+The keymap lives in the keyboard's EEPROM; KEYS below is the record of what this setup changed.
+A factory reset (Fn+J+Z for 4 s) brings back the stock map; `q1 keys apply` restores ours.
+"""
+import fcntl, glob, json, os, select, socket, sys, time
+
+# --- keymap -------------------------------------------------------------------------------------
+# (layer, row, col): (keycode, what). Layer 3 = Fn layer with the switch on Win. The F13-F16 keys
+# reach Hyprland as XF86Tools and XF86Launch5-7 (xkb), bound in hypr/lua/keybinds.lua.
+F13, F14, F15, F16, END = 0x68, 0x69, 0x6A, 0x6B, 0x4D
+KEYS = {
+    (3, 0, 0):  (F13, "Fn+Esc   lighting work/show"),
+    (3, 0, 14): (F14, "Fn+Ins   talk to the main chat (hold)"),
+    (3, 1, 14): (F15, "Fn+PgUp  screenshot region"),
+    (3, 2, 14): (F16, "Fn+PgDn  ask Claude about a region"),
+    (3, 3, 14): (END, "Fn+Home  End"),
+}
+ROWS, COLS = 6, 15
+
+# --- lighting -----------------------------------------------------------------------------------
+CH = 3  # VIA channel: qmk_rgb_matrix
+BRIGHTNESS, EFFECT, SPEED, COLOR = 1, 2, 3, 4
+SOLID, SOLID_SPLASH = 1, 22  # effect numbers in the Q1 v1 firmware
+MINT = (110, 150)            # hue, saturation (0-255), matched to the mint keycaps
+MODES = {
+    "work": [(EFFECT, SOLID), (COLOR, 0, 0), (BRIGHTNESS, 255)],
+    "show": [(EFFECT, SOLID_SPLASH), (COLOR, *MINT), (BRIGHTNESS, 255)],
+}
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "q1")
+DARK = os.path.join(STATE_DIR, "brightness-before-off")
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+
+
+class Missing(OSError):
+    pass
+
+
+def find():
+    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            if "Keychron" in open(h + "/device/uevent").read() and \
+                    b"\x06\x60\xff" in open(h + "/device/report_descriptor", "rb").read():
+                return "/dev/" + os.path.basename(h)
+        except OSError:
+            pass
+
+
+def cmd(fd, *b):
+    os.write(fd, bytes([0, *b] + [0] * (32 - len(b))))
+    end = time.monotonic() + 1
+    while (left := end - time.monotonic()) > 0 and select.select([fd], [], [], left)[0]:
+        r = os.read(fd, 32)
+        if r[0] == b[0]:
+            return r
+    raise IOError("no answer from the keyboard")
+
+
+def session(fn, tries=5):
+    """Run fn(fd) on the Q1's VIA interface. Replies reach every open fd, so one user at a time (flock)."""
+    err = None
+    with open(os.path.join(RUN, "q1-hid.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for _ in range(tries):
+            path = find()
+            try:
+                if not path:
+                    raise Missing("Keychron Q1 not connected")
+                fd = os.open(path, os.O_RDWR)
+                try:
+                    return fn(fd)
+                finally:
+                    os.close(fd)
+            except OSError as e:
+                err = e
+                time.sleep(0.5)
+    raise err
+
+
+def get(fd, vid):
+    return list(cmd(fd, 0x08, CH, vid)[3:5])
+
+
+def setv(fd, *v):
+    cmd(fd, 0x07, CH, *v)
+
+
+def apply(fd, mode):
+    for v in MODES[mode]:
+        setv(fd, *v)
+    cmd(fd, 0x09, CH)  # save, so it survives a replug
+    return mode
+
+
+def dark(fd):
+    b = get(fd, BRIGHTNESS)[0]
+    if b:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(DARK, "w") as f:
+            f.write(str(b))
+        setv(fd, BRIGHTNESS, 0)  # not saved
+    return "off"
+
+
+def light(fd):
+    try:
+        b = int(open(DARK).read())
+    except (OSError, ValueError):
+        return "on"
+    if get(fd, BRIGHTNESS)[0] == 0:
+        setv(fd, BRIGHTNESS, b)
+    os.remove(DARK)
+    return "on"
+
+
+def screens_on():
+    """False when every real monitor is in DPMS off. The headless ones (AGENT) have no make."""
+    socks = sorted(glob.glob(os.path.join(RUN, "hypr/*/.socket.sock")), key=os.path.getmtime, reverse=True)
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if sig:
+        socks.sort(key=lambda p: os.path.basename(os.path.dirname(p)) != sig)
+    for p in socks:
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(2)
+                s.connect(p)
+                s.sendall(b"j/monitors")
+                data = b""
+                while chunk := s.recv(65536):
+                    data += chunk
+            mons = [m for m in json.loads(data) if m.get("make")]
+            return not mons or any(m.get("dpmsStatus", True) for m in mons)
+        except (OSError, ValueError):
+            continue
+    return True
+
+
+def follow():
+    done = None  # (hidraw path, state) last applied
+    while True:
+        path = find()
+        if path:
+            want = "on" if screens_on() else "off"
+            if done != (path, want):
+                try:
+                    session(dark if want == "off" else light, tries=2)
+                    done = (path, want)
+                    print(f"q1 light {want}", flush=True)
+                except OSError as e:
+                    print(f"q1 light {want}: {e}", file=sys.stderr, flush=True)
+        else:
+            done = None
+        time.sleep(1.5)
+
+
+def keys(fd, write):
+    rows, diff = [], 0
+    for (l, r, c), (code, what) in KEYS.items():
+        now = int.from_bytes(cmd(fd, 0x04, l, r, c)[4:6], "big")
+        if now != code and write:
+            cmd(fd, 0x05, l, r, c, code >> 8, code & 0xFF)
+            now = int.from_bytes(cmd(fd, 0x04, l, r, c)[4:6], "big")
+        ok = now == code
+        diff += not ok
+        rows.append(f"{'ok  ' if ok else 'DIFF'} {what:40} want 0x{code:04x} has 0x{now:04x}")
+    return "\n".join(rows), diff
+
+
+def dump(fd, out):
+    layers = cmd(fd, 0x11)[1]
+    total, buf = layers * ROWS * COLS * 2, b""
+    while len(buf) < total:
+        off, n = len(buf), min(28, total - len(buf))
+        buf += cmd(fd, 0x12, off >> 8, off & 0xFF, n)[4:4 + n]
+    km = [[[int.from_bytes(buf[((l * ROWS + r) * COLS + c) * 2:][:2], "big") for c in range(COLS)]
+           for r in range(ROWS)] for l in range(layers)]
+    with open(out, "w") as f:
+        json.dump(km, f)
+    return f"{layers} layers -> {out}"
+
+
+def main(a):
+    what, arg = (a + ["", ""])[:2]
+    if what == "light":
+        arg = arg or "toggle"
+        if arg == "follow":
+            return follow()
+        if arg in ("off", "on"):
+            try:  # from scripts: quiet when the keyboard is not there
+                return print(session(dark if arg == "off" else light, tries=1))
+            except Missing:
+                return
+        if arg == "get":
+            return print(session(lambda fd: {n: get(fd, v) for n, v in [
+                ("brightness", BRIGHTNESS), ("effect", EFFECT), ("speed", SPEED), ("color", COLOR)]}))
+        if arg == "toggle":
+            return print(session(lambda fd: apply(fd, "work" if get(fd, EFFECT)[0] == SOLID_SPLASH else "show")))
+        if arg in MODES:
+            return print(session(lambda fd: apply(fd, arg)))
+    elif what == "keys":
+        if arg == "dump" and len(a) > 2:
+            return print(session(lambda fd: dump(fd, a[2])))
+        if arg in ("", "check", "apply"):
+            text, diff = session(lambda fd: keys(fd, arg == "apply"))
+            print(text)
+            return 1 if diff else 0
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except OSError as e:
+        sys.exit(f"q1: {e}")

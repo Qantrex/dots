@@ -1,0 +1,9 @@
+[Unit]
+Description=Keychron Q1 lighting off while every screen is off (q1 light follow)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/q1 light follow
+Restart=always
+RestartSec=10

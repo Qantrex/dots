@@ -49,6 +49,10 @@ hl.on("hyprland.start", function()
     -- After the environment import above, so it starts with WAYLAND_DISPLAY.
     hl.exec_cmd("systemctl --user start vault-sync.service")
 
+    -- Keychron Q1 lighting off while every screen is off, back on with them (`q1 light follow`).
+    -- Idles cheaply when the keyboard is not plugged in.
+    hl.exec_cmd("systemctl --user start q1-light.service")
+
     -- Wallpaper: start hyprpaper without a config file, wait for its socket, then
     -- set the last picked wallpaper over IPC. hyprpaper.conf only turns off the
     -- splash text (on by default since hyprpaper 0.8); the old preload/wallpaper
