@@ -56,7 +56,8 @@ class Night(unittest.TestCase):
                         NIGHT_LOCK_GLOB=os.path.join(self.dir, "projects", "*", "heavy.lock"),
                         NIGHT_BUILD_TOOLS="demo-build-tool", NIGHT_LOCK_WAIT="0.2", NIGHT_NOW=str(T0),
                         NIGHT_LOCK_PROCS="demo-lockscreen", NIGHT_WATCH_WAIT="2",
-                        NIGHT_QS_LOCK=r"^demo-qs-lock$")                # never the real lock screen
+                        NIGHT_QS_LOCK=r"^demo-qs-lock$",                # never the real lock screen
+                        NIGHT_BATTERY_GLOB=os.path.join(self.dir, "BAT*"), NIGHT_GAME_PROCS="demo-game")
         self.plugged(True)
         self.sessions(busy=["demo-core"])
 
@@ -315,6 +316,119 @@ class Night(unittest.TestCase):
         calls = self.called()
         self.assertIn("systemctl --user stop night-check.timer", calls)
         self.assertFalse(any("asusctl" in c or c == "systemctl suspend" for c in calls))
+
+
+    def spawn(self, name):
+        """A stand-in process under this comm name (a lock screen, a game), killed at the end of the test."""
+        exe = os.path.join(self.dir, name)
+        shutil.copy("/bin/sleep", exe)
+        p = subprocess.Popen([exe, "60"])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p
+
+    def armed(self):
+        try:
+            return json.load(open(os.path.join(self.dir, "state", "armed.json")))
+        except OSError:
+            return None
+
+    def test_a_desktop_without_power_supply_or_asusctl_counts_as_ac_and_skips_the_profile(self):
+        os.remove(self.power)
+        os.remove(os.path.join(self.bin, "asusctl"))
+        r = self.night("on")
+        self.assertNotIn("profile", r.stdout)
+        self.assertFalse(any(c.startswith("asusctl") for c in self.called()))
+        self.assertIsNone(self.state()["profile"])
+        self.sessions(busy=())
+        self.night("check", at=300)
+        self.night("check", at=300 + 20 * 60)
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+        self.assertIn("then suspended", self.night("status").stdout)
+
+    def test_a_laptop_on_battery_still_refuses_when_only_the_battery_entry_is_there(self):
+        os.remove(self.power)
+        open(os.path.join(self.dir, "BAT0"), "w").close()
+        self.assertIn("battery", self.night("on", ok=False).stderr)
+
+    def test_armed_changes_nothing_now_and_waits_for_its_start(self):
+        r = self.night("on", "--from", "23:00", "--poweroff")
+        self.assertIn("armed", r.stdout)
+        calls = self.called()
+        self.assertFalse(any("profile set" in c or "night-lock" in c or "--unit night-watch" in c or c.startswith("hyprctl")
+                             for c in calls), calls)
+        self.assertIn("--on-calendar 2026-01-06 06:00:00", [c for c in calls if "--unit night-end" in c][0])
+        self.assertTrue(any("--unit night-check" in c for c in calls))
+        self.assertIsNone(self.state())                            # thread and attention read state.json
+        self.assertEqual(self.armed()["action"], "poweroff")
+        self.sessions(busy=())
+        lock = self.spawn("demo-lockscreen")
+        self.env["NIGHT_AWAY"] = "0"
+        for at in (300, 900, 1500):                                # 22:35 to 22:55: before the start
+            self.night("check", at=at)
+        self.assertIsNone(self.armed()["idle_since"])
+        r = self.night("check", "--dry-run", at=1500)
+        self.assertIn("nothing happens before", r.stdout)
+        self.assertIn("armed", self.night("status").stdout)
+        self.night("check", at=1800)                               # 23:00: the idle count starts
+        self.night("check", at=1800 + 19 * 60)
+        self.assertFalse(any(c.startswith("systemctl poweroff") for c in self.called()))
+        self.night("check", at=1800 + 20 * 60)
+        self.assertEqual(self.called()[-1], "systemctl poweroff")
+        self.assertIsNone(self.armed())
+        self.assertEqual(self.last()["ended_with"], "poweroff")
+        self.assertIn("then powered off", self.night("status").stdout)
+        lock.kill()
+
+    def test_armed_never_sleeps_while_the_owner_is_here(self):
+        self.night("on", "--from", "23:00")
+        self.sessions(busy=())
+        self.night("check", at=1800)
+        for i in range(1, 6):                                      # unlocked: the owner is at the desk
+            self.night("check", at=1800 + i * 600)
+        self.assertNotIn("systemctl suspend", self.called())
+        r = self.night("check", "--dry-run", at=1800 + 3600)
+        self.assertIn("would wait: the screen is not locked", r.stdout)
+        self.spawn("demo-lockscreen")                              # locked, but only just
+        self.env["NIGHT_AWAY"] = "3600"
+        self.night("check", at=1800 + 3900)
+        self.assertNotIn("systemctl suspend", self.called())
+        self.assertIn("the screen locked for 0 of 60 min", self.night("check", "--dry-run", at=1800 + 3900).stdout)
+        self.env["NIGHT_AWAY"] = "0"
+        game = self.spawn("demo-game")                             # a Steam game: a controller isn't input
+        self.night("check", at=1800 + 4200)
+        self.assertNotIn("systemctl suspend", self.called())
+        self.assertIn("a Steam game runs", self.night("check", "--dry-run", at=1800 + 4200).stdout)
+        game.kill()
+        game.wait()
+        r = self.night("check", "--dry-run", at=1800 + 4500)
+        self.assertIn("would suspend", r.stdout)
+        self.night("check", at=1800 + 4500)
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+
+    def test_armed_waits_for_working_sessions_and_says_so_and_at_the_end_just_ends(self):
+        self.night("on", "--from", "23:00", "--until", "05:00", "--poweroff")
+        self.spawn("demo-lockscreen")
+        self.env["NIGHT_AWAY"] = "0"
+        r = self.night("check", "--dry-run", at=1800)
+        self.assertIn("would wait: working: demo-core", r.stdout)
+        for i in range(7):
+            self.night("check", at=1800 + i * 3600)
+        self.night("end", at=6.5 * 3600)                           # 05:00, demo-core still works
+        calls = self.called()
+        self.assertFalse(any(c in ("systemctl poweroff", "systemctl suspend") for c in calls), calls)
+        self.assertIsNone(self.armed())
+        self.assertEqual(self.last()["how"], "the end time")
+        self.assertIsNone(self.last()["ended_with"])
+        log = open(os.path.join(self.dir, "state", "log")).read()
+        self.assertIn("check: waits: working: demo-core", log)
+        self.assertEqual(log.count("check: waits: working: demo-core"), 1)   # logged once, not every 5 min
+
+    def test_armed_off_disarms_and_on_refuses_twice(self):
+        self.night("on", "--from", "23:00")
+        self.assertIn("already armed", self.night("on").stdout)
+        self.assertIn("disarmed", self.night("off").stdout)
+        self.assertIsNone(self.armed())
+        self.assertIn("Night mode is off", self.night("status").stdout)
 
 
 if __name__ == "__main__":

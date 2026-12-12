@@ -65,7 +65,7 @@ One repo for both machines. Differences are picked by hostname (`/etc/hostname`)
 | Shell: Local AI tile/icon (`ai-webui.sh`) | yes | no (2026-11-04: the desktop is a headless AI node instead) | `quickshell/.../services/Scripts.qml` (`Host.isLaptop`) |
 | Shell: battery, touchpad, power profile, brightness | yes | no (no battery, touchpad, asusctl or backlight) | `quickshell/.../services/` |
 | Shell: GPU in the System popout (`nvidia-smi`) | no (it would wake the dGPU) | yes | `quickshell/.../services/Sys.qml` |
-| Idle | dim, lock, screens off, suspend on battery | lock + quiet mode (`away --idle`), screens off, **never suspends** (AI node; only pc-guard may sleep it) | `scripts/idle.sh` |
+| Idle | dim, lock, screens off, suspend on battery | lock + quiet mode (`away --idle`), screens off, **never suspends** (AI node; only pc-guard or an armed `night` may sleep it) | `scripts/idle.sh` |
 | Power | asusctl profiles, SUPER+F1/F2/F3, low-battery warnings from the shell | none of those; SUPER+F1 or `away`: lock, screens off, `pc-quiet on` (CPU boost off, EPP power, GPU at 125 W) until unlock. One-time: `sudo ~/.config/scripts/setup-pc-quiet.sh` (the installer offers it). Fans are the BIOS's job: Q-Fan custom curve, flat ~20–30 % up to ~60 °C, then up to 100 % at ~80 °C, a few seconds of fan step up/down | `bin/away`, `scripts/pc-quiet`, `hypr/lua/keybinds.lua` |
 
 ---
@@ -847,7 +847,7 @@ hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 | `agentic-lock [--trial [N]]` | the lock screen of `root-agentic`, with hyprlock as the fallback (see above); `--trial` unlocks by itself after N seconds. Its log: `~/.cache/agentic/lock.log` |
 | `agentic-shell workspaces` / `pin [<ws>] <thread>\|--clear` | which thread belongs to which workspace (JSON: a pin, else the folders of its windows' processes), and pinning one |
 | `atlas [topic]` | a map of the machine (repos, deadlines, keybinds, tools, packages, services, sessions) |
-| `night [--until HH:MM]` / `off` / `status` | laptop overnight mode on AC: ASUS profile Quiet, lock, screen off; ends at the `thread budget` cap's end (else 06:00) or after 20 min with every Claude session idle, then the profile goes back and it suspends, never during a build or a held `heavy.lock`. Unlocking ends it. State and log in `~/.local/state/night/` |
+| `night [--until HH:MM]` / `off` / `status` | laptop overnight mode on AC: ASUS profile Quiet, lock, screen off; ends at the `thread budget` cap's end (else 06:00) or after 20 min with every Claude session idle, then the profile goes back and it suspends, never during a build or a held `heavy.lock`. Unlocking ends it. State and log in `~/.local/state/night/`. `night on --from HH:MM [--until HH:MM] [--poweroff]` arms it for later without locking: from then on it suspends (or powers off) once every session has been idle 20 min, no build runs, the screen has been locked 20 min and no Steam game runs; at the until it just ends. Works on the PC too (no AC entry = AC, no asusctl = no profile) |
 | `claude-usage report/calibrate/estimate` | Claude usage from the local transcripts, priced at API rates |
 | `run-logged <cmd>` | run a command as usual and keep a clean log for Claude to read |
 | `attention` | a short sound when Claude needs you (a question, a needs line, a waiting prompt); quiet at night, toggled in the control center or with `attention toggle`, per machine |

@@ -709,10 +709,18 @@ def night_items():
         return [{"source": "workflow", "level": "todo",
                  "text": f"night mode still on (since {st.get('since_text')}, until {st.get('until_text')}): "
                          f"ASUS profile Quiet", "detail": "`night off` ends it (unlocking does too)"}]
+    armed = load("armed.json")
+    if armed:
+        return [{"source": "workflow", "level": "info",
+                 "text": f"night armed: from {armed.get('from_text')} until {armed.get('until_text')}, then "
+                         f"{'power off' if armed.get('action') == 'poweroff' else 'suspend'} once all is idle",
+                 "detail": "`night status`; `night off` disarms it"}]
     if last and time.time() - float(last.get("ended") or 0) < 12 * 3600:
         return [{"source": "workflow", "level": "info",
                  "text": f"last night: {last.get('since_text')} to {last.get('ended_text')}, ended by {last.get('how')}"
-                         + (", then suspended" if last.get("suspended") else ""), "detail": "`night status`"}]
+                         + {"suspend": ", then suspended", "poweroff": ", then powered off"}.get(
+                             last.get("ended_with") or ("suspend" if last.get("suspended") else ""), ""),
+                 "detail": "`night status`"}]
     return []
 
 

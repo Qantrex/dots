@@ -8,7 +8,7 @@
 #   15:00  suspend                   only on battery, and not while media plays
 #
 # The desktop (bauarch-pc) never suspends from here: it is the AI node, and
-# only pc-guard may put it to sleep (Homelab/AI-Node.md). Before 2026-11-04 the
+# only pc-guard or an armed `night on --from` may put it to sleep (Homelab/AI-Node.md). Before 2026-11-04 the
 # battery check below read "no AC adapter" as "on battery", so the PC suspended
 # after 15 idle minutes, even in the middle of an Ollama request. On the PC:
 #   5:00   `away --idle`              lock + quiet mode (pc-quiet)

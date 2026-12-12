@@ -1,26 +1,38 @@
 #!/usr/bin/env python3
-"""Overnight server mode for the laptop: quiet fans, no screen, threads keep working, sleep at the end.
+"""Overnight server mode: quiet fans, no screen, threads keep working, sleep at the end.
 
-  night [on] [--until HH:MM] [--dry-run]
-        On AC only. Sets the ASUS profile to Quiet, locks (the same lock as idle), turns the screen off and
-        ends the night at --until (default: the end of the `thread budget` cap when one is set within the
-        next 14 h, else 06:00). Ends early when every Claude session has been idle for 20 minutes.
+  night [on] [--until HH:MM] [--poweroff] [--dry-run]
+        On AC only (a desktop without any power supply entry counts as AC). Sets the ASUS profile to Quiet
+        (when asusctl is there), locks (the same lock as idle), turns the screen off and ends the night at
+        --until (default: the end of the `thread budget` cap when one is set within the next 14 h, else
+        06:00). Ends early when every Claude session has been idle for 20 minutes.
+  night on --from HH:MM [--until HH:MM] [--poweroff] [--dry-run]
+        Armed for later: nothing changes now (no lock, no screen off, no profile, unlocking doesn't end
+        it). From --from on, the 5-minute check sleeps the machine once every Claude session has been idle
+        for 20 minutes, no build runs, and the owner is away: the screen has been locked for 20 minutes and
+        no Steam game runs. At --until (default the 06:00 after --from) it just ends, without sleeping.
+        Kept in armed.json, not state.json, so `thread` and `attention` don't take the owner for asleep.
   night off [--dry-run]
-        Back to the profile from before, timers gone. Also runs by itself when the lock is unlocked.
+        Back to the profile from before, timers gone. Also runs by itself when the lock is unlocked
+        (not when armed).
   night status [--json]
-        On or off, until when, and how the last night ended.
+        On, armed or off, until when, and how the last night ended.
   night check | end
-        Run by the timers: every 5 minutes, and at the end time.
+        Run by the timers: every 5 minutes, and at the end time. With --dry-run, check prints why it would
+        wait, or what it would do.
 
-The end of a night: the profile goes back, then the laptop suspends (not power off), so tmux and every
-thread survive and the morning is a resume. It never suspends while a build or a check runs: a held
-heavy.lock of a lead project, or a compiler or build tool process. Then it waits for the next check.
-Everything it does is logged to ~/.local/state/night/log. --dry-run prints the commands instead.
+The end of a night: the profile goes back, then the machine suspends, so tmux and every thread survive and
+the morning is a resume. --poweroff powers it off instead (bauarch-pc: long suspends hung the GPU on resume,
+Xid 119 on 2026-11-06 and 2026-11-07; threads come back with `thread resume`). It never sleeps while a build
+or a check runs: a held heavy.lock of a lead project, or a compiler, build tool or pacman process. Then it
+waits for the next check. Everything it does is logged to ~/.local/state/night/log. --dry-run prints the
+commands instead.
 """
 import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -31,18 +43,23 @@ STATE_DIR = os.environ.get("NIGHT_STATE_DIR") or os.path.join(
     os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "night")
 STATE = os.path.join(STATE_DIR, "state.json")
 LAST = os.path.join(STATE_DIR, "last.json")
+ARMED = os.path.join(STATE_DIR, "armed.json")      # `night on --from`: not "the owner sleeps" for thread/attention
 LOG = os.path.join(STATE_DIR, "log")
 POWER_GLOB = os.environ.get("NIGHT_POWER_GLOB", "/sys/class/power_supply/A*/online")
+BATTERY_GLOB = os.environ.get("NIGHT_BATTERY_GLOB", "/sys/class/power_supply/BAT*")
 LOCK_FILES = os.environ.get("NIGHT_LOCK_GLOB") or os.path.join(
     os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "agentic/projects/*/heavy.lock")
-CLAUDE = os.path.join(HOME, ".local/bin/claude")
+CLAUDE = os.environ.get("NIGHT_CLAUDE") or os.path.join(HOME, ".local/bin/claude")
 SELF = os.path.realpath(__file__)
 QUIET = "Quiet"
 IDLE_END = 20 * 60          # every session idle this long ends the night early
 CHECK_EVERY = "*:0/5"       # the check timer
 FIVE_HOUR_FULL = 95         # % of the 5-hour window that counts as used up
 BUILD_TOOLS = set(filter(None, os.environ["NIGHT_BUILD_TOOLS"].split(","))) if "NIGHT_BUILD_TOOLS" in os.environ \
-    else {"cargo", "rustc", "cc1", "cc1plus", "ld", "ld.lld", "mold", "make", "ninja", "cmake", "gradle", "javac"}
+    else {"cargo", "rustc", "cc1", "cc1plus", "ld", "ld.lld", "mold", "make", "ninja", "cmake", "gradle", "javac",
+          "pacman", "makepkg"}
+AWAY = float(os.environ.get("NIGHT_AWAY", 20 * 60))   # armed: the screen locked this long means the owner is gone
+GAME_PROCS = set(filter(None, os.environ.get("NIGHT_GAME_PROCS", "reaper").split(",")))  # Steam's game wrapper
 LOCK_WAIT = float(os.environ.get("NIGHT_LOCK_WAIT", "5"))
 UNITS = ("night-end.timer", "night-check.timer", "night-watch.service")   # never night-lock: that is the lock
 LOCK_PROCS = tuple(os.environ.get("NIGHT_LOCK_PROCS", "hyprlock").split(","))
@@ -97,8 +114,12 @@ def write_state(st, path=STATE):
 
 
 def on_ac():
+    """Plugged in. A desktop has no AC adapter entry and no battery: it always counts as plugged in."""
+    paths = glob.glob(POWER_GLOB)
+    if not paths and not glob.glob(BATTERY_GLOB):
+        return True
     vals = []
-    for p in glob.glob(POWER_GLOB):
+    for p in paths:
         try:
             vals.append(open(p).read().strip())
         except OSError:
@@ -106,7 +127,14 @@ def on_ac():
     return "1" in vals
 
 
+def has_asusctl():
+    return shutil.which("asusctl") is not None
+
+
 def profile():
+    """The ASUS profile now, "" without asusctl (a desktop)."""
+    if not has_asusctl():
+        return ""
     code, out = run(["asusctl", "profile", "get"], readonly=True)
     m = re.search(r"Active profile:\s*(\w+)", out)
     return m.group(1) if m else ""
@@ -169,8 +197,9 @@ def stop_units(keep=()):
     run(["systemctl", "--user", "reset-failed", "night-end.service", "night-check.service", "night-watch.service"])
 
 
-def locked():
-    """A lock screen is up: hyprlock or the Quickshell lock."""
+def lock_pids():
+    """Processes of a lock screen: hyprlock or the Quickshell lock."""
+    out = []
     for p in glob.glob("/proc/[0-9]*/cmdline"):
         try:
             cmd = open(p, "rb").read().replace(b"\0", b" ").decode("utf-8", "ignore").strip()
@@ -179,8 +208,50 @@ def locked():
         if not cmd:
             continue
         if os.path.basename(cmd.split()[0]) in LOCK_PROCS or QS_LOCK.match(cmd):
-            return True
+            out.append(int(p.split("/")[2]))
+    return out
+
+
+def locked():
+    return bool(lock_pids())
+
+
+def lock_age():
+    """Seconds the screen has been locked (by the age of the oldest lock process), None when it isn't."""
+    try:
+        btime = next(float(l.split()[1]) for l in open("/proc/stat") if l.startswith("btime "))
+    except (OSError, StopIteration, ValueError):
+        return None
+    ages = []
+    for pid in lock_pids():
+        try:
+            start = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+        except (OSError, IndexError, ValueError):
+            continue
+        ages.append(time.time() - (btime + start / os.sysconf("SC_CLK_TCK")))
+    return max(ages) if ages else None
+
+
+def game_running():
+    for p in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            if open(p).read().strip() in GAME_PROCS:
+                return True
+        except OSError:
+            pass
     return False
+
+
+def owner_here():
+    """Why the owner may be at the machine (armed mode), "" when they are away."""
+    if game_running():
+        return "a Steam game runs"
+    age = lock_age()
+    if age is None:
+        return "the screen is not locked"
+    if age < AWAY:
+        return f"the screen locked for {age // 60:.0f} of {AWAY // 60:.0f} min"
+    return ""
 
 
 def builds():
@@ -226,35 +297,74 @@ def busy_sessions():
             if a.get("status") == "busy" or a.get("state") in ("busy", "working", "running")]
 
 
-def schedule(until):
+def schedule(until, watch=True):
     stop_units()
     when = datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M:00")
     run(["systemd-run", "--user", "--unit", "night-end", "--collect", "--on-calendar", when,
          "--timer-property=AccuracySec=30s", SELF, "end"], check=True)
     run(["systemd-run", "--user", "--unit", "night-check", "--collect", "--on-calendar", CHECK_EVERY,
          "--timer-property=AccuracySec=30s", SELF, "check"], check=True)
-    run(["systemd-run", "--user", "--unit", "night-watch", "--collect", SELF, "watch"], check=True)
+    if watch:
+        run(["systemd-run", "--user", "--unit", "night-watch", "--collect", SELF, "watch"], check=True)
+
+
+def current():
+    """The night that is on, or armed: (state, path), or (None, None)."""
+    for path in (STATE, ARMED):
+        st = read_state(path)
+        if st:
+            return st, path
+    return None, None
+
+
+def opt(args, name):
+    if name not in args:
+        return None
+    i = args.index(name)
+    if i + 1 >= len(args):
+        sys.exit(f"night: {name} takes HH:MM")
+    return args[i + 1]
+
+
+def stamp(t):
+    return f"{datetime.fromtimestamp(t):%a %H:%M}"
+
+
+ACTION_TEXT = {"suspend": "suspend", "poweroff": "power off"}
 
 
 def cmd_on(args):
-    until_arg = None
-    if "--until" in args:
-        i = args.index("--until")
-        if i + 1 >= len(args):
-            sys.exit("night: --until takes HH:MM")
-        until_arg = args[i + 1]
+    until_arg, from_arg = opt(args, "--until"), opt(args, "--from")
+    action = "poweroff" if "--poweroff" in args else "suspend"
     t = now()
-    st = read_state()
+    st, path = current()
     if st:
-        print(f"Night mode is already on (since {st['since_text']}, until {st['until_text']}). `night off` ends it.")
+        what = "armed" if path == ARMED else "on"
+        print(f"Night mode is already {what} (since {st['since_text']}, until {st['until_text']}). `night off` "
+              f"ends it.")
         return 0
     if not on_ac():
         sys.exit("night: on battery. Night mode only runs on AC; plug the laptop in first.")
+    if from_arg:
+        start = at_clock(from_arg, t)
+        until = at_clock(until_arg or "06:00", start)
+        st = {"armed": True, "since": t, "since_text": stamp(t), "from": start, "from_text": stamp(start),
+              "until": until, "until_text": stamp(until), "profile": None, "action": action, "idle_since": None}
+        write_state(st, ARMED)
+        schedule(until, watch=False)
+        log(f"armed: from {st['from_text']} until {st['until_text']}, then {ACTION_TEXT[action]}")
+        print(f"Night mode armed: nothing changes before {st['from_text']}. From then on it will "
+              f"{ACTION_TEXT[action]} once every Claude session has been idle for {IDLE_END // 60} min, no build "
+              f"runs, the screen has been locked for {AWAY // 60:.0f} min and no Steam game runs. At "
+              f"{st['until_text']} it just ends. `night off` disarms it.")
+        return 0
     until = at_clock(until_arg, t) if until_arg else default_until(t)
-    prev = profile() or "Balanced"
-    run(["asusctl", "profile", "set", QUIET], check=True)
-    st = {"since": t, "since_text": f"{datetime.fromtimestamp(t):%a %H:%M}", "until": until,
-          "until_text": f"{datetime.fromtimestamp(until):%a %H:%M}", "profile": prev, "idle_since": None}
+    prev = profile()
+    if has_asusctl():
+        prev = prev or "Balanced"
+        run(["asusctl", "profile", "set", QUIET], check=True)
+    st = {"since": t, "since_text": stamp(t), "until": until, "until_text": stamp(until), "profile": prev or None,
+          "action": action, "idle_since": None}
     write_state(st)
     schedule(until)
     # The lock idle.sh uses, in the user manager (it has Hyprland's environment). Not `loginctl lock-sessions`:
@@ -270,63 +380,104 @@ def cmd_on(args):
         if not lock_ok:
             log(f"no lock seen {LOCK_WAIT:g} s after starting agentic-lock (journalctl --user -u night-lock)")
     run(["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "off" })'])
-    log(f"on: profile {prev} -> {QUIET}, until {st['until_text']}")
+    log(f"on: profile {prev} -> {QUIET}, until {st['until_text']}" if prev else f"on: until {st['until_text']}")
     if not lock_ok:
         print("night: WARNING: no lock screen came up within a few seconds; the screen is off but maybe not "
               "locked. Check: journalctl --user -u night-lock", file=sys.stderr)
-    print(f"Night mode on: profile {QUIET} (was {prev}), {'locked' if lock_ok else 'lock not confirmed'}, screen off. It ends at {st['until_text']}, or "
-          f"earlier once every Claude session has been idle for {IDLE_END // 60} min: profile back to {prev}, "
-          f"then suspend (not during a build or check). Unlocking ends it too.")
+    prof = f"profile {QUIET} (was {prev}), " if prev else ""
+    back = f"profile back to {prev}, then " if prev else ""
+    print(f"Night mode on: {prof}{'locked' if lock_ok else 'lock not confirmed'}, screen off. It ends at "
+          f"{st['until_text']}, or earlier once every Claude session has been idle for {IDLE_END // 60} min: "
+          f"{back}{ACTION_TEXT[action]} (not during a build or check). Unlocking ends it too.")
     return 0
 
 
-def end_night(st, why, suspend):
-    """Profile back, timers gone, state to last.json, then (maybe) suspend."""
-    run(["asusctl", "profile", "set", st.get("profile") or "Balanced"])
+def live_threads():
+    """`thread list` names of running threads with their state, for the log before a power off."""
+    try:
+        r = subprocess.run([os.path.join(HOME, ".local/bin/thread"), "list", "--json"], capture_output=True,
+                           text=True, timeout=20)
+        ts = json.loads(r.stdout or "[]")
+        return ", ".join(f"{x['name']} ({x.get('state') or '?'})" for x in ts if x.get("status") == "running")
+    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
+        return "?"
+
+
+def end_night(st, why, action):
+    """Profile back, timers gone, state to last.json, then (maybe) suspend or power off. action: None, "suspend"
+    or "poweroff"."""
+    if st.get("profile") and has_asusctl():
+        run(["asusctl", "profile", "set", st["profile"]])
     keep = ("night-watch.service",) if os.environ.get("NIGHT_IN_WATCH") else ()
     stop_units(keep)
-    last = dict(st, ended=now(), ended_text=f"{datetime.fromtimestamp(now()):%a %H:%M}", how=why,
-                suspended=bool(suspend))
+    last = dict(st, ended=now(), ended_text=stamp(now()), how=why, suspended=action == "suspend",
+                ended_with=action)
     write_state(last, LAST)
     if not DRY:
-        try:
-            os.remove(STATE)
-        except OSError:
-            pass
-    log(f"end: {why}; profile back to {st.get('profile') or 'Balanced'}" + ("; suspend" if suspend else ""))
-    if suspend:
-        code, _ = run(["systemctl", "suspend"])
+        for path in (STATE, ARMED):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    back = f"; profile back to {st['profile']}" if st.get("profile") else ""
+    if action == "poweroff":
+        log(f"end: {why}{back}; power off (threads: {live_threads()})")
+    else:
+        log(f"end: {why}{back}" + ("; suspend" if action else ""))
+    if action:
+        code, _ = run(["systemctl", action])
         if code:
-            log(f"systemctl suspend failed (exit {code}); the laptop stays on")
+            log(f"systemctl {action} failed (exit {code}); the machine stays on")
 
 
 def cmd_off(args):
-    st = read_state()
+    st, path = current()
     if not st:
         print("Night mode is off.")
         return 0
     why = "unlocked" if os.environ.get("NIGHT_IN_WATCH") else "night off"
-    end_night(st, why, suspend=False)
-    print(f"Night mode off: profile back to {st.get('profile') or 'Balanced'}.")
+    end_night(st, why, action=None)
+    print(f"Night mode off: profile back to {st['profile']}." if st.get("profile") else
+          ("Night mode disarmed." if path == ARMED else "Night mode off."))
     return 0
 
 
+def say(st, text):
+    """What a check decided: printed with --dry-run, logged when it changes."""
+    if DRY:
+        print(text)
+    elif st.get("said") != text:
+        log("check: " + text.replace("would wait", "waits", 1))
+    st["said"] = text
+
+
 def cmd_check(args, at_end=False):
-    st = read_state()
+    st, path = current()
     if not st:
         stop_units()
         return 0
     t = now()
+    armed = path == ARMED
+    action = st.get("action") or "suspend"
+    if armed and t < st["from"] - 30:
+        if DRY:
+            print(f"would wait: armed, nothing happens before {st['from_text']}")
+        return 0
     b = builds()
     due = at_end or t >= st["until"] - 30
     if due:
+        if armed:                                     # armed: the end just ends, it never sleeps then
+            end_night(st, "the end time", action=None)
+            return 0
         if b:
             if not st.get("end_due"):
                 log(f"end due, waiting for: {', '.join(b)}")
             st["end_due"] = True
-            write_state(st)
+            write_state(st, path)
+            if DRY:
+                print(f"would wait: end due, waiting for {', '.join(b)}")
             return 0
-        end_night(st, "the end time", suspend=True)
+        end_night(st, "the end time", action=action)
         return 0
     busy = busy_sessions()
     if st.get("held_5h") and t >= st["held_5h"] + 120 and not st.get("told_5h"):
@@ -343,14 +494,26 @@ def cmd_check(args, at_end=False):
                 f"{datetime.fromtimestamp(hold):%H:%M}: staying up for that")
         st["held_5h"] = hold
         st["idle_since"] = None
+        say(st, f"would wait: the 5-hour window resets at {datetime.fromtimestamp(hold):%H:%M}")
     elif b or busy is None or busy:
         st["idle_since"] = None
+        why = ([f"build: {', '.join(b)}"] if b else []) + \
+              (["`claude agents` can't say"] if busy is None else [f"working: {', '.join(busy)}"] if busy else [])
+        say(st, "would wait: " + "; ".join(why))
     else:
         st["idle_since"] = st.get("idle_since") or t
-        if t - st["idle_since"] >= IDLE_END:
-            end_night(st, f"every session idle for {IDLE_END // 60} min", suspend=True)
+        idle = t - st["idle_since"]
+        here = owner_here() if armed else ""
+        if idle >= IDLE_END and not here:
+            if DRY:
+                print(f"would {ACTION_TEXT[action]}: every session idle for {idle // 60:.0f} min, no build"
+                      + (", the owner is away" if armed else ""))
+                return 0
+            end_night(st, f"every session idle for {IDLE_END // 60} min", action=action)
             return 0
-    write_state(st)
+        why = [] if idle >= IDLE_END else [f"every session idle for {idle // 60:.0f} of {IDLE_END // 60} min"]
+        say(st, "would wait: " + "; ".join(why + ([here] if here else [])))
+    write_state(st, path)
     return 0
 
 
@@ -375,21 +538,30 @@ def cmd_watch(args):
 
 
 def cmd_status(args):
-    st, last = read_state(), read_state(LAST)
+    st, path = current()
+    last = read_state(LAST)
     if "--json" in args:
-        print(json.dumps({"on": bool(st), "state": st, "last": last}))
+        print(json.dumps({"on": path == STATE, "armed": path == ARMED, "state": st, "last": last}))
         return 0
     if st:
+        action = ACTION_TEXT[st.get("action") or "suspend"]
         idle = f", every session idle since {datetime.fromtimestamp(st['idle_since']):%H:%M}" \
             if st.get("idle_since") else ""
+        said = f" Last check: {st['said']}." if st.get("said") else ""
+        if path == ARMED:
+            print(f"Night mode armed (since {st['since_text']}): from {st['from_text']} until {st['until_text']}, "
+                  f"{action} once every session has been idle {IDLE_END // 60} min, no build runs and the screen "
+                  f"has been locked {AWAY // 60:.0f} min{idle}.{said}")
+            return 0
+        prof = f" (profile {QUIET}, back to {st['profile']})" if st.get("profile") else ""
         due = ", end due, waiting for a build" if st.get("end_due") else ""
-        print(f"Night mode on since {st['since_text']}, until {st['until_text']} (profile {QUIET}, "
-              f"back to {st['profile']}){idle}{due}.")
+        print(f"Night mode on since {st['since_text']}, until {st['until_text']}{prof}, then {action}{idle}{due}.")
     else:
         print("Night mode is off.")
         if last:
-            print(f"Last night: {last['since_text']} to {last['ended_text']}, ended by {last['how']}"
-                  + (", then suspended." if last.get("suspended") else "."))
+            how = {"suspend": ", then suspended.", "poweroff": ", then powered off."}.get(
+                last.get("ended_with") or ("suspend" if last.get("suspended") else None), ".")
+            print(f"Last night: {last['since_text']} to {last['ended_text']}, ended by {last['how']}{how}")
     return 0
 
 
@@ -407,7 +579,7 @@ def main():
     fn = {"on": cmd_on, "off": cmd_off, "status": cmd_status, "check": cmd_check, "watch": cmd_watch,
           "end": lambda r: cmd_check(r, at_end=True)}.get(cmd)
     if not fn:
-        sys.exit("usage: night [on] [--until HH:MM] [--dry-run] | off | status [--json]")
+        sys.exit("usage: night [on] [--from HH:MM] [--until HH:MM] [--poweroff] [--dry-run] | off | status [--json]")
     return fn(rest)
 
 
