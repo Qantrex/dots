@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Switch the Keychron Q1's lighting over VIA raw HID (needs the udev rule for vendor 3434).
+
+q1-light work     solid white, full brightness
+q1-light show     mint splash ripple from each pressed key
+q1-light toggle   switch between the two
+q1-light get      print the current values
+"""
+import glob, os, select, sys, time
+
+CH = 3  # VIA channel: qmk_rgb_matrix
+BRIGHTNESS, EFFECT, SPEED, COLOR = 1, 2, 3, 4
+SOLID, SOLID_SPLASH = 1, 22  # effect numbers in the Q1 v1 firmware
+MINT = (110, 150)            # hue, saturation (0-255), matched to the mint keycaps
+
+MODES = {
+    "work": [(EFFECT, SOLID), (COLOR, 0, 0), (BRIGHTNESS, 255)],
+    "show": [(EFFECT, SOLID_SPLASH), (COLOR, *MINT), (BRIGHTNESS, 255)],
+}
+
+
+def find():
+    for h in glob.glob("/sys/class/hidraw/hidraw*"):
+        try:
+            if "Keychron" in open(h + "/device/uevent").read() and \
+                    b"\x06\x60\xff" in open(h + "/device/report_descriptor", "rb").read():
+                return "/dev/" + os.path.basename(h)
+        except OSError:
+            pass
+
+
+def cmd(fd, *b):
+    os.write(fd, bytes([0, *b] + [0] * (32 - len(b))))
+    if not select.select([fd], [], [], 1)[0]:
+        raise IOError("no answer from the keyboard")
+    return os.read(fd, 32)
+
+
+def session(fn):
+    for _ in range(5):
+        path = find()
+        try:
+            if not path:
+                raise IOError("Keychron Q1 not connected")
+            fd = os.open(path, os.O_RDWR)
+            try:
+                return fn(fd)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            err = e
+            time.sleep(0.5)
+    sys.exit(f"q1-light: {err}")
+
+
+def get(fd, vid):
+    return list(cmd(fd, 0x08, CH, vid)[3:5])
+
+
+def apply(fd, mode):
+    for v in MODES[mode]:
+        cmd(fd, 0x07, CH, *v)
+    cmd(fd, 0x09, CH)  # save, so it survives a replug
+    return mode
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else "toggle"
+    if arg == "get":
+        print(session(lambda fd: {n: get(fd, v) for n, v in
+                                  [("brightness", BRIGHTNESS), ("effect", EFFECT), ("speed", SPEED), ("color", COLOR)]}))
+    elif arg == "toggle":
+        print(session(lambda fd: apply(fd, "work" if get(fd, EFFECT)[0] == SOLID_SPLASH else "show")))
+    elif arg in MODES:
+        print(session(lambda fd: apply(fd, arg)))
+    else:
+        sys.exit(__doc__)
+
+
+main()

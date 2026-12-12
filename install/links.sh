@@ -35,6 +35,7 @@ LINKS=(
   ".local/bin/dock|bin"
   ".local/bin/thread|bin"
   ".local/bin/run-logged|bin"
+  ".local/bin/q1-light|bin"
   ".local/bin/attention|bin"
   ".local/share/attention|bin"
   ".local/bin/vault-sync|bin"

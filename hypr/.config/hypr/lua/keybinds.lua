@@ -185,6 +185,11 @@ hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd(string.format(brightness, "-"))
 hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd(apps.touchpad .. " toggle"),
     { description = "Toggle touchpad" })
 
+-- Keychron Q1: Fn+Esc sends F13 (XF86Tools under xkb); q1-light switches the
+-- lighting between solid white (work) and the mint splash (show).
+hl.bind("XF86Tools", hl.dsp.exec_cmd("~/.local/bin/q1-light toggle"),
+    { description = "Keyboard light: work / show" })
+
 -- Player controls (playerctl).
 hl.bind("XF86AudioNext",  hl.dsp.exec_cmd("playerctl next"),       { locked = true })
 hl.bind("XF86AudioPause", hl.dsp.exec_cmd("playerctl play-pause"), { locked = true })
