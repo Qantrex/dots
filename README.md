@@ -214,7 +214,8 @@ The Keychron Q1's Fn layer sends F13-F16, which Hyprland binds (no `SUPER`):
 | `Fn+Home` | End (the Q1 ISO has no End key) |
 
 The keymap is stored in the keyboard. `q1 keys` compares it with the list in `bin/.local/bin/q1` and
-`q1 keys apply` writes it back, for example after a factory reset. The lighting goes dark while every
+`q1 keys apply` writes it back, for example after a factory reset; `q1 keys stock` returns to the map as it came
+(`bin/.local/share/q1/keymap-stock.json`). The lighting goes dark while every
 screen is off and comes back with them (`q1 light follow`, `q1-light.service`). `q1` talks to the keyboard
 over VIA raw HID, which needs the udev rule from `sudo ~/.config/scripts/setup-input-devices.sh` (the
 installer offers it; it also allows ATK Hub in Chrome for the ATK mouse).

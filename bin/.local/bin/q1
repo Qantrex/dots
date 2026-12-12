@@ -11,6 +11,8 @@ q1 light follow    keep the light off while every screen is off (q1-light.servic
 q1 keys            compare the Fn-layer keys below with the keyboard
 q1 keys apply      write the ones that differ, then read them back
 q1 keys dump FILE  save the whole keymap as JSON (layers x rows x cols)
+q1 keys load FILE  write a saved keymap back (only the keys that differ)
+q1 keys stock      load ../share/q1/keymap-stock.json: the map as it came, read 2026-12-12
 
 The keymap lives in the keyboard's EEPROM; KEYS below is the record of what this setup changed.
 A factory reset (Fn+J+Z for 4 s) brings back the stock map; `q1 keys apply` restores ours.
@@ -29,6 +31,7 @@ KEYS = {
     (3, 3, 14): (END, "Fn+Home  End"),
 }
 ROWS, COLS = 6, 15
+STOCK = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/q1/keymap-stock.json")
 
 # --- lighting -----------------------------------------------------------------------------------
 CH = 3  # VIA channel: qmk_rgb_matrix
@@ -178,6 +181,17 @@ def keys(fd, write):
     return "\n".join(rows), diff
 
 
+def load(fd, path):
+    km, n = json.load(open(path)), 0
+    for l, layer in enumerate(km):
+        for r, row in enumerate(layer):
+            for c, code in enumerate(row):
+                if int.from_bytes(cmd(fd, 0x04, l, r, c)[4:6], "big") != code:
+                    cmd(fd, 0x05, l, r, c, code >> 8, code & 0xFF)
+                    n += 1
+    return f"{n} keys written from {path}"
+
+
 def dump(fd, out):
     layers = cmd(fd, 0x11)[1]
     total, buf = layers * ROWS * COLS * 2, b""
@@ -212,6 +226,9 @@ def main(a):
     elif what == "keys":
         if arg == "dump" and len(a) > 2:
             return print(session(lambda fd: dump(fd, a[2])))
+        if arg in ("load", "stock") and (len(a) > 2 or arg == "stock"):
+            path = STOCK if arg == "stock" else a[2]
+            return print(session(lambda fd: load(fd, path)))
         if arg in ("", "check", "apply"):
             text, diff = session(lambda fd: keys(fd, arg == "apply"))
             print(text)
