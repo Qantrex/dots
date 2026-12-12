@@ -151,20 +151,23 @@ def screens_on():
 
 
 def follow():
-    done = None  # (hidraw path, state) last applied
+    done = None    # (hidraw path, state) last applied
+    failed = {}    # (hidraw path, state) -> when to try again (no udev rule yet: no access)
     while True:
         path = find()
         if path:
             want = "on" if screens_on() else "off"
-            if done != (path, want):
+            key = (path, want)
+            if done != key and failed.get(key, 0) <= time.monotonic():
                 try:
                     session(dark if want == "off" else light, tries=2)
-                    done = (path, want)
+                    done = key
                     print(f"q1 light {want}", flush=True)
                 except OSError as e:
-                    print(f"q1 light {want}: {e}", file=sys.stderr, flush=True)
+                    failed[key] = time.monotonic() + 60
+                    print(f"q1 light {want}: {e} (next try in 60 s)", file=sys.stderr, flush=True)
         else:
-            done = None
+            done, failed = None, {}
         time.sleep(1.5)
 
 
