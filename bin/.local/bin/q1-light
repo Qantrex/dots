@@ -2,7 +2,7 @@
 """Switch the Keychron Q1's lighting over VIA raw HID (needs the udev rule for vendor 3434).
 
 q1-light work     solid white, full brightness
-q1-light show     mint glow spreading from every pressed key
+q1-light show     mint splash ripple from the pressed key
 q1-light toggle   switch between the two
 q1-light get      print the current values
 """
@@ -10,12 +10,12 @@ import glob, os, select, sys, time
 
 CH = 3  # VIA channel: qmk_rgb_matrix
 BRIGHTNESS, EFFECT, SPEED, COLOR = 1, 2, 3, 4
-SOLID, MULTIWIDE = 1, 19  # effect numbers in the Q1 v1 firmware (no multisplash built in)
+SOLID, SOLID_SPLASH = 1, 22  # effect numbers in the Q1 v1 firmware
 MINT = (110, 150)            # hue, saturation (0-255), matched to the mint keycaps
 
 MODES = {
     "work": [(EFFECT, SOLID), (COLOR, 0, 0), (BRIGHTNESS, 255)],
-    "show": [(EFFECT, MULTIWIDE), (COLOR, *MINT), (BRIGHTNESS, 255)],
+    "show": [(EFFECT, SOLID_SPLASH), (COLOR, *MINT), (BRIGHTNESS, 255)],
 }
 
 
@@ -70,7 +70,7 @@ def main():
         print(session(lambda fd: {n: get(fd, v) for n, v in
                                   [("brightness", BRIGHTNESS), ("effect", EFFECT), ("speed", SPEED), ("color", COLOR)]}))
     elif arg == "toggle":
-        print(session(lambda fd: apply(fd, "work" if get(fd, EFFECT)[0] == MULTIWIDE else "show")))
+        print(session(lambda fd: apply(fd, "work" if get(fd, EFFECT)[0] == SOLID_SPLASH else "show")))
     elif arg in MODES:
         print(session(lambda fd: apply(fd, arg)))
     else:

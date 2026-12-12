@@ -203,7 +203,7 @@ git show 8122bbf:hypr/.config/hypr/_backup-hyprlang-2026-09-23/hyprland.conf
 the control centre (a crossed-out mouse in the bar means it is off). The state survives reloads and reboots
 (`~/.config/scripts/touchpad.sh`).
 
-On the Keychron Q1, `Fn+Esc` sends F13 and switches its lighting between solid white and a mint glow from every keypress
+On the Keychron Q1, `Fn+Esc` sends F13 and switches its lighting between solid white and a mint splash
 (`q1-light work|show|toggle`; it talks to the keyboard over VIA raw HID, which needs a udev rule giving the
 logged-in user access to vendor 3434's hidraw devices).
 
