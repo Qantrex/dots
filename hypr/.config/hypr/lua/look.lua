@@ -24,8 +24,10 @@ hl.config({
         -- Resize windows by dragging borders/gaps.
         resize_on_border = false,
 
-        -- See https://wiki.hypr.land/configuring/extra/tearing/ before enabling.
-        allow_tearing = false,
+        -- Only windows with the `immediate` rule may tear (rules.lua: Krunker). The main screen
+        -- reports no working VRR over HDMI, so tearing is the only way to cut vsync lag in that game
+        -- (owner, 2026-12-13). Everything else stays tear-free.
+        allow_tearing = true,
 
         layout = "dwindle",
 

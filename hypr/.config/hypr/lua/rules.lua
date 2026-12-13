@@ -116,3 +116,12 @@ hl.layer_rule({
     blur         = true,
     ignore_alpha = 0.5,
 })
+
+-- Krunker (Crankshaft client, runs under XWayland): may tear, for the lowest input lag at uncapped
+-- FPS. Works only with general.allow_tearing (look.lua) and in fullscreen.
+hl.window_rule({
+    name  = "krunker-tearing",
+    match = { class = "^(crankshaft)$" },
+
+    immediate = true,
+})
