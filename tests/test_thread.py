@@ -369,6 +369,66 @@ class WatchBase(unittest.TestCase):
             return []
 
 
+class StepDisplayTest(WatchBase):
+    """progress, list and list --json show "step 4 of ~7, updated 40 min ago", never a percent, and mark a working
+    thread whose counter hasn't moved past the p90 step gap (2026-12-15: the main chat read 2/7 for a thread at 4/7)."""
+
+    def setup(self, step_ago, since_ago, state="working", gaps=None, progress="4/7 tests"):
+        now = time.time()
+        self.threads([("demo", progress, "busy" if state == "working" else "idle")])
+        ts = [now - 86400]                                     # another session's step calls, `gaps` apart
+        for g in gaps or []:
+            ts.append(ts[-1] + g)
+        events = [{"thread": "other", "session": "s-other", "event": "step", "ts": t} for t in ts]
+        events.append({"thread": "demo", "session": "s-demo", "event": "start", "ts": now - 5 * 3600})
+        events.append({"thread": "demo", "session": "s-demo", "event": "step", "ts": now - step_ago, "done": 4,
+                       "total": 7})
+        os.makedirs(os.path.dirname(self.e.log), exist_ok=True)
+        with open(self.e.log, "w") as f:
+            f.writelines(json.dumps(dict(e, model="opus")) + "\n" for e in events)
+        d = os.path.join(self.e.dir, "state", "agentic", "progress")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "demo.json"), "w") as f:
+            json.dump({"name": "demo", "state": state, "detail": "Bash: make", "at": now, "since": now - since_ago}, f)
+
+    def row(self):
+        return [r for r in json.loads(self.e.run("list", "--json")) if r["name"] == "demo"][0]
+
+    def test_steps_show_as_step_of_about_with_their_age_and_no_percent(self):
+        self.setup(step_ago=40 * 60, since_ago=45 * 60)
+        for out in (self.e.run("progress"), self.e.run("progress", "--brief"), self.e.run("list")):
+            self.assertIn("step 4 of ~7, updated 40 min ago", out)
+            self.assertNotIn("stale", out)
+            self.assertNotIn("%  ", out)
+            self.assertNotIn("\u2588", out)
+        self.assertIn("next: tests", self.e.run("progress"))
+        r = self.row()
+        self.assertEqual((r["step"], r["total"], r["step_minutes"], r["step_stale"]), (4, 7, 40, False))
+
+    def test_a_working_thread_without_a_step_past_fifty_minutes_is_stale(self):
+        self.setup(step_ago=70 * 60, since_ago=80 * 60)
+        for out in (self.e.run("progress"), self.e.run("progress", "--brief"), self.e.run("list")):
+            self.assertIn("step 4 of ~7, updated 1 h 10 min ago", out)
+            self.assertIn("step counter stale (no `thread step` for 1 h 10 min, usually under 50 min), check its "
+                          "screen", out)
+        self.assertTrue(self.row()["step_stale"])
+
+    def test_a_new_job_in_a_running_session_or_an_idle_thread_is_not_stale(self):
+        self.setup(step_ago=3 * 3600, since_ago=10 * 60, progress="7/7 done")    # new job 10 min ago
+        out = self.e.run("progress")
+        self.assertIn("all 7 steps done, updated 3 h 0 min ago", out)
+        self.assertNotIn("stale", out)
+        self.setup(step_ago=3 * 3600, since_ago=3 * 3600, state="idle")
+        self.assertNotIn("stale", self.e.run("progress"))
+        self.assertFalse(self.row()["step_stale"])
+
+    def test_the_threshold_is_the_p90_step_gap_from_the_log(self):
+        self.setup(step_ago=25 * 60, since_ago=30 * 60, gaps=[10 * 60] * 30)     # p90 10 min, kept at 20 at least
+        self.assertIn("usually under 20 min", self.e.run("progress"))
+        self.setup(step_ago=25 * 60, since_ago=30 * 60, gaps=[10 * 60] * 5)      # too few gaps: 50 min
+        self.assertNotIn("stale", self.e.run("progress"))
+
+
 class WatchTest(WatchBase):
     def test_idle_at_the_prompt_never_stalls_only_a_turn_that_runs(self):
         # willhaben on 2026-11-21: idle at 5/6, waiting until the owner frees Chrome, flagged at 17:14 and 17:34
@@ -1553,7 +1613,7 @@ class PeerViewTest(TwoMachineBase):
         self.assertEqual(v["threads"][0]["detail"], "Bash: make [31mtest second line")
         self.assertEqual(list(v["leads"]), ["shop"])              # a name that is no slug is dropped
         out = self.run_on("lap", "progress", "--brief")
-        self.assertIn("Other machine PC (0 min ago): demo working for 10 min, step 1/3", out)
+        self.assertIn("Other machine PC (0 min ago): demo working for 10 min, step 1 of ~3", out)
         self.assertIn("project shop 3/7: step 4: checkout", out)
         self.assertIn("PC (0 min ago): demo working", self.run_on("lap", "progress"))
 

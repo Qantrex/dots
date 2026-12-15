@@ -86,8 +86,13 @@
                                              says so, with how long the turn runs). --now (threads only) presses
                                              Esc first: the running tool stops, its command ends, and the message
                                              arrives at once; exit 6 when the turn did not stop (nothing typed)
-  thread progress [--brief]                  what each running thread is doing right now: state, how long, steps
-                                             done (4/7, 57 %), last action, its share of the weekly limit.
+  thread progress [--brief]                  what each running thread is doing right now: state, how long, its
+                                             step ("step 4 of ~7, updated 40 min ago": steps are checkpoints of
+                                             uneven size, so no percent), last action, its share of the weekly
+                                             limit. A working thread with no `thread step` for longer than the
+                                             p90 gap between step calls (durations.jsonl, about 50 min) is marked
+                                             "step counter stale, check its screen"; `list` shows the same and
+                                             `list --json` has step_minutes and step_stale.
                                              Also the other machines' threads and lead projects with the age of
                                              their answer, or since when they don't answer (`thread peers`)
                                              A turn ended with Esc runs no Stop hook: list, progress and watch
@@ -1333,12 +1338,12 @@ def stuck_on_error(name, t, p, path, err, now):
                    stdin=subprocess.DEVNULL, capture_output=True)
 
 
-def list_row(t, ag, wins):
+def list_row(t, ag, wins, clock=None):
     """One thread for `thread list --json`: the state file's fields plus the live state, progress as numbers
     (step, total, next), the label of its last stop (signal) and the minutes since its transcript changed."""
     st = steps(t)
     row = dict(t, state=live_state(t, ag, wins), step=st[0] if st else None, total=st[1] if st else None,
-               next=st[2] if st else "", signal=None, quiet_minutes=None)
+               next=st[2] if st else "", signal=None, quiet_minutes=None, step_minutes=None, step_stale=False)
     try:
         row["signal"] = json.load(open(os.path.join(PROGRESS, t["name"] + ".json"))).get("signal")
     except (OSError, ValueError, KeyError):
@@ -1348,6 +1353,11 @@ def list_row(t, ag, wins):
             row.pop(k, None)
         row.update(step=None, total=None, next="", signal=None)
         return row
+    if t.get("origin") != "bare":
+        clock = clock or step_clock()
+        stepped = clock[0].get(t["name"], (None, None))[0]
+        row["step_minutes"] = int((time.time() - stepped) // 60) if stepped and st else None
+        row["step_stale"] = bool(step_text(t, row["state"], clock, working_since(t["name"]))[1])
     tpath = (glob.glob(os.path.join(HOME, ".claude/projects/*", t.get("session", "x") + ".jsonl")) or [""])[0]
     if tpath:
         try:
@@ -1362,8 +1372,9 @@ def cmd_list(args):
     settle(ag, wins)
     track_bare(ag, wins)
     ts = all_threads(archived="--all" in args)
+    clock = step_clock()
     if "--json" in args:
-        print(json.dumps([list_row(t, ag, wins) for t in ts]))
+        print(json.dumps([list_row(t, ag, wins, clock) for t in ts]))
         return
     if not ts:
         print("No threads. Start one: thread start <name> <folder> [model] -- <brief>")
@@ -1372,7 +1383,11 @@ def cmd_list(args):
         st = live_state(t, ag, wins)
         where = t.get("folder", "").replace(HOME, "~", 1)
         vs = f"   bare run vs {t.get('vs', '?').replace(HOME, '~', 1)}" if t.get("origin") == "bare" else ""
-        print(f"{t['name']:33} {st:10} {t.get('model', ''):7} {where:40} {t.get('updated', '')}{vs}")
+        how, note = ("", "") if vs or silent(t) else step_text(t, st, clock, working_since(t["name"]))
+        print(f"{t['name']:33} {st:10} {t.get('model', ''):7} {where:40} {t.get('updated', '')}{vs}"
+              + (f"   {how}" if how else ""))
+        if note:
+            print(f"{'':33} {note}")
 
 
 def ago(t):
@@ -1386,6 +1401,61 @@ def steps(fm):
     if not m or not int(m.group(2)):
         return None
     return int(m.group(1)), int(m.group(2)), m.group(3)
+
+
+STALE_DEFAULT = 50 * 60        # p90 gap between `thread step` calls on 2026-12-15 (40 sessions, 406 gaps)
+
+
+def step_clock(events=None):
+    """({thread: (last step time, last start or resume time)}, stale threshold in seconds) from durations.jsonl,
+    for display only. The threshold is the p90 gap between step calls of one session (at least 20 gaps, kept
+    between 20 min and 2 h), else STALE_DEFAULT. Steps are checkpoints of uneven size the thread picks itself,
+    so the display says "step 4 of ~7" and how old that is, never a percent (2026-12-15: the main chat reported a
+    thread at 2/7 from the counter while it was at 4/7)."""
+    events = load_events() if events is None else events
+    last, by_session = {}, {}
+    for e in events:
+        ev = e.get("event")
+        if ev in ("step", "start", "resume"):
+            step, begun = last.get(e["thread"], (None, None))
+            last[e["thread"]] = (e["ts"], begun) if ev == "step" else (step, e["ts"])
+        if ev == "step":
+            by_session.setdefault(e.get("session") or e["thread"], []).append(e["ts"])
+    gaps = sorted(b - a for ts in by_session.values() for a, b in zip(ts, ts[1:]))
+    stale = min(max(gaps[int(0.9 * (len(gaps) - 1))], 20 * 60), 2 * 3600) if len(gaps) >= 20 else STALE_DEFAULT
+    return last, stale
+
+
+def step_text(t, state, clock, since=None, now=None):
+    """("step 4 of ~7, updated 40 min ago", stale note or "") for a thread with steps, else ("", stale note or "").
+    The note: a thread working for over the threshold without a `thread step` (counted from the last step, start,
+    resume, or the start of this working stretch `since`, whichever is latest: a new job sent into a running
+    session keeps the old counter, and that alone isn't stale)."""
+    now = now or time.time()
+    since_ = lambda x: ago(time.time() - (now - x))          # ago() counts from the real clock
+    last, stale = clock
+    stepped, begun = last.get(t.get("name"), (None, None))
+    st = steps(t)
+    text = ""
+    if st:
+        done, total, _ = st
+        text = f"all {total} steps done" if done >= total else f"step {done} of ~{total}"
+        if stepped:
+            text += ", updated " + ("just now" if now - stepped < 60 else since_(stepped) + " ago")
+    ref = max(x for x in (stepped, begun, since, 0) if x is not None)
+    note = ""
+    if state == "working" and ref and now - ref > stale:
+        note = (f"step counter stale (no `thread step` for {since_(ref)}, usually under {stale // 60:.0f} min), "
+                f"check its screen")
+    return text, note
+
+
+def working_since(name):
+    """When the thread's current state began, from its progress file (the bar's), or None."""
+    try:
+        return float(json.load(open(os.path.join(PROGRESS, name + ".json"))).get("since") or 0) or None
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def idle_between_jobs(name, st, fm=None):
@@ -1545,6 +1615,7 @@ def cmd_progress(args):
             print(("Other machine " if "--brief" in args else "") + l)
         return
     rows.sort(reverse=True)
+    clock = step_clock()
     if "--brief" in args:
         rows = [r for r in rows if r[2] != "idle" or (r[0] and time.time() - r[0] < 3600)]
         if budget:
@@ -1563,7 +1634,9 @@ def cmd_progress(args):
         print("Threads right now (from code): " + "; ".join(
             f"{n} {s}" if silent(t) else
             f"{n} {s}" + (f" for {ago(since)}" if since else "") + (f" ({h})" if (h := hung_note(t)) else "")
-            + (f", step {st[0]}/{st[1]}" if (st := steps(t)) else "") + (f", last: {d[:80]}" if d else "")
+            + (f", {how}" if (how := step_text(t, s, clock, since)[0]) and t.get("origin") != "bare" else "")
+            + (f" ({note})" if (note := step_text(t, s, clock, since)[1]) and t.get("origin") != "bare" else "")
+            + (f", last: {d[:80]}" if d else "")
             for at, n, s, since, d, m, t in rows))
         for l in others:
             print("Other machine " + l)
@@ -1583,15 +1656,15 @@ def cmd_progress(args):
             print(f"{n:33} {s:10} {'':14} {m:6} (silent thread: dock show {n})")
             continue
         st = steps(t)
-        if st:
-            done, total, nxt = st
-            pct = round(100 * done / total)
-            bar = "█" * round(10 * done / total) + "░" * (10 - round(10 * done / total))
-            how = f"{bar} {done}/{total} {pct:3} %" + (f"  next: {nxt}" if nxt and done < total else "")
-        elif t.get("origin") == "bare":
+        note = ""
+        if t.get("origin") == "bare":
             how = f"bare run vs {t.get('vs', '?').replace(HOME, '~', 1)} (no steps: it runs untouched)"
         else:
-            how = "no steps recorded yet"
+            how, note = step_text(t, s, clock, since)
+            if st:
+                how += f"  next: {st[2]}" if st[2] and st[0] < st[1] else ""
+            else:
+                how = "no steps recorded yet"
         cost = ""
         if cu and t.get("session"):
             try:
@@ -1600,6 +1673,8 @@ def cmd_progress(args):
             except Exception:
                 pass
         print(f"{n:33} {s:10} {('for ' + ago(since)) if since else '':14} {m:6} {how}{cost}")
+        if note:
+            print(f"{'':33} {note}")
         if h := hung_note(t):
             print(f"{'':33} {h}")
         if d:
@@ -2840,7 +2915,7 @@ def peer_summary(h, now=None):
         if r.get("since") and r["state"] == "working":
             s += f" for {ago(r['since'])}"
         if r.get("total"):
-            s += f", step {r['step']}/{r['total']}"
+            s += f", step {r['step']} of ~{r['total']}"
         if r.get("detail"):
             s += f", last: {r['detail'][:60]}"
         parts.append(s)
