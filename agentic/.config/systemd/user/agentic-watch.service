@@ -6,3 +6,5 @@ Type=oneshot
 ExecStart=%h/.local/bin/thread watch
 # Peer messages another machine kept for this one (only hosts in ~/.config/peer/collect; a failure is ignored)
 ExecStart=-%h/.local/bin/peer collect --all
+# The other machines' Claude spending for claude-usage's calibration (at most every 15 min; a failure is ignored)
+ExecStart=-%h/.local/bin/claude-usage fetch

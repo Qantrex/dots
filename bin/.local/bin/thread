@@ -4838,11 +4838,12 @@ WEEK_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME,
 CONSULT = os.path.join(DATA, "consult")
 PROJECTS_DIR = os.path.join(HOME, ".claude", "projects")
 MAIN_DIR = os.path.join(DATA, "main")
-SCAN_VERSION = 1
+SCAN_VERSION = 2
 # Messages typed by code, not by the owner: inbox lines and other [tagged] lines, answer rounds, a profile's start task, slash commands
-# and other tags, interrupts, and the protocol block of a thread's brief.
+# and other tags, interrupts, the protocol block of a thread's brief, and handover()'s note that closes a dialog
+# while the owner is away (consult 2026-12-15: 7 of them counted as owner prompts).
 CODE_LINES = ("[", "Answers from the owner", "First: ", "<", "/", "[Request interrupted", "Another Claude session",
-              "Caveat:")
+              "Caveat:", "The owner is away (", "The owner answers through the main chat now")
 SEND_RE = re.compile(r"(?:^|[;&|(\s])thread\s+send\s+(?:--now\s+)?['\"]?([\w.-]+)['\"]?\s+(.*)", re.S)
 HEREDOC_RE = re.compile(r"^[\"']?\$\(\s*cat\s+<<-?\s*['\"]?\w+['\"]?[^\n]*\n")
 SUB_RE = re.compile(r"(?:^|[;&|(`]|&&|\s)thread\s+([a-z][a-z-]*)\b")
@@ -5003,7 +5004,9 @@ def settings_advisor():
 # Consult 2026-12-07: also a lead's or the main chat's own name in front ("demo-lead: ...", "demo-lead here.",
 # "main-chat: ..."), the other machine's main chat ("From the PC main chat (host): ...") and a relay that quotes
 # the owner further in ("This session ends at ... (owner, word for word: ...").
-RELAY_TEXT = re.compile(r"^\s*(owner,? word for word|new job from the owner|from the (\w+'?s? )?main[- ]chat\b)"
+# Consult 2026-12-15: "Owner's decisions on ..." and "The owner's answers ..." relays of answers asked in the main chat.
+RELAY_TEXT = re.compile(r"^\s*(owner,? word for word|new job from the owner|from the (\w+'?s? )?main[- ]chat\b"
+                        r"|(the )?owner'?s (decisions|answers|picks)\b)"
                         r"|\bnote from (the )?main[- ]chat\b|\bowner,? word for word\b", re.I)
 SENDER_HEAD = re.compile(r"^\s*([a-z0-9][a-z0-9._-]*)(:\s| here\b)")
 
@@ -5079,7 +5082,26 @@ def week_data(since, until=None):
                   if os.path.getmtime(a) >= since]
         reqs = [r for s in [top] + agents for r in s["reqs"] if in_win(r[0], since, until)]
         sessions[sid] = {"sid": sid, "path": f, "thread": th, "main": os.path.realpath(os.path.dirname(f)) == main_proj,
-                         "scan": top, "reqs": reqs}
+                         "scan": top, "reqs": reqs, "mtime": os.path.getmtime(f)}
+    # A session continued in a new transcript file copies the old file's entries with their times (consult
+    # 2026-12-15: one main chat session in two files counted five prompts and their dollars twice). Each entry
+    # counts once, in the older file.
+    seen = {k: set() for k in ("reqs", "prompts", "gaps", "compact", "sends")}
+
+    def once(kind, items, key):
+        out = []
+        for x in items:
+            k = key(x)
+            if k not in seen[kind]:
+                seen[kind].add(k)
+                out.append(x)
+        return out
+    for s in sorted(sessions.values(), key=lambda s: s["mtime"]):
+        sc = s["scan"]
+        s["scan"] = dict(sc, prompts=once("prompts", sc["prompts"], lambda p: (p["t"], p["src"], p.get("key", ""))),
+                         gaps=once("gaps", sc["gaps"], tuple), compact=once("compact", sc["compact"], lambda t: t),
+                         sends=once("sends", sc["sends"], lambda x: tuple(x[:3])))
+        s["reqs"] = once("reqs", s["reqs"], tuple)
     # Every send in the window and the day before, by target ("main-chat" is the main chat, like "main").
     sends = {}
     for s in sessions.values():
@@ -5106,9 +5128,11 @@ def week_data(since, until=None):
         s["dollars"] = sum(r[2] for r in s["reqs"])
         s["advisor"] = sum(1 for r in s["reqs"] if r[1].endswith("(advisor)"))
         s["advisor_dollars"] = sum(r[2] for r in s["reqs"] if r[1].endswith("(advisor)"))
-        s["work"] = sum(min(g, e - since) for e, g in s["scan"]["gaps"] if since < e <= until)
         ts = [r[0] for r in s["reqs"]]
         s["first"], s["last"] = (min(ts), max(ts)) if ts else (None, None)
+        # Never more than its first to last request in the window (consult 2026-12-15: "82 h" of work in 1 h 32).
+        s["work"] = min(sum(min(g, e - since) for e, g in s["scan"]["gaps"] if since < e <= until),
+                        s["last"] - s["first"] if ts else 0)
         s["owner"] = sum(1 for p, w in zip(s["scan"]["prompts"], s["who"]) if w == "owner" and in_win(p["t"], since, until))
         s["compact"] = sum(1 for t in s["scan"]["compact"] if in_win(t, since, until))
     events = [e for e in load_events() if in_win(e["ts"], since, until)]
@@ -5140,12 +5164,12 @@ def week_data(since, until=None):
         lasts = [s["last"] for s in ss if s["last"]]
         relays = sum(1 for x in sends.get(name, []) if x[3] == "main" and in_win(x[0], since, until))
         d = sum(s["dollars"] for s in ss)
+        wall = (max(lasts) - min(firsts)) if firsts else 0
         rows.append({"thread": name, "area": area_of(fm.get("folder", "")) if fm.get("folder") else "?",
                      "model": model, "effort": effort, "advisor": adv, "logged": logged,
                      "private": private(fm or {"name": name}),
                      "sessions": sum(1 for s in ss if s["reqs"]), "dollars": round(d, 2), "week_percent": pct(d),
-                     "work": sum(s["work"] for s in ss),
-                     "wall": (max(lasts) - min(firsts)) if firsts else 0, "stops": stops,
+                     "work": min(sum(s["work"] for s in ss), wall), "wall": wall, "stops": stops,
                      "owner": sum(s["owner"] for s in ss), "relays": relays,
                      "advisor_calls": sum(s["advisor"] for s in ss),
                      "advisor_dollars": round(sum(s["advisor_dollars"] for s in ss), 2),
@@ -5272,9 +5296,12 @@ CONSULTS = os.path.join(CONSULT, "consults.json")
 TAGS = {
     "progress": re.compile(r"\b(progress|pro+g+r?e?s+|prog|how far|status|eta|still (running|working)|is it done|"
                            r"what is (still )?(open|unfinished)|in progress|still (at|on) step|"
-                           r"how('?s| is| are)\b.{0,60}\bgoing)\b", re.I),
+                           r"how('?s| is| are)\b.{0,60}\bgoing)\b"
+                           # asks about the other machine (consult 2026-12-15): "is the peer still working", "pc done yet?"
+                           r"|\b(peer|pc)\b.{0,60}\b(progress|work\w*|finish\w*|done|no answer)\b"
+                           r"|\b(progress|working|finished|no answer|check on)\b.{0,60}\b(peer|pc)\b", re.I),
     "show": re.compile(r"\b(show (me|it|the|them)|let me see|i want to see|where is the|look at this|open it)\b", re.I),
-    "correction": re.compile(r"^(no\b|nope\b|not\b|dont\b|don't\b|didnt\b|didn't\b|i didnt\b|i said\b|wrong\b|stop\b|"
+    "correction": re.compile(r"^(no\b(?! answer)|nope\b|not\b|dont\b|don't\b|didnt\b|didn't\b|i didnt\b|i said\b|wrong\b|stop\b|"
                              r"instead\b|undo\b|revert\b)|\b(i didn'?t say|doesn'?t make (any )?sense|not what i|"
                              r"that'?s not|thats not)\b", re.I),
     "usage": re.compile(r"\b(weekly (limit|usage)|session limit|5.?hour|usage cap|cap (at|to)|use (it )?up|"
@@ -5336,10 +5363,36 @@ def owner_messages(w):
     return out
 
 
+def machines_usage(w):
+    """What the meter counts besides this machine's transcripts: {"other": the other machines' dollars (cached by
+    `claude-usage fetch`), "known_until": up to when, "home": the homelab agent's dollars, "meter": the points the
+    weekly meter moved}; None for what claude-usage can't give."""
+    cu = usage_module()
+    out = {"other": None, "known_until": None, "home": None, "meter": None}
+    if not cu:
+        return out
+    try:
+        if cu.peer_hosts():
+            out["known_until"] = cu.peer_cover()
+            out["other"] = cu.peer_dollars(w["since"], w["until"]) if out["known_until"] else None
+        else:
+            out["other"] = 0.0
+        out["home"] = sum(d for ts, _m, d, _j in cu.pi_usage()[0] if in_win(ts, w["since"], w["until"]))
+        out["meter"] = cu.meter_points(w["since"], w["until"])
+    except Exception:
+        pass
+    return out
+
+
 def consult_metrics(w, msgs):
-    """Headline numbers per day, so windows of different length compare."""
+    """Headline numbers per day, so windows of different length compare. week_percent_per_day is every machine
+    the meter counts (this one, the other machines, the homelab agent) at claude-usage's rate; it should land near
+    meter_points_per_day, the meter's own movement (consult 2026-12-15: 45 against 9.6 a day)."""
     days = max((w["until"] - w["since"]) / 86400, 0.01)
     t, m = w["total"], w["main"]
+    mu = w.get("machines") or machines_usage(w)
+    ppp = w.get("per_percent")
+    every = (t["dollars"] + mu["other"] + (mu["home"] or 0)) / ppp if ppp and mu["other"] is not None else None
     main_msgs = [x for x in msgs if x["where"] == "main"]
     per = lambda x: None if x is None else round(x / days, 2)
     count = lambda tag, ms: sum(1 for x in ms if tag in x["tags"])
@@ -5347,7 +5400,9 @@ def consult_metrics(w, msgs):
     starts = sum(1 for e in load_events() if e.get("event") == "start" and in_win(e["ts"], w["since"], w["until"]))
     return {
         "days": round(days, 2),
-        "week_percent_per_day": per(t["week_percent"]),
+        "meter_points_per_day": per(mu["meter"]),
+        "week_percent_per_day": per(every),
+        "this_machine_percent_per_day": per(t["week_percent"]),
         "threads_percent_per_day": per(t["threads_percent"]),
         "main_percent_per_day": per(m["week_percent"]),
         "advisor_share": round(t["advisor_percent"] / t["week_percent"], 3)
@@ -5427,7 +5482,14 @@ def hm(ts):
 
 
 def write_pack(since, until, prev):
+    cu = usage_module()
+    try:
+        if cu:
+            cu.fetch_peers()            # the other machines' spending, for the rate and week_percent_per_day
+    except Exception:
+        pass
     w = week_data(since, until)
+    w["machines"] = machines_usage(w)
     msgs = owner_messages(w)
     met = consult_metrics(w, msgs)
     day = datetime.fromtimestamp(until).strftime("%Y-%m-%d")
@@ -5441,6 +5503,15 @@ def write_pack(since, until, prev):
          "SendMessage, inbox line, answer round or brief explains. Tags are keyword guesses: check them in the "
          "transcript before you quote one as evidence (`thread consult --around \"YYYY-MM-DD HH:MM\"` prints the "
          "exchange around a time). Times are local.", ""]
+    mu = w["machines"]
+    known = mu["known_until"]
+    L += ["Usage: meter_points_per_day is the weekly meter's own movement (status line history). week_percent_per_day "
+          f"prices every machine's requests at ${w['per_percent'] or 0:.2f} per point: this one ${w['total']['dollars']:.0f}, "
+          + ("the other machines not known (they never answered `peer usage`)" if mu["other"] is None else
+             f"the other machines ${mu['other']:.0f}"
+             + (f" (known up to {hm(known)}" + (", so the end of the window is missing)" if known < until else ")")
+                if known and known != float("inf") else ""))
+          + f", the homelab agent ${mu['home'] or 0:.0f}. The two should agree within about 20 %.", ""]
     L += ["## 1. Headline numbers per day", "", "| metric | " + ("previous consult | " if prev else "") + "now |",
           "|---|" + ("---|" if prev else "") + "---|"]
     pm = (prev or {}).get("metrics") or {}

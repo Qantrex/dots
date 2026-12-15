@@ -35,7 +35,11 @@ class Env:
         self.dir = tempfile.mkdtemp(prefix="thread-test-")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTIC_", "CLAUDE"))}
         self.env.update(HOME=self.dir, XDG_DATA_HOME=os.path.join(self.dir, "data"),
-                        XDG_STATE_HOME=os.path.join(self.dir, "state"), XDG_CACHE_HOME=os.path.join(self.dir, "cache"))
+                        XDG_STATE_HOME=os.path.join(self.dir, "state"), XDG_CACHE_HOME=os.path.join(self.dir, "cache"),
+                        XDG_CONFIG_HOME=os.path.join(self.dir, ".config"),
+                        # claude-usage never reaches the homelab or another machine from a test
+                        USAGE_HOMELAB_BIN=os.path.join(self.dir, "no-homelab-agent"),
+                        USAGE_PEER_BIN=os.path.join(self.dir, "no-peer"))
         self.threads = os.path.join(self.dir, "data", "agentic", "threads")
         self.log = os.path.join(self.dir, "data", "agentic", "durations.jsonl")
         self.projects = os.path.join(self.dir, ".claude", "projects", "-tmp-demo")
@@ -2188,6 +2192,41 @@ class WeekTest(unittest.TestCase):
         self.assertEqual({t["thread"]: t["dollars"] for t in again["threads"]},
                          {t["thread"]: t["dollars"] for t in w["threads"]})
 
+    def test_a_session_continued_in_a_second_file_counts_once(self):
+        """consult 2026-12-15: a continued session's new file copies the old entries with their times, and one main
+        chat session in two files counted its prompts and dollars twice."""
+        first = [prompt(0, "first ask"), usage(5, "m-r1"), prompt(60, "second ask"), usage(65, "m-r2")]
+        self.main_transcript("m1", first)
+        os.utime(os.path.join(self.main_dir, "m1.jsonl"), (T0 + 100, T0 + 100))
+        one = self.week()["main"]
+        self.main_transcript("m2", first + [prompt(120, "third ask"), usage(125, "m-r3")])
+        os.utime(os.path.join(self.main_dir, "m2.jsonl"), (T0 + 200, T0 + 200))
+        both = self.week()["main"]
+        self.assertEqual((one["owner"], both["owner"]), (2, 3))
+        self.assertAlmostEqual(both["dollars"], one["dollars"] * 1.5, delta=0.011)     # rounded to cents
+
+    def test_the_away_note_and_an_owners_decisions_relay_are_no_owner_prompts(self):
+        self.e.state("demo", "s1")
+        self.e.transcript("s1", [
+            prompt(5, "brief (You are thread 'demo')"), usage(6, "r1"),
+            prompt(100, "The owner is away (the screen is locked) and did not answer your questions in this window, "
+                        "so the dialog was closed. Send the same questions with `thread ask` now"), usage(105, "r2"),
+            prompt(200, "Owner's decisions on the plan, asked in the main chat: A, then B"), usage(205, "r3"),
+            prompt(300, "make it blue please"), usage(305, "r4")])
+        self.e.events([{"thread": "demo", "session": "s1", "event": "start", "ts": 0}])
+        self.assertEqual({t["thread"]: t for t in self.week()["threads"]}["demo"]["owner"], 1)
+
+    def test_work_time_never_exceeds_wall_time(self):
+        """consult 2026-12-15: "82 h 48" of work in "1 h 32" of wall time."""
+        self.e.state("demo", "s1")
+        talk = lambda sec: {"type": "assistant", "timestamp": iso(sec), "message": {"content": [
+            {"type": "text", "text": "x"}]}}
+        self.e.transcript("s1", [prompt(0, "go"), talk(10), result(20000, "t1", "ok"), talk(20010),
+                                 usage(30000, "r1"), usage(30060, "r2")])
+        r = {t["thread"]: t for t in self.week()["threads"]}["demo"]
+        self.assertEqual(r["wall"], 60)
+        self.assertEqual(r["work"], 60)
+
 
 class ConsultTest(WeekTest):
     """thread consult: the pack with the owner's words and tags, closing with decisions, the next pack's check."""
@@ -2294,6 +2333,44 @@ class ConsultTest(WeekTest):
         self.assertNotIn("word for word", p)                            # the main chat's relays
         self.assertIn("make it blue please", p)
         self.assertIn("| repeats_per_day | 0.0 |", p)
+
+    def test_progress_asks_about_the_other_machine_are_tagged(self):
+        self.main_transcript("m1", [prompt(0, "is the peer still working?"), usage(5, "m-r1"),
+                                    prompt(60, "no answer from the pc yet?"), usage(65, "m-r2"),
+                                    prompt(120, "my pc is loud"), usage(125, "m-r3")])
+        self.consult("--since", "2026-01-05", "--until", "2026-01-06")
+        p = self.pack("2026-01-06")
+        self.assertIn("[progress] is the peer still working?", p)
+        self.assertIn("[progress] no answer from the pc yet?", p)
+        self.assertNotIn("[progress] my pc is loud", p)
+
+    def test_the_pack_puts_every_machine_next_to_the_meter(self):
+        """consult 2026-12-15: the pack priced only this machine's dollars at a rate measured against the whole
+        account's meter, 45 % a day against 9.6 meter points."""
+        since = datetime(2026, 1, 5).timestamp()
+        reset = T0 + 3 * 86400
+        os.makedirs(os.path.join(self.e.dir, "state", "agentic"), exist_ok=True)
+        with open(os.path.join(self.e.dir, "state", "agentic", "usage.log"), "w") as f:
+            for t, wk in ((since - 3600, 10), (T0, 12), (T0 + 3600, 14), (T0 + 3700, 11)):   # 11: a stale session
+                f.write(f"{int(t)} 1 {int(reset)} {wk} {int(reset)}\n")
+        cache = os.path.join(self.e.dir, "cache", "agentic")
+        os.makedirs(cache, exist_ok=True)
+        with open(os.path.join(cache, "claude-usage-calibration.json"), "w") as f:
+            json.dump({"v": 2, "week": 2.0, "5h": 0.5, "checked": time.time()}, f)
+        os.makedirs(os.path.join(self.e.dir, ".config", "peer"))
+        with open(os.path.join(self.e.dir, ".config", "peer", "collect"), "w") as f:
+            f.write("# hosts\nother-box here\n")
+        stub = os.path.join(self.e.dir, "no-peer")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\n[ \"$1 $2\" = \"usage other-box\" ] || exit 2\n"
+                    f"echo '{{\"generated\": 0, \"buckets\": {{\"{int(T0)}\": 26.0}}}}'\n")
+        os.chmod(stub, 0o755)
+        self.main_transcript("m1", [prompt(0, "go"), usage(5, "m-r1")])
+        self.consult("--since", "2026-01-05", "--until", "2026-01-06")
+        met = json.load(open(os.path.join(self.e.dir, "data", "agentic", "consult", "2026-01-06.json")))["metrics"]
+        self.assertEqual(met["meter_points_per_day"], 4.0)
+        self.assertAlmostEqual(met["week_percent_per_day"], met["this_machine_percent_per_day"] + 13.0, places=1)
+        self.assertIn("the other machines $26 (known up to", self.pack("2026-01-06"))
 
     def test_around_prints_the_exchange(self):
         self.main_transcript("m1", [prompt(0, "where is the drone?"), usage(30, "m-r1", "Here it is."),

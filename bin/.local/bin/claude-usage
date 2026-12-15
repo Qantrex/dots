@@ -11,11 +11,17 @@
                                        what a fan-out of N agents costs, from past agents' average
   claude-usage session <id-prefix>     cost of one session (with its agents); a full id is fast,
                                        and with --json prints {"dollars", "week_percent"}
+  claude-usage fetch [--force]         read the other machines' spending (hosts in ~/.config/peer/collect)
+                                       with `peer usage`, at most every 15 min; `thread watch`'s service runs it
+  claude-usage dollars --since <unix>  this machine's own spending in 10-minute buckets, as JSON (what
+                                       `peer usage` asks the other machine for)
 
 Plan limits are not published in tokens. API prices are only a proxy; `calibrate` checks how
-well it fits. Usage outside these transcripts (another machine) is not seen, except the homelab
-agent: `homelab-agent` reads its usage over ssh (cached), shown as its own block with its own cost
-figure (Claude Code's total_cost_usd), and counted in `calibrate` since it uses the same plan.
+well it fits. The meter counts the whole account, so `calibrate` adds what the other machines
+spent (cached by `fetch`) and measures only up to the last time every one of them answered; one
+that never answered keeps the last good value. The homelab agent: `homelab-agent` reads its usage
+over ssh (cached), shown as its own block with its own cost figure (Claude Code's total_cost_usd),
+and counted in `calibrate` since it uses the same plan.
 """
 import argparse
 import glob
@@ -36,9 +42,17 @@ PRICES = {
     "haiku": (0.10, 0.50, 0.01, 0.125, 0.20),
 }
 FALLBACK_PER_PERCENT = 13.0   # $ per 1 % of the weekly limit, measured 2026-11-18
+# Rates in the cache from before the other machines were counted (2026-12-15: $3.59 against about $13.6) are dropped.
+CACHE_VERSION = 2
 PROJECTS = os.path.expanduser("~/.claude/projects")
 LOG = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agentic", "usage.log")
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "agentic", "claude-usage-calibration.json")
+PEER_CACHE = os.path.join(os.path.dirname(CACHE), "claude-usage-peers.json")
+PEER_CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "peer", "collect")
+BUCKET = 600            # seconds per bucket of `dollars`
+PEER_DAYS = 15          # what `fetch` asks for: this window and the last one
+PEER_KEEP = 30 * 86400  # buckets older than this are dropped from the cache
+PEER_EVERY = 900        # `fetch` asks each machine at most this often
 
 
 def family(model):
@@ -123,7 +137,8 @@ def pi_usage():
     """The homelab agent's runs: (time, model, dollars, job), plus the export's info. Cached per process."""
     global _PI
     if _PI is None:
-        exe = os.path.join(os.path.dirname(os.path.realpath(__file__)), "homelab-agent")
+        exe = os.environ.get("USAGE_HOMELAB_BIN") or os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                                                   "homelab-agent")
         d = {}
         try:
             d = json.loads(subprocess.run([exe, "json"], capture_output=True, text=True, timeout=5).stdout or "{}")
@@ -144,14 +159,117 @@ def pi_usage():
     return _PI
 
 
+def peer_hosts():
+    """The other machines: the first word of each line in peer's collect file."""
+    try:
+        lines = open(PEER_CONF, encoding="utf-8").read().splitlines()
+    except OSError:
+        return []
+    return [ln.split()[0] for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+def buckets(rows):
+    b = defaultdict(float)
+    for r in rows:
+        b[int(r[0] // BUCKET * BUCKET)] += r[2]
+    return {str(k): round(v, 4) for k, v in sorted(b.items())}
+
+
+def load_peers():
+    try:
+        c = json.load(open(PEER_CACHE))
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def fetch_peers(force=False):
+    """Ask every other machine for its own spending (`peer usage`), at most every 15 minutes per machine. The
+    cache keeps {host: {"fetched": time the answer covers, "buckets": {start: dollars}, "tried", "error"}}; an
+    answer covers up to the moment it was asked for. A machine that does not answer keeps its old data."""
+    hosts = peer_hosts()
+    if not hosts:
+        return {}
+    c = load_peers()
+    exe = os.environ.get("USAGE_PEER_BIN") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "peer")
+    changed = False
+    for h in hosts:
+        e = dict(c.get(h) or {})
+        now = time.time()
+        if not force and now - max(e.get("fetched", 0), e.get("tried", 0)) < PEER_EVERY:
+            continue
+        since = now - PEER_DAYS * 86400
+        d, err = None, ""
+        try:
+            r = subprocess.run([exe, "usage", h, str(int(since))], capture_output=True, text=True, timeout=90,
+                               env=dict(os.environ, PEER_TIMEOUT=os.environ.get("PEER_TIMEOUT", "40")))
+            if r.returncode == 0:
+                d = json.loads(r.stdout)
+            else:
+                err = (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
+        except (OSError, subprocess.SubprocessError, ValueError) as ex:
+            err = str(ex) or type(ex).__name__
+        if isinstance(d, dict) and isinstance(d.get("buckets"), dict):
+            keep = {k: v for k, v in (e.get("buckets") or {}).items() if now - PEER_KEEP <= float(k) < since}
+            keep.update({str(k): float(v) for k, v in d["buckets"].items()})
+            e = {"fetched": now, "buckets": dict(sorted(keep.items(), key=lambda kv: float(kv[0])))}
+        else:
+            e["tried"], e["error"] = now, err[:200]
+        c[h] = e
+        changed = True
+    if changed:
+        try:
+            os.makedirs(os.path.dirname(PEER_CACHE), exist_ok=True)
+            json.dump(c, open(PEER_CACHE + ".tmp", "w"))
+            os.replace(PEER_CACHE + ".tmp", PEER_CACHE)
+        except OSError:
+            pass
+    return {h: c.get(h) or {} for h in hosts}
+
+
+def peer_dollars(start, end, peers=None):
+    """What the other machines spent between start and end, from the cache."""
+    peers = load_peers() if peers is None else peers
+    return sum(float(v) for h in peer_hosts() for k, v in ((peers.get(h) or {}).get("buckets") or {}).items()
+               if start <= float(k) <= end)
+
+
+def peer_cover(peers=None):
+    """Up to when the other machines' spending is known: the oldest answer (no machines: always)."""
+    peers = load_peers() if peers is None else peers
+    return min(((peers.get(h) or {}).get("fetched", 0) for h in peer_hosts()), default=float("inf"))
+
+
+def meter_points(since, until=None, log=None):
+    """How many points the weekly meter moved between since and until, across resets: per window its highest
+    reading by `until` minus its highest reading by `since` (0 for a window that began after since)."""
+    until = time.time() if until is None else until
+    log = read_log() if log is None else log
+    total = 0.0
+    for reset in sorted({r[4] for r in log if r[4]}):
+        start = reset - 7 * 86400
+        if reset < since or start > until:
+            continue
+        rows = [r for r in log if r[4] == reset and r[0] <= until]
+        if not rows:
+            continue
+        top = max(r[3] for r in rows)
+        before = [r[3] for r in rows if r[0] <= since]
+        base = max(before) if before else (0 if start >= since else min(r[3] for r in rows))
+        total += max(top - base, 0)
+    return total
+
+
 def per_percent(which="week"):
     """$ per 1 % of the weekly (or 5-hour) limit: the window measurement, else its last good value, else the
     fallback. Cached for 15 minutes, so `thread progress` stays fast."""
     c = load_cache()
-    if time.time() - c.get("checked", 0) > 900:
+    if time.time() - c.get("checked", 0) > 900 or c.get("v") != CACHE_VERSION:
         calibrate_values()
         c = load_cache()
-    return c.get(which) or (FALLBACK_PER_PERCENT if which == "week" else FALLBACK_PER_PERCENT / 7)
+    if c.get("v") == CACHE_VERSION and c.get(which):
+        return c[which]
+    return FALLBACK_PER_PERCENT if which == "week" else FALLBACK_PER_PERCENT / 7
 
 
 def load_cache():
@@ -199,16 +317,29 @@ def window_reading(log, ip, ia):
 
 
 def calibrate_values(verbose=False):
-    """$ per 1 % from the window itself: everything spent since the window started (laptop transcripts plus
-    the homelab agent) divided by the meter's percent. Used when the meter shows 5 % or more; below that the
-    last good value stays (cache), then the fallback. The old step median is printed only as a cross-check."""
+    """$ per 1 % from the window itself: everything spent since the window started (this machine's transcripts,
+    the other machines' cached spending and the homelab agent) divided by the meter's percent, read at the
+    last time every other machine answered. Used when the meter shows 5 % or more; below that, or when another
+    machine never answered, the last good value stays (cache), then the fallback. The old step median is
+    printed only as a cross-check."""
     log = read_log()
     cache = load_cache()
+    if cache.get("v") != CACHE_VERSION:
+        cache = {"v": CACHE_VERSION}
     result = {}
-    if log:
+    peers = load_peers()
+    cover = peer_cover(peers)
+    if verbose and peer_hosts():
+        for h in peer_hosts():
+            e = peers.get(h) or {}
+            print(f"{h}: " + (f"spending known up to {datetime.fromtimestamp(e['fetched']):%m-%d %H:%M}"
+                              if e.get("fetched") else "no answer yet")
+                  + (f"; last try {datetime.fromtimestamp(e['tried']):%m-%d %H:%M} failed ({e.get('error', '')})"
+                     if e.get("tried", 0) > e.get("fetched", 0) else ""))
+    if log and cover:
         pi, _, gen = pi_usage()
         for name, ip, ia, length in (("5h", 1, 2, 5 * 3600), ("week", 3, 4, 7 * 86400)):
-            w = window_reading(log, ip, ia)
+            w = window_reading([r for r in log if r[0] <= cover], ip, ia)
             if not w:
                 continue
             reset, top, at = w
@@ -220,16 +351,21 @@ def calibrate_values(verbose=False):
                 continue
             laptop = sum(r[2] for r in load(start) if r[0] <= at)
             home = sum(d for t, m, d, j in pi if start <= t <= at)
-            result[name] = (laptop + home) / top
+            other = peer_dollars(start, at, peers)
+            result[name] = (laptop + home + other) / top
             if verbose:
-                print(f"{name:5} 1 % ≈ ${result[name]:.2f}  (${laptop + home:.0f} since "
-                      f"{datetime.fromtimestamp(start):%a %m-%d %H:%M}, of which homelab agent ${home:.2f}, "
+                print(f"{name:5} 1 % ≈ ${result[name]:.2f}  (${laptop + home + other:.0f} since "
+                      f"{datetime.fromtimestamp(start):%a %m-%d %H:%M}, of which other machines ${other:.2f}, "
+                      f"homelab agent ${home:.2f}, "
                       f"meter {top:.0f} % at {datetime.fromtimestamp(at):%m-%d %H:%M}; whole percent, so ±{50 / top:.0f} % of this value)")
         if verbose:
             if gen:
                 print(f"Homelab agent counted up to its export of {datetime.fromtimestamp(gen):%m-%d %H:%M}.")
             else:
                 print("Without the homelab agent (no data from `homelab-agent`), so 1 % is a floor.")
+    elif log and verbose:
+        print("Another machine never answered `peer usage` (claude-usage fetch), so the meter can't be split; "
+              "keeping the last good value or the fallback.")
     cache.update(result)
     cache["checked"] = time.time()
     if result:
@@ -366,8 +502,13 @@ def report_window(ppp):
     laptop = sum(r[2] for r in load(start))
     pi, _, _ = pi_usage()
     home = sum(d for t, m, d, j in pi if t >= start)
-    print(f"\nSince the weekly reset ({datetime.fromtimestamp(start):%a %m-%d %H:%M}): ${laptop + home:.0f} "
-          f"≈ {(laptop + home) / ppp:.1f} % of a week; the meter said {top:.0f} % at {datetime.fromtimestamp(at):%H:%M}")
+    other = peer_dollars(start, time.time())
+    cover = peer_cover()
+    known = (f", other machines ${other:.0f} up to {datetime.fromtimestamp(cover):%m-%d %H:%M}"
+             if peer_hosts() and cover else ", other machines not known" if peer_hosts() else "")
+    print(f"\nSince the weekly reset ({datetime.fromtimestamp(start):%a %m-%d %H:%M}): ${laptop + home + other:.0f} "
+          f"≈ {(laptop + home + other) / ppp:.1f} % of a week{known}; the meter said {top:.0f} % at "
+          f"{datetime.fromtimestamp(at):%H:%M}")
 
 
 def report_pi(since, days, laptop, ppp):
@@ -465,18 +606,32 @@ def cmd_session(prefix):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", nargs="?", default="report", choices=["report", "calibrate", "estimate", "session"])
+    ap.add_argument("cmd", nargs="?", default="report", choices=["report", "calibrate", "estimate", "session",
+                                                           "fetch", "dollars"])
     ap.add_argument("arg", nargs="?")
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--agents", type=int, default=10)
     ap.add_argument("--model", default="opus", choices=list(PRICES))
+    ap.add_argument("--since", type=float)
+    ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
     if a.cmd == "report":
         cmd_report(a.days)
+    elif a.cmd == "dollars":
+        since = a.since if a.since is not None else time.time() - PEER_DAYS * 86400
+        print(json.dumps({"generated": time.time(), "since": since, "buckets": buckets(load(since))}))
+    elif a.cmd == "fetch":
+        for h, e in fetch_peers(force=a.force).items():
+            ok = e.get("fetched", 0) >= e.get("tried", 0)
+            print(f"{h}: " + (f"known up to {datetime.fromtimestamp(e['fetched']):%m-%d %H:%M}, "
+                              f"${sum(e.get('buckets', {}).values()):.2f} in the cache" if ok and e.get("fetched")
+                              else f"no answer ({e.get('error', '')})"))
     elif a.cmd == "calibrate":
+        fetch_peers()
         if not calibrate_values(verbose=True):
-            print(f"Not enough history in {LOG} yet; it grows while Claude sessions run.")
+            print(f"No measured value yet, so 1 % of a week counts as the fallback ${FALLBACK_PER_PERCENT:.2f} "
+                  f"(meter history: {LOG}).")
     elif a.cmd == "estimate":
         cmd_estimate(a.agents, a.model)
     elif a.cmd == "session":
