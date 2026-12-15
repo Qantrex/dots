@@ -27,6 +27,7 @@ BarItem {
     }
     readonly property int working: ClaudeThreads.working
     readonly property bool active: needs.length > 0 || ClaudeThreads.live.length > 0 || ClaudeUsage.high
+        || ClaudePeers.working > 0
     readonly property string first: needs.length > 0 ? needs[0].target : "main"
     readonly property color tint: needs.length > 0 ? Theme.gold : (working > 0 ? Theme.fg : Theme.fgMuted)
 
@@ -37,6 +38,7 @@ BarItem {
         if (ClaudeThreads.tooltip !== "") parts.push("Threads\n" + ClaudeThreads.tooltip);
         if (ClaudeThreads.staleTooltip !== "") parts.push("Still open from before (atlas queue)\n" + ClaudeThreads.staleTooltip);
         if (ClaudeLeads.tooltip !== "") parts.push("Projects\n" + ClaudeLeads.tooltip);
+        if (ClaudePeers.tooltip !== "") parts.push("Other machines\n" + ClaudePeers.tooltip);
         if (ClaudeUsage.high) parts.push("Usage\n" + ClaudeUsage.tooltip);
         parts.push("Click: show it in my terminal · middle: its own terminal · right: dismiss waiting");
         return parts.join("\n\n");
