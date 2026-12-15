@@ -2378,36 +2378,44 @@ def open_round(name):
     return r if r and r.get("questions") and not r.get("answers") and not r.get("superseded") else None
 
 
-def prompt_after(tpath, ts, tail=400_000):
-    """True when the transcript has a typed prompt or a message from another session after unix time ts."""
+def prompt_after(tpath, ts):
+    """True when the transcript has a typed prompt or a message from another session after unix time ts. Reads a
+    growing tail until it reaches ts: image results make transcripts tens of MB long."""
     try:
-        with open(tpath, "rb") as f:
-            f.seek(max(0, os.path.getsize(tpath) - tail))
-            lines = f.read().decode("utf-8", "ignore").splitlines()
+        size = os.path.getsize(tpath)
     except OSError:
         return False
-    for line in reversed(lines):
-        if '"user"' not in line:
-            continue
+    for tail in (400_000, 4_000_000, 40_000_000, size):
         try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        if e.get("type") != "user":
-            continue
-        at = iso_ts(e.get("timestamp", ""))
-        if at is None:
-            continue
-        if at <= ts:
+            with open(tpath, "rb") as f:
+                f.seek(max(0, size - tail))
+                lines = f.read(tail).decode("utf-8", "ignore").splitlines()
+        except OSError:
             return False
-        kind = (e.get("origin") or {}).get("kind")
-        if kind in ("human", "peer"):
-            return True
-        if kind or e.get("isMeta") or e.get("isCompactSummary") or "toolUseResult" in e:
-            continue
-        c = (e.get("message") or {}).get("content")
-        if isinstance(c, str) and not is_notification(c) and not c.startswith("[Request interrupted"):
-            return True
+        for line in reversed(lines):
+            if '"user"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("type") != "user":
+                continue
+            at = iso_ts(e.get("timestamp", ""))
+            if at is None:
+                continue
+            if at <= ts:
+                return False
+            kind = (e.get("origin") or {}).get("kind")
+            if kind in ("human", "peer"):
+                return True
+            if kind or e.get("isMeta") or e.get("isCompactSummary") or "toolUseResult" in e:
+                continue
+            c = (e.get("message") or {}).get("content")
+            if isinstance(c, str) and not is_notification(c) and not c.startswith("[Request interrupted"):
+                return True
+        if tail >= size:
+            break
     return False
 
 

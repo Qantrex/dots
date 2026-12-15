@@ -736,7 +736,9 @@ class StuckTest(WatchBase):
         self.set_progress("notice", "needs you")
         self.set_progress("waits", "needs you")
         self.e.transcript("s-moved", [prompt(0), answer(90),
-                                      dict(prompt(200, "Owner's direction, word for word: ..."), origin={"kind": "human"})])
+                                      dict(prompt(200, "Owner's direction, word for word: ..."), origin={"kind": "human"}),
+                                      {"type": "user", "timestamp": iso(210), "toolUseResult": {},   # a big image
+                                       "message": {"content": [{"type": "tool_result", "content": "x" * 700_000}]}}])
         self.e.transcript("s-notice", [prompt(0), answer(90),     # a background task reporting is no answer
                                        dict(prompt(200, "<task-notification> done"),
                                             origin={"kind": "task-notification"})])
