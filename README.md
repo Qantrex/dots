@@ -854,6 +854,7 @@ hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 | `vault-sync` | keeps Obsidian running out of sight (virtual screen AGENT, `vault-sync.service`) so LiveSync syncs `~/Notes` while you don't use it; the launcher's Obsidian entry brings it to your workspace; `vault-sync ready` tells scheduled note writers (atlas's `moodle sync`) whether the vault has caught up |
 | `ssh-unlock` | load the keys from `~/.ssh/config` into the agent (also at login): passphrases from the login keyring, else a window that offers to save them; `--save` / `--forget` manage the saved ones |
 | `rbw-pinentry` | rbw's pinentry: answers the database unlock from the login keyring, everything else goes to the normal pinentry; `--save` / `--forget` |
+| `pwrot gen/copy/set/clear/mark/status` | rotate a website password with rbw without printing it: the new one goes into Bitwarden first (the old one stays in its history), then onto the clipboard marked sensitive so cliphist skips it, cleared after 45 s; `mark` updates a row of the account tracker named in `~/.config/pwrot/tracker` |
 
 Private settings (areas, the chat's rules) live in a separate private repo and are linked into
 `~/.config/agentic/` and `~/.local/share/agentic/main/`.

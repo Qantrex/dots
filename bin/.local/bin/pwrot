@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""pwrot: rotate website passwords with rbw without ever printing them.
+
+  pwrot gen ENTRY [USER] [--len N] [--no-symbols] [--new] [--uri URI]
+      new random password, saved to Bitwarden first (old one stays in its history),
+      then put on the clipboard as sensitive (cliphist skips it), cleared after --ttl s
+  pwrot copy ENTRY [USER] [--old]   current (or previous) password to the clipboard
+  pwrot set ENTRY [USER] [--new]     save what is on the clipboard (e.g. an app password a site
+                                     showed you) as the entry's password, then clear the clipboard
+  pwrot clear                        clear the clipboard now
+  pwrot mark ACCOUNT [--2fa yes|no|app|sms|key] [--rotated yes|DATE] [--mail TEXT]
+      update a row of the tracker note (path in ~/.config/pwrot/tracker)
+  pwrot status                       counts from the tracker
+
+Secrets never go to stdout or stderr. Needs rbw (unlocked) and wl-clipboard.
+"""
+import argparse, datetime, json, os, re, subprocess, sys
+
+TTL = 45
+
+
+def die(msg):
+    print(f"pwrot: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def rbw(*args, input=None, env=None, check=True):
+    r = subprocess.run(["rbw", *args], input=input, capture_output=True, text=True, env=env)
+    if check and r.returncode != 0:
+        # rbw errors don't contain secrets, but keep only the first line
+        die(f"rbw {args[0]} failed: {(r.stderr or '').strip().splitlines()[:1]}")
+    return r
+
+
+def ensure_unlocked():
+    if subprocess.run(["rbw", "unlocked"], capture_output=True).returncode != 0:
+        die("rbw is locked: run `rbw unlock` yourself first")
+
+
+def entry_args(a):
+    return [a.entry] + ([a.user] if a.user else [])
+
+
+def get_raw(a):
+    r = rbw("get", "--raw", *entry_args(a), check=False)
+    if r.returncode != 0:
+        return None
+    return json.loads(r.stdout)
+
+
+def to_clipboard(secret, ttl):
+    subprocess.run(["wl-copy", "--sensitive"], input=secret, text=True, check=True)
+    # clear later, but only if the clipboard still holds our secret
+    subprocess.Popen(
+        ["sh", "-c", f'sleep {int(ttl)}; [ "$(wl-paste -n 2>/dev/null)" = "$PWROT_S" ] && wl-copy --clear'],
+        env={**os.environ, "PWROT_S": secret}, start_new_session=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"on the clipboard (sensitive), cleared in {ttl} s or with `pwrot clear`", file=sys.stderr)
+
+
+def cmd_gen(a):
+    ensure_unlocked()
+    exists = get_raw(a)
+    if not exists and not a.new:
+        die(f"no entry '{a.entry}'{' / ' + a.user if a.user else ''}; add --new to create it")
+    if exists and a.new:
+        die("entry exists; drop --new to rotate it")
+    gargs = ["generate", str(a.len)] + (["--no-symbols"] if a.no_symbols else [])
+    pw = rbw(*gargs).stdout.strip()
+    if len(pw) < 12:
+        die("generated password looks wrong, nothing saved")
+    # rbw add/edit read "password\nnotes" from stdin when it is not a terminal;
+    # pass the old notes back so they survive, rbw keeps the old password in its history
+    notes = (exists.get("notes") or "") if exists else ""
+    if exists:
+        rbw("edit", *entry_args(a), input=pw + "\n" + notes)
+    else:
+        extra = ["--uri", a.uri] if a.uri else []
+        rbw("add", *extra, *entry_args(a), input=pw + "\n")
+    got = get_raw(a)
+    if not got or got["data"]["password"] != pw:
+        die("saving to Bitwarden did not verify; old password still in place, check `rbw history`")
+    print(f"saved new password for '{a.entry}' to Bitwarden", file=sys.stderr)
+    to_clipboard(pw, a.ttl)
+
+
+def cmd_copy(a):
+    ensure_unlocked()
+    raw = get_raw(a)
+    if raw is None:
+        die("entry not found (give USER when the name is shared)")
+    if a.old:
+        hist = raw.get("history") or []
+        if not hist:
+            die("no password history for this entry")
+        pw = sorted(hist, key=lambda h: h.get("last_used_date") or "")[-1]["password"]
+    else:
+        pw = raw["data"]["password"]
+    if not pw:
+        die("entry has no password")
+    to_clipboard(pw, a.ttl)
+
+
+def cmd_set(a):
+    ensure_unlocked()
+    r = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True)
+    pw = r.stdout.strip()
+    if r.returncode != 0 or not pw or "\n" in pw:
+        die("clipboard is empty or has more than one line")
+    exists = get_raw(a)
+    if not exists and not a.new:
+        die("no such entry; add --new to create it")
+    if exists:
+        rbw("edit", *entry_args(a), input=pw + "\n" + (exists.get("notes") or ""))
+    else:
+        rbw("add", *entry_args(a), input=pw + "\n")
+    got = get_raw(a)
+    if not got or got["data"]["password"] != pw:
+        die("saving did not verify")
+    subprocess.run(["wl-copy", "--clear"])
+    print(f"saved clipboard as the password of '{a.entry}', clipboard cleared", file=sys.stderr)
+
+
+def cmd_clear(a):
+    subprocess.run(["wl-copy", "--clear"])
+
+
+def tracker_path():
+    cfg = os.path.expanduser("~/.config/pwrot/tracker")
+    if not os.path.exists(cfg):
+        die(f"put the tracker note's path in {cfg}")
+    return os.path.expanduser(open(cfg).read().strip())
+
+
+def cmd_mark(a):
+    p = tracker_path()
+    lines = open(p).read().split("\n")
+    today = datetime.date.today().isoformat()
+    hits = [i for i, l in enumerate(lines) if l.startswith("| ") and l.split("|")[1].strip().lower() == a.account.lower()]
+    if len(hits) != 1:
+        cands = [l.split("|")[1].strip() for l in lines if l.startswith("| ") and a.account.lower() in l.split("|")[1].lower()]
+        die(f"{len(hits)} rows match exactly; close matches: {cands[:8]}")
+    cells = lines[hits[0]].split("|")  # ['', acc, mail, oldpc, 2fa, rotated, '']
+    if a.mail: cells[2] = f" {a.mail} "
+    if a.twofa: cells[4] = f" {a.twofa} "
+    if a.rotated: cells[5] = f" {today if a.rotated == 'yes' else a.rotated} "
+    lines[hits[0]] = "|".join(cells)
+    text = "\n".join(lines)
+    text = re.sub(r"^updated: .*$", f"updated: {today}", text, count=1, flags=re.M)
+    open(p, "w").write(text)
+    print(lines[hits[0]])
+
+
+def cmd_status(a):
+    rows = [l.split("|") for l in open(tracker_path()).read().split("\n")
+            if l.startswith("| ") and not l.startswith("| Account")]
+    rot = sum(1 for r in rows if r[5].strip() not in ("not checked",))
+    fa = sum(1 for r in rows if r[4].strip() not in ("not checked", "no"))
+    print(f"{len(rows)} accounts, {rot} rotated, {fa} with 2FA")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="pwrot", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    g = sp.add_parser("gen"); g.add_argument("entry"); g.add_argument("user", nargs="?")
+    g.add_argument("--len", type=int, default=24); g.add_argument("--no-symbols", action="store_true")
+    g.add_argument("--new", action="store_true"); g.add_argument("--uri"); g.add_argument("--ttl", type=int, default=TTL)
+    c = sp.add_parser("copy"); c.add_argument("entry"); c.add_argument("user", nargs="?")
+    c.add_argument("--old", action="store_true"); c.add_argument("--ttl", type=int, default=TTL)
+    st = sp.add_parser("set"); st.add_argument("entry"); st.add_argument("user", nargs="?"); st.add_argument("--new", action="store_true")
+    sp.add_parser("clear")
+    m = sp.add_parser("mark"); m.add_argument("account")
+    m.add_argument("--2fa", dest="twofa"); m.add_argument("--rotated"); m.add_argument("--mail")
+    sp.add_parser("status")
+    a = ap.parse_args()
+    {"gen": cmd_gen, "copy": cmd_copy, "set": cmd_set, "clear": cmd_clear, "mark": cmd_mark, "status": cmd_status}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
