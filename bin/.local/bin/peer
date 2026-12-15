@@ -11,6 +11,10 @@
 #                                the `thread` calls a question round needs on <host> (`thread ask`, `thread
 #                                questions|answer <host>:<name>` use them; `thread peers fetch` uses
 #                                snapshot); stdin goes along; 75: not reached
+#   peer thread <host> send <name> <text...>|-
+#                                the owner's words straight to thread <name> on <host> (`-`: from stdin; up to
+#                                4000 characters), headed as from this machine's main chat; <host>'s main chat
+#                                gets a copy, or the text to pass on when it could not be typed there
 #   peer usage <host> <since>    <host>'s own Claude spending since <since> (unix time) as JSON, for
 #                                `claude-usage fetch`; 75: not reached
 #
@@ -22,7 +26,7 @@
 # status to a listed host collects from it too.
 set -euo pipefail
 
-usage() { sed -n '2,22s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,25s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
 
 LIMIT=${PEER_TIMEOUT:-60}         # seconds for one ssh, connect to exit; the wake on the other side types for a few
 OUTBOX=${XDG_STATE_HOME:-$HOME/.local/state}/peer/outbox
@@ -170,6 +174,18 @@ case $cmd in
         case $sub in
             owner-away) [ $# -eq 0 ] || usage 1; set -- --json ;;
             snapshot)   [ $# -eq 0 ] || usage 1 ;;
+            send)       # the text goes on stdin, never into the command line there
+                        [ $# -ge 2 ] && name_ok "$1" || usage 1
+                        to=$1; shift; text="$*"
+                        if [ "$text" = - ]; then text=$(cat); fi
+                        if [ ${#text} -gt 4000 ]; then
+                            echo "peer: ${#text} characters, more than 4000; nothing sent" >&2; exit 1
+                        fi
+                        from=$(my_name_at "$host"); name_ok "$from" || exit 1
+                        rc=0
+                        printf '%s\n' "$text" | ssh_peer "$host" "~/.local/bin/thread relay $from $to" || rc=$?
+                        if [ "$rc" = 124 ] || [ "$rc" = 255 ]; then exit 75; fi
+                        exit "$rc" ;;
             questions)  [ $# -eq 1 ] && name_ok "$1" || usage 1; set -- "$1" --json ;;
             answer)     [ $# -ge 1 ] && [ $# -le 2 ] && name_ok "$1" || usage 1
                         [ $# -eq 1 ] || [ "$2" = --resend ] || usage 1 ;;

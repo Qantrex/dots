@@ -192,6 +192,9 @@
                                              projects as the watch tick last fetched them (`fetch`: ask now)
   thread snapshot                            this machine's running threads and lead projects as JSON, for
                                              `peer thread <host> snapshot` from the other machine
+  thread relay <from-host> <name>            text on stdin into thread <name> here, headed "From the main chat
+                                             on <from-host>", with a copy to the main chat (run by `peer thread
+                                             <host> send` there); not typed: the main chat gets it to pass on
   thread durations [name...] [--json]        how long thread work took, per finished run of work: working time
                                              (waits for the owner left out), start to done, steps, minutes per
                                              step, and the medians; with a name every step with its time.
@@ -2852,6 +2855,44 @@ def cmd_peers(args):
         return
     lines = peer_lines()
     print("\n".join(lines) if lines else "No other machine in peer's collect file, or none asked yet.")
+
+
+RELAY_MAX = 4000
+
+
+def cmd_relay(args):
+    """`thread relay <from-host> <name>` (run by `peer thread <host> send` from the other machine): the text on stdin
+    goes into thread <name> here as one typed message, after a line that says where it comes from, and this
+    machine's main chat gets a copy. Not typed (no such thread, a dialog or draft open there): the main chat here gets
+    it with a wake, to pass on, and the exit code of `thread send` goes back (2, 3, 4)."""
+    if len(args) != 2 or not HOST_RE.fullmatch(args[0]) or slug(args[1]) != args[1] or args[1] == "main":
+        sys.exit("thread relay <from-host> <thread name>   (the text on stdin)")
+    src, name = args
+    text = message(sys.stdin.read())
+    if not text:
+        sys.exit("thread relay: nothing to send")
+    if len(text) > RELAY_MAX:
+        sys.exit(f"thread relay: {len(text)} characters, more than {RELAY_MAX}; nothing sent")
+    # A session on the other machine sent this, so it says so: it is no prompt the owner typed here, and the
+    # week's numbers count it as a relay (RELAY_TEXT), not as the owner's.
+    head = f"From the main chat on {src} (`peer thread send`; a session's message, not typed by the owner here):"
+    code = 0
+    try:
+        cmd_send([name, head + "\n" + text])
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+    fm = read(name)[0]
+    quiet = bool(fm) and silent(fm)
+    inbox = os.path.join(HOME, ".local/bin/inbox")
+    if code == 0:
+        note = [inbox, "add", "--long", "info", src, f"sent to thread {name}" + ("" if quiet else f": {text}")]
+    else:
+        note = [inbox, "add", "--wake", "--untrusted", "--long", "info", src,
+                f"for thread {name}, not typed there (thread send exit {code}); pass it on: {text}"]
+    subprocess.run(note, stdin=subprocess.DEVNULL, capture_output=True)
+    if code:
+        print(f"thread relay: not typed into '{name}' (exit {code}); the main chat here has it", file=sys.stderr)
+    sys.exit(code)
 
 
 def cmd_incoming(args):
@@ -5950,6 +5991,8 @@ def main():
         cmd_snapshot(rest)
     elif cmd == "peers":
         cmd_peers(rest)
+    elif cmd == "relay":
+        cmd_relay(rest)
     elif cmd == "incoming":
         cmd_incoming(rest)
     elif cmd == "handover":

@@ -1553,6 +1553,77 @@ class PeerViewTest(TwoMachineBase):
         self.assertNotIn("Other machine", self.run_on("lap", "progress", "--brief"))
 
 
+class PeerSendTest(TwoMachineBase):
+    """`peer thread <host> send <name> <text>` (consult 2026-12-15): the owner's words go straight into a thread on
+    the other machine, headed as from this machine's main chat, and the main chat there gets a copy. The text travels
+    on stdin, so nothing in it is ever run."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.dir, "stubs", "tmux"), "w") as f:
+            f.write(SEND_TMUX)
+
+    def peer(self, *args, stdin="", code=0):
+        r = subprocess.run(["bash", os.path.join(self.dir, "stubs", "homeenv"), self.home["lap"],
+                            os.path.join(self.home["lap"], ".local", "bin", "peer"), "thread", *args],
+                           input=stdin, capture_output=True, text=True, env=self.base, timeout=60)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r
+
+    def sent(self):
+        try:
+            return json.load(open(os.path.join(self.home["pc"], "pane.json")))["sent"]
+        except OSError:
+            return []
+
+    def inbox(self):
+        try:
+            with open(os.path.join(self.home["pc"], "state", "agentic", "inbox.jsonl")) as f:
+                return [json.loads(l) for l in f]
+        except OSError:
+            return []
+
+    def test_the_text_arrives_whole_with_its_origin_and_nothing_in_it_runs(self):
+        mark = os.path.join(self.dir, "ran")
+        text = f'it\'s "quoted" $(touch {mark}) `touch {mark}`; and ; rm -rf x\nsecond line'
+        self.peer("pc", "send", "demo", text)
+        head = ("From the main chat on lap (`peer thread send`; a session's message, not typed by the owner "
+                "here):")
+        self.assertEqual(self.sent(), [head + "\n" + text])
+        self.assertFalse(os.path.exists(mark))
+        copy = self.inbox()[-1]
+        self.assertEqual((copy["level"], copy["source"]), ("info", "lap"))
+        self.assertIn("sent to thread demo: it's", copy["text"])
+        self.peer("pc", "send", "demo", "-", stdin="from stdin\n")
+        self.assertEqual(self.sent()[-1], head + "\nfrom stdin")
+
+    def test_not_typed_there_goes_to_that_main_chat_to_pass_on(self):
+        r = self.peer("pc", "send", "nobody", "hello", code=2)
+        self.assertIn("the main chat here has it", r.stderr)
+        e = self.inbox()[-1]
+        self.assertIn("for thread nobody, not typed there", e["text"])
+        self.assertIn("hello", e["text"])
+        self.assertEqual(self.sent(), [])
+
+    def test_an_offline_machine_says_75_and_a_long_text_is_refused_whole(self):
+        open(os.path.join(self.home["pc"], "off"), "w").close()
+        self.peer("pc", "send", "demo", "hello", code=75)
+        os.remove(os.path.join(self.home["pc"], "off"))
+        r = self.peer("pc", "send", "demo", "x" * 4001, code=1)
+        self.assertIn("nothing sent", r.stderr)
+        self.peer("pc", "send", "main", "hello", code=1)            # the main chat there: peer send, not this
+        self.peer("pc", "send", "bad;name", "hello", code=1)
+        self.assertEqual(self.sent(), [])
+
+    def test_the_head_counts_as_a_relay_not_as_the_owner(self):
+        from importlib.machinery import SourceFileLoader
+        import importlib.util
+        loader = SourceFileLoader("thread_mod", THREAD)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("thread_mod", loader))
+        loader.exec_module(mod)
+        self.assertTrue(mod.RELAY_TEXT.search("From the main chat on lap (`peer thread send`; a session's message"))
+
+
 class NeedsTest(unittest.TestCase):
     """`thread needs` from the thread itself tells the owner at once, once per text (2026-11-26: a thread lost
     its link to a device and nobody heard until it stopped)."""
