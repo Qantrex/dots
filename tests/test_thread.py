@@ -1316,7 +1316,7 @@ class AskTest(unittest.TestCase):
         self.assertEqual(self.e.run("signal", "demo"), "questions\t2 questions\t\n")
 
 
-class TwoMachineAskTest(unittest.TestCase):
+class TwoMachineBase(unittest.TestCase):
     """The owner at the other machine (2026-12-10): a round asked while they are away from this one goes to the main
     chat of the machine they are at, is read and answered from there through `peer thread`, and comes back here when
     nobody is there to answer. Two throwaway homes, `pc` (asks) and `lap`; the stub ssh runs a command in the
@@ -1335,8 +1335,8 @@ class TwoMachineAskTest(unittest.TestCase):
             os.makedirs(os.path.join(d, "data", "agentic", "threads"))
             for name in ("thread", "peer", "inbox"):
                 shutil.copy(os.path.join(os.path.dirname(THREAD), name), local)
-            with open(os.path.join(local, "claude"), "w") as f:
-                f.write("#!/bin/sh\necho '[]'\n")
+            with open(os.path.join(local, "claude"), "w") as f:      # live sessions: $HOME/agents.json
+                f.write('#!/bin/sh\nif [ -f "$HOME/agents.json" ]; then cat "$HOME/agents.json"; else echo "[]"; fi\n')
             os.chmod(os.path.join(local, "claude"), 0o755)
             os.makedirs(os.path.join(d, "conf", "peer"))
             with open(os.path.join(d, "conf", "peer", "collect"), "w") as f:
@@ -1391,6 +1391,11 @@ class TwoMachineAskTest(unittest.TestCase):
 
     def round(self):
         return json.load(open(os.path.join(self.home["pc"], "data", "agentic", "threads", "demo.questions.json")))
+
+
+
+class TwoMachineAskTest(TwoMachineBase):
+    """See TwoMachineBase: question rounds between the two machines."""
 
     def test_a_round_goes_to_the_machine_the_owner_is_at_and_is_answered_from_there(self):
         self.away("pc", "the screen is locked")
@@ -1476,6 +1481,76 @@ class TwoMachineAskTest(unittest.TestCase):
         self.run_on("pc", "watch")                            # told here once
         self.assertEqual(self.questions_lines("pc"), [f"'demo': 2 questions (Start, Budget), round {rnd['round']}"])
         self.assertIn("returned", self.round())
+
+
+class PeerViewTest(TwoMachineBase):
+    """The other machine's threads and lead projects on this one (consult 2026-12-15): `thread peers fetch` asks pc
+    for its snapshot through `peer thread`, keeps it, and `thread progress` shows it with its age, or since when
+    pc does not answer; text from there arrives as one plain line."""
+
+    def setUp(self):
+        super().setUp()
+        pc = self.home["pc"]
+        with open(os.path.join(pc, "agents.json"), "w") as f:
+            json.dump([{"sessionId": "s-demo", "state": "busy"}], f)
+        os.makedirs(os.path.join(pc, "state", "agentic", "progress"))
+        with open(os.path.join(pc, "state", "agentic", "progress", "demo.json"), "w") as f:
+            json.dump({"at": time.time(), "state": "working", "since": time.time() - 600,
+                       "detail": "Bash: make \x1b[31mtest\nsecond line"}, f)
+        with open(os.path.join(pc, "state", "agentic", "leads.json"), "w") as f:
+            json.dump({"shop": {"landed": 3, "total": 7, "now": "step 4: checkout", "now_at": time.time(),
+                                "at": time.time()},
+                       "bad name;rm": {"landed": 1, "total": 2, "at": time.time()}}, f)
+        with open(os.path.join(self.home["lap"], "conf", "peer", "collect"), "w") as f:
+            f.write("# the other machine\npc lap PC\n")
+
+    def cache(self):
+        return json.load(open(os.path.join(self.home["lap"], "cache", "agentic", "peers.json")))
+
+    def test_the_snapshot_crosses_over_and_progress_shows_it_with_its_age(self):
+        out = self.run_on("lap", "peers", "fetch")
+        self.assertIn("pc: ok", out)
+        v = self.cache()["pc"]["view"]
+        self.assertEqual([(r["name"], r["state"], r["step"], r["total"]) for r in v["threads"]],
+                         [("demo", "working", 1, 3)])
+        self.assertEqual(v["threads"][0]["detail"], "Bash: make [31mtest second line")
+        self.assertEqual(list(v["leads"]), ["shop"])              # a name that is no slug is dropped
+        out = self.run_on("lap", "progress", "--brief")
+        self.assertIn("Other machine PC (0 min ago): demo working for 10 min, step 1/3", out)
+        self.assertIn("project shop 3/7: step 4: checkout", out)
+        self.assertIn("PC (0 min ago): demo working", self.run_on("lap", "progress"))
+
+    def test_a_machine_that_is_off_shows_since_when_and_not_its_old_threads(self):
+        self.run_on("lap", "peers", "fetch")
+        open(os.path.join(self.home["pc"], "off"), "w").close()
+        c = json.load(open(os.path.join(self.home["lap"], "cache", "agentic", "peers.json")))
+        c["pc"]["fetched"] -= 3600                                 # the last answer was an hour ago
+        json.dump(c, open(os.path.join(self.home["lap"], "cache", "agentic", "peers.json"), "w"))
+        self.assertIn("pc: offline", self.run_on("lap", "peers", "fetch"))
+        first = self.cache()["pc"]["down_since"]
+        time.sleep(1.1)
+        self.run_on("lap", "peers", "fetch")
+        self.assertEqual(self.cache()["pc"]["down_since"], first)  # not moved by every failed ask
+        out = self.run_on("lap", "peers")
+        self.assertRegex(out, r"^PC offline since \d\d:\d\d, last answer \d\d:\d\d$")
+        self.assertNotIn("demo", self.run_on("lap", "progress", "--brief"))
+        os.remove(os.path.join(self.home["pc"], "off"))
+        self.run_on("lap", "peers", "fetch")
+        self.assertIsNone(self.cache()["pc"]["down_since"])
+        self.assertIn("PC (0 min ago)", self.run_on("lap", "peers"))
+
+    def test_an_older_thread_there_says_pull_dotfiles_not_offline(self):
+        with open(os.path.join(self.home["pc"], ".local", "bin", "thread"), "w") as f:
+            f.write("#!/bin/sh\necho \"thread: unknown command '$1'\" >&2\nexit 2\n")
+        self.assertIn("pc: error", self.run_on("lap", "peers", "fetch"))
+        out = self.run_on("lap", "peers")
+        self.assertIn("PC: answers, but its `thread snapshot` failed", out)
+        self.assertIn("pull dotfiles there", out)
+
+    def test_no_other_machine_prints_nothing_extra(self):
+        os.remove(os.path.join(self.home["lap"], "conf", "peer", "collect"))
+        self.run_on("lap", "peers", "fetch")
+        self.assertNotIn("Other machine", self.run_on("lap", "progress", "--brief"))
 
 
 class NeedsTest(unittest.TestCase):

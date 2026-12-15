@@ -88,6 +88,8 @@
                                              arrives at once; exit 6 when the turn did not stop (nothing typed)
   thread progress [--brief]                  what each running thread is doing right now: state, how long, steps
                                              done (4/7, 57 %), last action, its share of the weekly limit.
+                                             Also the other machines' threads and lead projects with the age of
+                                             their answer, or since when they don't answer (`thread peers`)
                                              A turn ended with Esc runs no Stop hook: list, progress and watch
                                              read the thread's screen and record that stop themselves
   thread session [until <when>|overnight|off] [--note "<owner's words>"]
@@ -185,6 +187,11 @@
                                              result card exists (never misc, fixes or a profile thread without archive: auto; one
                                              quiet inbox line). Silent threads are never watched
   thread adopt                               turn sessions from before (cr records, open sessions) into threads
+  thread peers [fetch | --json]              the other machines (peer's collect file; a third word on a host's
+                                             line is the name shown, "PC"): their running threads and lead
+                                             projects as the watch tick last fetched them (`fetch`: ask now)
+  thread snapshot                            this machine's running threads and lead projects as JSON, for
+                                             `peer thread <host> snapshot` from the other machine
   thread durations [name...] [--json]        how long thread work took, per finished run of work: working time
                                              (waits for the owner left out), start to done, steps, minutes per
                                              step, and the medians; with a name every step with its time.
@@ -1506,8 +1513,11 @@ def cmd_progress(args):
     sess = session_line(load_session())
     if sess:
         budget = (budget + "\n" if budget else "") + sess
+    others = peer_lines()
     if not rows:
         print(budget if budget else "No thread is running." if "--brief" not in args else "")
+        for l in others:
+            print(("Other machine " if "--brief" in args else "") + l)
         return
     rows.sort(reverse=True)
     if "--brief" in args:
@@ -1515,6 +1525,8 @@ def cmd_progress(args):
         if budget:
             print(budget)
         if not rows:
+            for l in others:
+                print("Other machine " + l)
             return
         if any(n.endswith("-lead") for _, n, *_ in rows):          # a project's plan total, from lead
             try:
@@ -1528,6 +1540,8 @@ def cmd_progress(args):
             f"{n} {s}" + (f" for {ago(since)}" if since else "") + (f" ({h})" if (h := hung_note(t)) else "")
             + (f", step {st[0]}/{st[1]}" if (st := steps(t)) else "") + (f", last: {d[:80]}" if d else "")
             for at, n, s, since, d, m, t in rows))
+        for l in others:
+            print("Other machine " + l)
         return
     try:
         lim = json.load(open(os.path.join(HOME, ".cache/claude-usage.json")))
@@ -1565,6 +1579,8 @@ def cmd_progress(args):
             print(f"{'':33} {h}")
         if d:
             print(f"{'':33} last: {d[:100]}")
+    if others:
+        print("\n" + "\n".join(others))
 
 
 # The usage budget for the whole machine, set by the main chat from the owner's words (consult 2026-11-29,
@@ -2653,6 +2669,189 @@ def forward_round(host, rnd):
         print(f"thread ask: the round did not reach {host} ({err.strip() or code}); the main chat here is told",
               file=sys.stderr)
     return code == 0
+
+
+# The other machines' threads and lead projects, for this machine's `thread progress`, the bar and the status line
+# (consult 2026-12-15: eight "is the PC still working?" asks in two days, each answered by an ssh round). The watch
+# tick asks every host in peer's collect file (`peer thread <host> snapshot`) and keeps one answer per host in
+# PEERS_CACHE; the readers never ssh. Everything in it came from another machine: names are checked, text is cut to
+# one plain line before it is stored.
+PEERS_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agentic", "peers.json")
+LEADS_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic",
+                          "leads.json")
+PEER_STATES = ("working", "needs you", "stuck", "idle", "starting", "waiting")
+PEER_FRESH = 15 * 60          # an answer older than this while the last ask failed: shown as offline
+
+
+def peer_label(host):
+    """How a host is shown: the third word of its line in peer's collect file ("PC"), else the host itself."""
+    try:
+        for l in open(PEER_CONF, encoding="utf-8"):
+            w = l.split()
+            if len(w) >= 3 and w[0] == host and not l.lstrip().startswith("#"):
+                return plain(w[2], 12)
+    except OSError:
+        pass
+    return host
+
+
+def plain(s, n):
+    """One plain line of at most n characters: no control or escape characters, no line breaks."""
+    s = re.sub(r"[\x00-\x1f\x7f-\x9f  ]+", " ", str(s or ""))
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def snapshot():
+    """This machine's running threads and lead projects, as `thread snapshot` prints them for the other machine."""
+    ag, wins = agents(), windows()
+    settle(ag, wins)
+    rows = []
+    for t in all_threads():
+        r = list_row(t, ag, wins)
+        if r["state"] in ("stopped", "left open"):
+            continue
+        try:
+            p = json.load(open(os.path.join(PROGRESS, t["name"] + ".json")))
+        except (OSError, ValueError):
+            p = {}
+        quiet = silent(t)
+        state = "needs you" if r["state"] == "waiting" else (p.get("state") or r["state"])
+        rows.append({"name": t["name"], "state": state, "step": r["step"], "total": r["total"],
+                     "next": "" if quiet else r["next"], "since": None if quiet else p.get("since"),
+                     "detail": "" if quiet else p.get("detail", "")})
+    try:
+        leads = json.load(open(LEADS_FILE))
+    except (OSError, ValueError):
+        leads = {}
+    return {"v": 1, "at": int(time.time()), "threads": rows, "leads": leads if isinstance(leads, dict) else {}}
+
+
+def clean_snapshot(j):
+    """What is kept of another machine's snapshot: known fields, checked names, short plain text."""
+    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e10 else None
+    out = {"at": num(j.get("at")), "threads": [], "leads": {}}
+    for r in (j.get("threads") or [])[:40]:
+        if not isinstance(r, dict) or not isinstance(r.get("name"), str) or slug(r["name"]) != r["name"]:
+            continue
+        out["threads"].append({"name": r["name"][:40],
+                               "state": r.get("state") if r.get("state") in PEER_STATES else "other",
+                               "step": num(r.get("step")), "total": num(r.get("total")),
+                               "next": plain(r.get("next"), 100), "since": num(r.get("since")),
+                               "detail": plain(r.get("detail"), 100)})
+    leads = j.get("leads") if isinstance(j.get("leads"), dict) else {}
+    for k, v in list(leads.items())[:20]:
+        if isinstance(k, str) and slug(k) == k and isinstance(v, dict):
+            out["leads"][k[:40]] = {"landed": num(v.get("landed")), "total": num(v.get("total")),
+                                   "now": plain(v.get("now"), 100), "at": num(v.get("at"))}
+    return out
+
+
+def load_peers():
+    try:
+        j = json.load(open(PEERS_CACHE))
+        return j if isinstance(j, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def fetch_peers():
+    """Ask every other machine for its snapshot and keep the answer (watch tick). Three outcomes per host: answered;
+    not reached (off, asleep, no network: `down_since` is the first failed ask after the last answer); reached but
+    the call failed (an older `thread` there, before `snapshot` existed)."""
+    cache, now = load_peers(), int(time.time())
+    for host in peer_hosts():
+        h = cache.get(host) if isinstance(cache.get(host), dict) else {}
+        code, out, err = peer_thread(host, "snapshot", timeout=40)
+        h.update(label=peer_label(host), tried=now)
+        view = None
+        if code == 0:
+            try:
+                view = clean_snapshot(json.loads(out))
+            except (ValueError, AttributeError, TypeError):
+                view = None
+        if view is not None:
+            h.update(status="ok", fetched=now, view=view, down_since=None, error="")
+        elif code == 75:
+            if h.get("status") != "offline":
+                h["down_since"] = now
+            h.update(status="offline", error=plain(err.strip().splitlines()[-1] if err.strip() else "", 160))
+        else:
+            h.update(status="error", down_since=None,
+                     error=plain((err.strip().splitlines() or [""])[-1] or f"exit {code}", 160))
+        cache[host] = h
+    for host in [k for k in cache if k not in peer_hosts()]:
+        del cache[host]
+    os.makedirs(os.path.dirname(PEERS_CACHE), exist_ok=True)
+    tmp = PEERS_CACHE + f".{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(cache, f)
+    os.replace(tmp, PEERS_CACHE)
+    return cache
+
+
+def peer_summary(h, now=None):
+    """One line about another machine for `thread progress`: its working threads and lead projects with the age of
+    the answer, or since when it does not answer. Last-known threads of a machine that is off are not shown as
+    working."""
+    now = now or time.time()
+    label = h.get("label") or "?"
+    clock = lambda t: datetime.fromtimestamp(t).strftime("%H:%M" if now - t < 20 * 3600 else "%a %H:%M")
+    if h.get("status") == "error":
+        return (f"{label}: answers, but its `thread snapshot` failed ({h.get('error') or 'no reason'}): pull dotfiles "
+                f"there")
+    v = h.get("view") or {}
+    if h.get("status") != "ok" or not h.get("fetched") or now - h["fetched"] > PEER_FRESH:
+        seen = f", last answer {clock(h['fetched'])}" if h.get("fetched") else ", never answered yet"
+        since = h.get("down_since") or h.get("tried")
+        return f"{label} offline" + (f" since {clock(since)}" if since else "") + seen
+    age = int((now - h["fetched"]) // 60)
+    parts = []
+    for r in v.get("threads", []):
+        if r["state"] == "idle":
+            continue
+        s = f"{r['name']} {r['state']}"
+        if r.get("since") and r["state"] == "working":
+            s += f" for {ago(r['since'])}"
+        if r.get("total"):
+            s += f", step {r['step']}/{r['total']}"
+        if r.get("detail"):
+            s += f", last: {r['detail'][:60]}"
+        parts.append(s)
+    idle = sum(r["state"] == "idle" for r in v.get("threads", []))
+    if idle:
+        parts.append(f"{idle} idle")
+    for k, l in v.get("leads", {}).items():
+        if l.get("at") and now - l["at"] < 86400 and l.get("total"):
+            parts.append(f"project {k} {l['landed']}/{l['total']}" + (f": {l['now'][:60]}" if l.get("now") else ""))
+    return f"{label} ({age} min ago): " + ("; ".join(parts) if parts else "no thread running")
+
+
+def peer_lines():
+    cache = load_peers()
+    return [peer_summary(cache[h]) for h in peer_hosts() if isinstance(cache.get(h), dict)]
+
+
+def cmd_snapshot(args):
+    if args:
+        sys.exit("thread snapshot   (no arguments; JSON for `peer thread <host> snapshot`)")
+    print(json.dumps(snapshot(), ensure_ascii=False))
+
+
+def cmd_peers(args):
+    if args[:1] == ["fetch"]:
+        cache = fetch_peers()
+        for host in peer_hosts():
+            h = cache.get(host, {})
+            print(f"{host}: {h.get('status')}" + (f" ({h['error']})" if h.get("error") else ""))
+        return
+    if args and args != ["--json"]:
+        sys.exit("thread peers [fetch | --json]")
+    if args == ["--json"]:
+        print(json.dumps(load_peers()))
+        return
+    lines = peer_lines()
+    print("\n".join(lines) if lines else "No other machine in peer's collect file, or none asked yet.")
 
 
 def cmd_incoming(args):
@@ -5747,6 +5946,10 @@ def main():
         cmd_owner_away(rest)
     elif cmd == "away":
         cmd_away(rest)
+    elif cmd == "snapshot":
+        cmd_snapshot(rest)
+    elif cmd == "peers":
+        cmd_peers(rest)
     elif cmd == "incoming":
         cmd_incoming(rest)
     elif cmd == "handover":
