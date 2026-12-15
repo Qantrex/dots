@@ -1547,6 +1547,16 @@ class PeerViewTest(TwoMachineBase):
         self.assertIn("PC: answers, but its `thread snapshot` failed", out)
         self.assertIn("pull dotfiles there", out)
 
+    def test_a_machine_offline_for_more_than_a_day_is_no_longer_shown(self):
+        open(os.path.join(self.home["pc"], "off"), "w").close()
+        self.run_on("lap", "peers", "fetch")
+        self.assertIn("PC offline", self.run_on("lap", "progress", "--brief"))
+        path = os.path.join(self.home["lap"], "cache", "agentic", "peers.json")
+        c = json.load(open(path))
+        c["pc"]["down_since"] -= 25 * 3600
+        json.dump(c, open(path, "w"))
+        self.assertNotIn("PC", self.run_on("lap", "progress", "--brief"))
+
     def test_no_other_machine_prints_nothing_extra(self):
         os.remove(os.path.join(self.home["lap"], "conf", "peer", "collect"))
         self.run_on("lap", "peers", "fetch")
@@ -1594,6 +1604,7 @@ class PeerSendTest(TwoMachineBase):
         copy = self.inbox()[-1]
         self.assertEqual((copy["level"], copy["source"]), ("info", "lap"))
         self.assertIn("sent to thread demo: it's", copy["text"])
+        self.assertTrue(copy["untrusted"])                         # another session's text: data there
         self.peer("pc", "send", "demo", "-", stdin="from stdin\n")
         self.assertEqual(self.sent()[-1], head + "\nfrom stdin")
 

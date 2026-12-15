@@ -2682,8 +2682,9 @@ def forward_round(host, rnd):
 PEERS_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agentic", "peers.json")
 LEADS_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic",
                           "leads.json")
-PEER_STATES = ("working", "needs you", "stuck", "idle", "starting", "waiting")
+PEER_STATES = ("working", "needs you", "stuck", "idle", "starting", "waiting", "running")
 PEER_FRESH = 15 * 60          # an answer older than this while the last ask failed: shown as offline
+PEER_GONE = 24 * 3600         # offline this long: no longer shown at all, like a lead project without news
 
 
 def peer_label(host):
@@ -2830,9 +2831,15 @@ def peer_summary(h, now=None):
     return f"{label} ({age} min ago): " + ("; ".join(parts) if parts else "no thread running")
 
 
+def peer_gone(h, now=None):
+    """Offline for more than a day: left out of progress, the status line and the bar."""
+    since = h.get("down_since") or h.get("tried") or 0
+    return h.get("status") == "offline" and (now or time.time()) - since > PEER_GONE
+
+
 def peer_lines():
     cache = load_peers()
-    return [peer_summary(cache[h]) for h in peer_hosts() if isinstance(cache.get(h), dict)]
+    return [peer_summary(cache[h]) for h in peer_hosts() if isinstance(cache.get(h), dict) and not peer_gone(cache[h])]
 
 
 def cmd_snapshot(args):
@@ -2885,13 +2892,18 @@ def cmd_relay(args):
     quiet = bool(fm) and silent(fm)
     inbox = os.path.join(HOME, ".local/bin/inbox")
     if code == 0:
-        note = [inbox, "add", "--long", "info", src, f"sent to thread {name}" + ("" if quiet else f": {text}")]
+        note = [inbox, "add", "--untrusted", "--long", "info", src,
+                f"sent to thread {name}" + ("" if quiet else f": {text}")]
+    elif code == 4:             # typed there, Enter did not take: the thread's input holds it
+        note = [inbox, "add", "--wake", "--untrusted", "--long", "info", src,
+                f"for thread {name}: typed into its input but not sent (thread send exit 4); press Enter there "
+                f"(dock show {name}): {text}"]
     else:
         note = [inbox, "add", "--wake", "--untrusted", "--long", "info", src,
                 f"for thread {name}, not typed there (thread send exit {code}); pass it on: {text}"]
     subprocess.run(note, stdin=subprocess.DEVNULL, capture_output=True)
     if code:
-        print(f"thread relay: not typed into '{name}' (exit {code}); the main chat here has it", file=sys.stderr)
+        print(f"thread relay: not delivered to '{name}' (exit {code}); the main chat here has it", file=sys.stderr)
     sys.exit(code)
 
 

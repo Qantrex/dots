@@ -38,7 +38,12 @@ Singleton {
         return label + ", " + Math.floor((now - h.fetched) / 60) + " min ago" + (out.length ? "\n" + out.join("\n") : ": no thread running");
     }
 
-    readonly property string tooltip: Object.keys(hosts).map(k => line(hosts[k])).join("\n")
+    // offline for more than a day: left out, as `thread peers` does
+    function gone(h) {
+        return h.status === "offline" && now - (h.down_since || h.tried || 0) > 86400;
+    }
+
+    readonly property string tooltip: Object.keys(hosts).filter(k => !gone(hosts[k])).map(k => line(hosts[k])).join("\n")
     readonly property int working: Object.keys(hosts).reduce((n, k) => {
         const h = hosts[k];
         const fresh = h.status === "ok" && h.fetched && now - h.fetched <= 900;

@@ -6,7 +6,8 @@
 #                                4000 characters, a longer one is refused whole, never cut
 #   peer status <host>           <host>'s atlas and thread list
 #   peer collect <host>|--all    fetch the messages <host> kept for this machine (--all: every host in
-#                                ~/.config/peer/collect, one per line: <host> [<this machine's name there>])
+#                                ~/.config/peer/collect, one per line: <host> [<this machine's name there>
+#                                [<name shown here>]]; `thread peers` shows the hosts listed there)
 #   peer thread <host> owner-away | questions <name> | answer <name> [--resend] | incoming | snapshot
 #                                the `thread` calls a question round needs on <host> (`thread ask`, `thread
 #                                questions|answer <host>:<name>` use them; `thread peers fetch` uses
@@ -26,7 +27,7 @@
 # status to a listed host collects from it too.
 set -euo pipefail
 
-usage() { sed -n '2,25s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,27s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
 
 LIMIT=${PEER_TIMEOUT:-60}         # seconds for one ssh, connect to exit; the wake on the other side types for a few
 OUTBOX=${XDG_STATE_HOME:-$HOME/.local/state}/peer/outbox
