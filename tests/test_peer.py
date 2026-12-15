@@ -88,6 +88,7 @@ class PeerOutboxTest(unittest.TestCase):
                     'case $SSH_MODE in\n'
                     '  check) echo "# Tailscale SSH requires an additional check." >&2; sleep 30 ;;\n'
                     '  hang) sleep 30 ;;\n'
+                    '  down) exit 255 ;;\n'
                     '  nodone) [[ $* == *outbox-done* ]] && exit 255 ;;&\n'
                     '  *) HOME=$REMOTE XDG_STATE_HOME=$REMOTE/state exec bash -c "$*" ;;\n'
                     'esac\n')
@@ -131,6 +132,21 @@ class PeerOutboxTest(unittest.TestCase):
         self.assertEqual(r.returncode, 75, r.stderr)
         self.assertIn("did not finish within 2 s", r.stderr)
         self.assertEqual(self.kept(), [text, "second"])
+
+    def test_usage_runs_only_claude_usage_dollars_there_and_says_75_when_not_reached(self):
+        local = os.path.join(self.a, ".local", "bin", "claude-usage")
+        with open(local, "w") as f:
+            f.write('#!/bin/sh\necho "{\\"args\\": \\"$*\\"}"\n')
+        os.chmod(local, 0o755)
+        r = self.peer(self.b, "usage", "sender-host", "1765000000")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"args": "dollars --since 1765000000"})
+        for bad in (("usage", "sender-host", "1765000000; rm -rf x"), ("usage", "a b", "1"), ("usage", "sender-host")):
+            self.assertNotEqual(self.peer(self.b, *bad).returncode, 0)
+        self.assertEqual(self.peer(self.b, "usage", "sender-host", "1", mode="hang", PEER_TIMEOUT="2").returncode, 75)
+        r = self.peer(self.b, "usage", "sender-host", "1", mode="down")
+        self.assertEqual(r.returncode, 75)
+        self.assertIn("unreachable", r.stderr)
 
     def test_collect_delivers_once_and_a_cut_collect_loses_nothing(self):
         self.peer(self.a, "send", "laptop", "kept one", mode="check")
