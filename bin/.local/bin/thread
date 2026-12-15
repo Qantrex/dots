@@ -173,10 +173,14 @@
                                              newest answer on top, files from /tmp and other short-lived places
                                              copied to Results/files/<card>/
   thread watch                               for the agentic-watch timer (every 5 min): a thread still in its
-                                             turn (working, not idle at its prompt) whose pane, transcript and
-                                             subagents stay unchanged 10 min gives one [stalled] inbox line with
-                                             a wake, once per quiet period (never while background shells or
-                                             agents run for it). Also stops and
+                                             turn (working, not idle at its prompt) whose pane (with its token
+                                             count), transcript and subagents stay unchanged 10 min, 3 min
+                                             right after a resume from suspend, gives one [stuck] inbox line
+                                             with a wake and progress "stuck", once per quiet period (never
+                                             while background shells or agents run for it; those give [stalled]
+                                             after 20 min). A turn that ended on an API error gets the same.
+                                             A question round the thread got a prompt after is closed
+                                             (superseded), so it no longer counts as waiting. Also stops and
                                              archives a finished thread: idle 30 min after a done stop whose
                                              result card exists (never misc, fixes or a profile thread without archive: auto; one
                                              quiet inbox line). Silent threads are never watched
@@ -1217,7 +1221,10 @@ def settle(ag, wins, now=None):
     else wrote to it (2026-11-26). A thread whose progress says working, 20 s without news, while
     its screen shows no running turn and no background work, gets the stop the hook would have written: idle,
     paused N/M, done or needs you, with "interrupted" (or "ended") as its detail, and counts as idle in `ag`.
-    No inbox line: the owner stopped it. Returns the names."""
+    No inbox line: the owner stopped it. A turn that ended on an API error (connection lost, server
+    unreachable, a safeguard) is no stop by the owner: no Stop hook runs and nothing would notice the thread sit at its
+    prompt (2026-12-15, after a suspend). It gets progress "stuck" and one [stuck] inbox line
+    with a wake instead, also while background work it started still runs. Returns the names."""
     now = now or time.time()
     done = []
     for t in all_threads():
@@ -1229,11 +1236,22 @@ def settle(ag, wins, now=None):
             p = json.load(open(path))
         except (OSError, ValueError):
             continue
-        if p.get("state") != "working" or now - p.get("at", 0) < 20 or name not in wins:
+        if p.get("state") not in ("working", "stuck") or now - p.get("at", 0) < 20 or name not in wins:
+            continue
+        if p.get("signal") == "api error":      # told already; stays stuck until the thread works again
             continue
         turn = screen_turn(wins[name][2])
+        err = api_error(transcript_of(t.get("session", ""))) if turn in ("interrupted", "ended", "background") else None
+        if err:
+            stuck_on_error(name, t, p, path, err, now)
+            a = ag.get(t.get("session", ""))
+            if a:
+                a["status"], a["state"] = "idle", None
+            done.append(name)
+            continue
         if turn not in ("interrupted", "ended"):
             continue
+        supersede_round(name)
         label, detail = stop_label(name, t)
         p.update(state="needs you" if label in ("questions", "needs") else "idle",
                  detail="" if silent(t) else turn, at=int(now), since=int(now),
@@ -1249,6 +1267,38 @@ def settle(ag, wins, now=None):
     if done:
         rebuild_progress()
     return done
+
+
+def api_error(tpath):
+    """(unix time, text) when the transcript's last entry is an API error that ended the turn, else None. A usage
+    limit is not one: the budget rules handle those."""
+    cut = last_entry(tpath) if tpath else None
+    if not cut or not cut.get("isApiErrorMessage"):
+        return None
+    c = (cut.get("message") or {}).get("content")
+    text = " ".join((c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))).split())
+    if cut.get("error") == "rate_limit" or re.search(r"limit.*reset", text, re.I):
+        return None
+    return iso_ts(cut.get("timestamp", "")) or time.time(), text
+
+
+def stuck_on_error(name, t, p, path, err, now):
+    """Progress "stuck" and one [stuck] inbox line with a wake for a turn that ended on an API error."""
+    at, text = err
+    text = re.sub(r"^API Error:\s*", "", text)
+    p.update(state="stuck", detail="" if silent(t) else ("API error: " + text)[:160], at=int(now), since=int(now),
+             signal="api error")
+    with open(path + ".tmp", "w") as f:
+        json.dump(p, f)
+    os.replace(path + ".tmp", path)
+    log_event(name, "stop", t, label="stuck", detail=text[:160])
+    if silent(t):
+        line = f"'{name}' stuck: its turn stopped on an API error"
+    else:
+        line = (f"'{name}' stuck: its turn stopped on an API error at {datetime.fromtimestamp(at):%H:%M} ({text[:160]}) "
+                f"and it sits at its prompt. `thread send {name} \"carry on ...\"` continues it")
+    subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "stuck", "thread", line[:400]],
+                   stdin=subprocess.DEVNULL, capture_output=True)
 
 
 def list_row(t, ag, wins):
@@ -2325,7 +2375,67 @@ def load_round(name):
 
 def open_round(name):
     r = load_round(name)
-    return r if r and r.get("questions") and not r.get("answers") else None
+    return r if r and r.get("questions") and not r.get("answers") and not r.get("superseded") else None
+
+
+def prompt_after(tpath, ts, tail=400_000):
+    """True when the transcript has a typed prompt or a message from another session after unix time ts."""
+    try:
+        with open(tpath, "rb") as f:
+            f.seek(max(0, os.path.getsize(tpath) - tail))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return False
+    for line in reversed(lines):
+        if '"user"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") != "user":
+            continue
+        at = iso_ts(e.get("timestamp", ""))
+        if at is None:
+            continue
+        if at <= ts:
+            return False
+        kind = (e.get("origin") or {}).get("kind")
+        if kind in ("human", "peer"):
+            return True
+        if kind or e.get("isMeta") or e.get("isCompactSummary") or "toolUseResult" in e:
+            continue
+        c = (e.get("message") or {}).get("content")
+        if isinstance(c, str) and not is_notification(c) and not c.startswith("[Request interrupted"):
+            return True
+    return False
+
+
+def supersede_round(name, tpath=None):
+    """A round the thread has moved past: it got a prompt or message after asking (the main chat passed on the
+    owner's answer in words, or moved it on) without `thread answer`. Marked superseded, with the "N questions"
+    needs line it set, so the thread no longer counts as waiting: such a round kept a working thread out of
+    `thread watch` for an hour, turned its done stop into a questions stop and refused its next `thread ask`
+    (2026-12-15). The round file stays, `thread answer` still delivers to it. True when it did."""
+    r = open_round(name)
+    if not r:
+        return False
+    fm = read(name)[0] or {}
+    tpath = tpath or transcript_of(fm.get("session", ""))
+    try:
+        asked = datetime.fromisoformat(r["asked"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not tpath or not prompt_after(tpath, asked):
+        return False
+    r["superseded"] = datetime.now().isoformat(timespec="seconds")
+    with open(qpath(name) + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(r, f, ensure_ascii=False, indent=1)
+    os.replace(qpath(name) + ".tmp", qpath(name))
+    n = len(r["questions"])
+    if fm.get("needs") == f"{n} question{'s' if n > 1 else ''}":
+        clear_needs(name)
+    return True
 
 
 def check_questions(data):
@@ -2389,6 +2499,7 @@ def cmd_ask(args):
     except ValueError as e:
         sys.exit(f"thread ask: not valid JSON ({e})")
     qs = check_questions(data)
+    supersede_round(name)
     if open_round(name):
         sys.exit(f"thread ask: '{name}' already has an open round; wait for its answers (thread questions {name}).")
     rnd = {"thread": name, "round": "r" + datetime.now().strftime("%m%d-%H%M%S"),
@@ -2735,6 +2846,7 @@ def cmd_questions(args):
         r = r if r.get("round") else None
     else:
         name = slug(args[0])
+        supersede_round(name)
         r = open_round(name)
     if "--json" in args:
         print(json.dumps({"thread": name, "round": r["round"] if r else None, "asked": r.get("asked") if r else None,
@@ -2926,6 +3038,7 @@ def cmd_signal(args):
     sent = "sent" if sent else ""
     if silent(fm):
         sent = "silent"         # the stop hook sends nothing to the main chat, only a desktop notification
+    supersede_round(name, tpath)
     r = open_round(name)
     if r and r.get("notified"):
         sent = "notified"               # `thread ask` already told the main chat: the stop hook sends no line
@@ -3281,6 +3394,7 @@ def cmd_result(args):
 
 WATCH = os.path.join(os.path.dirname(PROGRESS), "watch")
 QUIET = 600
+QUIET_WOKE = 180    # the same right after a resume from suspend (see cmd_watch)
 # A thread whose work runs in the background (a shell, a check waiting for heavy.lock) is quiet on screen by
 # design, so the screen rule above leaves it alone. It looks stalled when its transcript and subagents stayed
 # still for STALL_AFTER and the processes it started used no CPU either (consult 2026-12-03: a check waiting on
@@ -3295,6 +3409,30 @@ SHELLS = {"bash", "zsh", "sh", "dash", "fish"}
 # the question mark and the command in the line. All times count awake time only: a suspend is not idleness.
 HUNG_AFTER = float(os.environ.get("THREAD_HUNG_AFTER", "300"))
 HUNG_CPU = float(os.environ.get("THREAD_HUNG_CPU", "0.01"))
+
+
+def tokens_shown(screen):
+    """The token count on a working thread's spinner line ("↓ 6.8k tokens"), or ""."""
+    m = re.findall(r"[↓↑]\s*[0-9][0-9.,]*\s*k?\s*tokens", screen)
+    return m[-1] if m else ""
+
+
+def mark_stuck(name, detail, now):
+    """Progress "stuck" for a thread the watch reported (signal "quiet"); its next tool call makes it working
+    again (the session hook writes every change)."""
+    path = os.path.join(PROGRESS, name + ".json")
+    try:
+        p = json.load(open(path))
+    except (OSError, ValueError):
+        p = {"name": name}
+    if silent(read(name)[0]):
+        detail = ""
+    p.update(state="stuck", detail=detail[:160], at=int(now), since=int(now), signal="quiet")
+    os.makedirs(PROGRESS, exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(p, f)
+    os.replace(path + ".tmp", path)
+    rebuild_progress()
 
 
 def last_tool(tpath):
@@ -3313,7 +3451,7 @@ def last_tool(tpath):
         if e.get("type") != "assistant":
             continue
         for b in reversed((e.get("message") or {}).get("content") or []):
-            if isinstance(b, dict) and b.get("type") == "tool_use":
+            if isinstance(b, dict) and b.get("type") in ("tool_use", "server_tool_use"):
                 i = b.get("input") or {}
                 what = i.get("description") or i.get("command") or i.get("file_path") or i.get("prompt") or ""
                 return f"{b.get('name')}: {' '.join(str(what).split())[:80]}"
@@ -3820,9 +3958,8 @@ def last_answer(tpath):
     return answer, ended
 
 
-def turn_cut(tpath):
-    """A turn that stopped without a turn_duration entry (Esc, an API or usage-limit error): (key, why) from the
-    transcript's last entry, or None."""
+def last_entry(tpath):
+    """The transcript's last user or assistant entry, or None."""
     try:
         with open(tpath, "rb") as f:
             f.seek(max(0, os.path.getsize(tpath) - 200_000))
@@ -3834,15 +3971,24 @@ def turn_cut(tpath):
             e = json.loads(line)
         except ValueError:
             continue
-        if e.get("type") not in ("user", "assistant") or not e.get("uuid"):
-            continue
-        c = (e.get("message") or {}).get("content")
-        text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))
-        if e.get("isApiErrorMessage"):
-            return "cut:" + e["uuid"], "stopped on an error: " + " ".join(text.split())[:160]
-        if "[Request interrupted by user" in text:
-            return "cut:" + e["uuid"], "was interrupted (Esc in its window)"
-        return "cut:" + e["uuid"], "stopped without finishing"
+        if e.get("type") in ("user", "assistant") and e.get("uuid"):
+            return e
+    return None
+
+
+def turn_cut(tpath):
+    """A turn that stopped without a turn_duration entry (Esc, an API or usage-limit error): (key, why) from the
+    transcript's last entry, or None."""
+    e = last_entry(tpath)
+    if not e:
+        return None
+    c = (e.get("message") or {}).get("content")
+    text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))
+    if e.get("isApiErrorMessage"):
+        return "cut:" + e["uuid"], "stopped on an error: " + " ".join(text.split())[:160]
+    if "[Request interrupted by user" in text:
+        return "cut:" + e["uuid"], "was interrupted (Esc in its window)"
+    return "cut:" + e["uuid"], "stopped without finishing"
 
 
 def track_bare(ag, wins, now=None):
@@ -4333,8 +4479,23 @@ def cmd_watch(args):
             p = {}
         # Only a turn that is still running can stall. A thread idle at its prompt ended its turn on purpose
         # (done, paused, waiting for something): its stop already reached the main chat (owner, 2026-11-21).
-        working = st == "working" or p.get("state") == "working"
-        waits = bool(t.get("needs")) or bool(open_round(name)) or st == "waiting" or p.get("state") == "needs you"
+        # A needs line or an open round means waiting only once the turn is over: a thread that asked and works
+        # on can stall like any other, and a round it has moved past is closed (supersede_round).
+        tpath = (glob.glob(os.path.join(HOME, ".claude/projects/*", t.get("session", "x") + ".jsonl")) or [""])[0]
+        if supersede_round(name, tpath):
+            t = read(name)[0] or t
+            if p.get("state") == "needs you" and p.get("signal") == "questions":   # its stop counted the round
+                label, detail = stop_label(name, t)
+                p.update(state="needs you" if label in ("questions", "needs") else "idle", at=int(now),
+                         signal=f"paused {detail}".strip() if label == "paused" else label,
+                         detail="" if label != "needs" else p.get("detail", ""))
+                with open(os.path.join(PROGRESS, name + ".json"), "w") as f:
+                    json.dump(p, f)
+                rebuild_progress()
+        runs = p.get("state") == "working" or (p.get("state") == "stuck" and p.get("signal") == "quiet")
+        working = st == "working" or runs
+        waits = st == "waiting" or p.get("state") == "needs you" or (
+            not runs and (bool(t.get("needs")) or bool(open_round(name))))
         if waits or not working:
             try:
                 os.remove(wf)
@@ -4343,7 +4504,6 @@ def cmd_watch(args):
             continue
         screen = subprocess.run(["tmux", "capture-pane", "-p", "-t", wins[name][2]], capture_output=True,
                                 text=True).stdout
-        tpath = (glob.glob(os.path.join(HOME, ".claude/projects/*", t.get("session", "x") + ".jsonl")) or [""])[0]
         act = max(last_entry_ts(tpath), newest_mtime(tpath[:-6])) if tpath else 0.0
         try:
             w = json.load(open(wf))
@@ -4352,6 +4512,8 @@ def cmd_watch(args):
         for k in ("fp_at", "busy_at", "hung_at"):     # a suspend since the last run is not quiet time
             if slept and k in w:
                 w[k] += slept
+        if slept > 60:                                # a real suspend, not clock jitter between two runs
+            w["woke"] = now
         seen.add(name)
         owned = hung_check(name, t, ag, w, act, now, cpu, tpath)
         if in_background(screen, p):
@@ -4361,8 +4523,11 @@ def cmd_watch(args):
                 json.dump(w, f)
             os.replace(wf + ".tmp", wf)
             continue
-        # The spinner and its timer change while nothing happens; leave them out of the fingerprint.
-        norm = re.sub(r"[0-9]+|[✻✽✶✳✢·*●◐◑◒◓⏺]", "", screen)
+        # The spinner and its timer change while nothing happens; leave them out of the fingerprint. The
+        # spinner's token count ("↓ 6.8k tokens") stays in: it moves while a reply streams and freezes when the
+        # connection is gone.
+        tokens = tokens_shown(screen)
+        norm = re.sub(r"[0-9]+|[✻✽✶✳✢·*●◐◑◒◓⏺]", "", screen) + "\n" + tokens
         fp = hashlib.sha1(norm.encode()).hexdigest()
         # Progress (act, above) is a new transcript entry or a change in its subagents, not the file's time: Claude
         # Code also appends bookkeeping records without a timestamp (17:19 on 2026-11-21 that started a second report).
@@ -4371,15 +4536,23 @@ def cmd_watch(args):
         w.pop("busy_at", None)
         last = max(w.get("fp_at", now), act, waiting_until(tpath) if tpath else 0)
         quiet = now - last
+        # A request in flight when the laptop went to sleep rarely survives it: right after a resume, a turn
+        # that has shown nothing new since is stuck after QUIET_WOKE (consult 2026-12-15: a dead stream, no
+        # error, spinner on for an hour after the resume until someone pressed Esc).
+        woke = w.get("woke", 0) > last
         # One line per quiet period: it ends only with new transcript or subagent progress, never with a
         # changed screen alone, so a screen that flickers can't report the same stall again.
-        if quiet >= QUIET and w.get("reported") != act and not owned:
+        if quiet >= (QUIET_WOKE if woke else QUIET) and w.get("reported") != act and not owned:
             lt = last_tool(tpath) if tpath else ""
-            text = (f"'{name}': quiet for {int(quiet // 60)} min mid-turn (nothing changed on screen, in the "
-                    f"transcript or its subagents)" + (f"; last tool call: {lt}" if lt else ""))
-            subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "stalled", "thread", text],
+            text = (f"'{name}' stuck? nothing new for {int(quiet // 60)} min mid-turn"
+                    + (" since the laptop woke from suspend" if woke else "")
+                    + f": token count {tokens or '(not shown)'}, transcript and subagents unchanged"
+                    + (f"; last tool call: {lt}" if lt else "")
+                    + f". `thread send --now {name} \"carry on ...\"` interrupts it")
+            subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "stuck", "thread", text[:400]],
                            stdin=subprocess.DEVNULL, capture_output=True)
             w["reported"] = act
+            mark_stuck(name, f"nothing new for {int(quiet // 60)} min" + (f", last: {lt}" if lt else ""), now)
         with open(wf + ".tmp", "w") as f:
             json.dump(w, f)
         os.replace(wf + ".tmp", wf)
@@ -5190,7 +5363,7 @@ def consult_metrics(w, msgs):
         "relays_per_day": per(m["relays_out"]),
         "inbox_lines_per_day": per(sum(m["inbox_lines"].values())),
         "needs_lines_per_day": per(m["inbox_lines"].get("needs", 0)),
-        "stall_lines_per_day": per(m["inbox_lines"].get("stalled", 0)),
+        "stall_lines_per_day": per(m["inbox_lines"].get("stalled", 0) + m["inbox_lines"].get("stuck", 0)),
         "wake_limit_skips_per_day": per(wake_limit_skips(w["since"], w["until"])),
         "compactions_per_day": per(m["compactions"]),
     }

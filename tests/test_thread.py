@@ -594,13 +594,187 @@ class HungTest(ProcWatchBase):
         self.threads([("demo", "2/5 x", "busy")])
         self.e.transcript("s-demo", [prompt(0)])
         self.e.run("watch")
-        self.shift(1320, awake=300, fp_at=1320)    # 22 min on the wall clock, 5 awake
+        self.shift(1320, awake=120, fp_at=1320)    # 22 min on the wall clock, 2 awake
         self.e.run("watch")
         self.assertEqual(self.lines(), [])
-        self.shift(300, fp_at=300)                 # 5 more awake: 10 min quiet
+        # Right after a resume 3 awake minutes are enough (consult 2026-12-15: a dead stream after the suspend)
+        self.shift(120, fp_at=120, woke=120)       # 2 more awake: 4 min quiet, all after the resume
         self.e.run("watch")
         self.assertEqual(len(self.lines()), 1)
-        self.assertIn("quiet for 10 min", self.lines()[0])
+        self.assertIn("'demo' stuck? nothing new for 4 min mid-turn since the laptop woke", self.lines()[0])
+
+    def test_without_a_suspend_five_quiet_minutes_are_not_stuck_yet(self):
+        self.threads([("demo", "2/5 x", "busy")])
+        self.e.transcript("s-demo", [prompt(0)])
+        self.e.run("watch")
+        self.shift(300, fp_at=300)
+        self.e.run("watch")
+        self.assertEqual(self.lines(), [])
+        self.shift(300, fp_at=300)
+        self.e.run("watch")
+        self.assertIn("nothing new for 10 min mid-turn:", self.lines()[0])
+
+
+class StuckTest(WatchBase):
+    """2026-12-15: two threads sat for an hour and showed as working. One had an API error at its prompt after a
+    suspend, one a dead stream with no error, and stale question rounds kept both out of the watch."""
+
+    FOOT = ("─" * 40, "❯ ", "─" * 40, "  Opus 5.5 · context 7%")
+    RUNNING = ("─" * 40, "❯ ", "─" * 40, "  ⏵⏵ auto mode on · esc to interrupt")
+
+    def screen(self, i, *lines):
+        with open(os.path.join(self.e.dir, f"screen-{i}"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+    def set_progress(self, name, state, at=None):
+        d = os.path.join(self.e.dir, "state", "agentic", "progress")
+        os.makedirs(d, exist_ok=True)
+        at = at or int(time.time()) - 120
+        with open(os.path.join(d, name + ".json"), "w") as f:
+            json.dump({"name": name, "state": state, "detail": "Bash x", "at": at, "since": at}, f)
+
+    def progress(self, name):
+        return json.load(open(os.path.join(self.e.dir, "state", "agentic", "progress", name + ".json")))
+
+    def lines(self):
+        try:
+            with open(self.added) as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def age_screens(self, sec):
+        watch = os.path.join(self.e.dir, "state", "agentic", "watch")
+        for f in os.listdir(watch):
+            with open(os.path.join(watch, f)) as fh:
+                w = json.load(fh)
+            if "fp_at" in w:
+                w["fp_at"] -= sec
+            with open(os.path.join(watch, f), "w") as fh:
+                json.dump(w, fh)
+
+    @staticmethod
+    def api_error(sec, text="API Error: Connection lost mid-response. The response above may be incomplete.",
+                  error="server_error"):
+        return {"type": "assistant", "uuid": f"e{sec}", "timestamp": iso(sec), "isApiErrorMessage": True,
+                "error": error, "message": {"content": [{"type": "text", "text": text}]}}
+
+    def round(self, name, asked_sec, needs="2 questions"):
+        asked = datetime.fromtimestamp(T0 + asked_sec).isoformat(timespec="seconds")
+        with open(os.path.join(self.e.threads, name + ".questions.json"), "w") as f:
+            json.dump({"thread": name, "round": "r1", "asked": asked, "questions": ROUND["questions"]}, f)
+        path = os.path.join(self.e.threads, name + ".md")
+        text = open(path).read().replace("status: running\n", f"status: running\nneeds: {needs}\n", 1)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def test_an_api_error_at_the_prompt_is_stuck_with_one_line(self):
+        self.threads([("lost", "1/6 next", "idle"), ("limit", "2/6 next", "idle"), ("esc", "2/6 next", "idle")])
+        for n in ("lost", "limit", "esc"):
+            self.set_progress(n, "working")
+        self.e.transcript("s-lost", [dict(prompt(0), uuid="p0"), self.api_error(60)])
+        self.e.transcript("s-limit", [dict(prompt(0), uuid="p0"),
+                                      self.api_error(60, "You've hit your limit · resets 4pm", "rate_limit")])
+        self.e.transcript("s-esc", [dict(prompt(0), uuid="p0"), dict(answer(60), uuid="a1")])
+        self.screen(0, "  ⎿  API Error: Connection lost mid-response.", *self.FOOT)
+        self.screen(1, "  ⎿  You've hit your limit · resets 4pm", *self.FOOT)
+        self.screen(2, "  ⎿  Interrupted · What should Claude do instead?", *self.FOOT)
+        self.e.run("watch")
+        p = self.progress("lost")
+        self.assertEqual((p["state"], p["signal"]), ("stuck", "api error"))
+        self.assertIn("Connection lost mid-response", p["detail"])
+        self.assertEqual(len(self.lines()), 1)
+        self.assertIn("add --wake stuck thread 'lost' stuck: its turn stopped on an API error at ", self.lines()[0])
+        self.assertIn("thread send lost", self.lines()[0])
+        self.assertEqual(self.progress("limit")["state"], "idle")      # the budget rules handle a limit
+        self.assertEqual(self.progress("esc")["state"], "idle")        # the owner's Esc: no line, as before
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)                          # told once
+        self.assertIn("lost stuck", self.e.run("progress", "--brief"))
+        bar = {p["name"]: p for p in json.load(open(os.path.join(self.e.dir, "cache", "agentic-threads.json")))}
+        self.assertEqual(bar["lost"]["state"], "stuck")
+        stops = [json.loads(l) for l in open(self.e.log) if '"stop"' in l]
+        self.assertIn(("lost", "stuck"), [(e["thread"], e["label"]) for e in stops])
+
+    def test_an_api_error_with_background_work_left_is_stuck_too(self):
+        self.threads([("lost", "1/6 next", "idle")])
+        self.set_progress("lost", "working")
+        self.e.transcript("s-lost", [dict(prompt(0), uuid="p0"), self.api_error(60)])
+        self.screen(0, "  ⎿  API Error: Connection lost mid-response.", *self.FOOT[:3],
+                    "  ⏵⏵ auto mode on · 2 background agents")
+        self.e.run("watch")
+        self.assertEqual(self.progress("lost")["state"], "stuck")
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_a_moving_token_count_is_progress_a_frozen_one_is_stuck(self):
+        self.threads([("think", "1/3 x", "busy"), ("dead", "1/3 x", "busy")])
+        for i in (0, 1):
+            self.screen(i, "✻ Flibbertigibbeting… (1m 23s · ↓ 6.8k tokens)", *self.RUNNING)
+        self.e.run("watch")
+        self.age_screens(660)
+        self.screen(0, "✻ Flibbertigibbeting… (12m 40s · ↓ 9.1k tokens)", *self.RUNNING)
+        self.screen(1, "✻ Flibbertigibbeting… (12m 40s · ↓ 6.8k tokens)", *self.RUNNING)
+        self.e.run("watch")
+        lines = self.lines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("'dead' stuck? nothing new for 11 min mid-turn: token count ↓ 6.8k tokens", lines[0])
+        p = self.progress("dead")
+        self.assertEqual((p["state"], p["signal"]), ("stuck", "quiet"))
+        self.assertFalse(os.path.exists(os.path.join(self.e.dir, "state", "agentic", "progress", "think.json")))
+        self.assertIn("dead stuck", self.e.run("progress", "--brief"))
+        self.age_screens(660)
+        self.e.run("watch")
+        self.assertEqual(sum("'dead'" in l for l in self.lines()), 1)  # one line per quiet spell
+
+    def test_a_round_the_thread_got_a_prompt_after_is_closed_and_watched(self):
+        # 2026-12-15: asked 09:36, the main chat passed on the owner's answer in words at 09:57
+        self.threads([("moved", "1/6 x", "busy"), ("notice", "1/6 x", "busy"), ("waits", "1/6 x", "idle")])
+        for n in ("moved", "notice", "waits"):
+            self.round(n, 100)
+        self.set_progress("moved", "working")
+        self.screen(0, "✻ Working… (3m 2s · ↓ 1.2k tokens)", *self.RUNNING)
+        self.set_progress("notice", "needs you")
+        self.set_progress("waits", "needs you")
+        self.e.transcript("s-moved", [prompt(0), answer(90),
+                                      dict(prompt(200, "Owner's direction, word for word: ..."), origin={"kind": "human"})])
+        self.e.transcript("s-notice", [prompt(0), answer(90),     # a background task reporting is no answer
+                                       dict(prompt(200, "<task-notification> done"),
+                                            origin={"kind": "task-notification"})])
+        self.e.transcript("s-waits", [prompt(0), answer(90)])
+        self.assertEqual(self.stalled_after_ten_minutes(), ["moved"])
+        r = json.load(open(os.path.join(self.e.threads, "moved.questions.json")))
+        self.assertIn("superseded", r)
+        self.assertNotIn("needs:", open(os.path.join(self.e.threads, "moved.md")).read())
+        self.assertIsNone(json.loads(self.e.run("questions", "moved", "--json"))["round"])
+        for n in ("notice", "waits"):
+            self.assertEqual(self.progress(n)["state"], "needs you")
+            self.assertNotIn("superseded", json.load(open(os.path.join(self.e.threads, n + ".questions.json"))))
+            self.assertIn("needs: 2 questions", open(os.path.join(self.e.threads, n + ".md")).read())
+
+    def test_a_stop_that_counted_a_stale_round_is_corrected_by_the_watch(self):
+        # 2026-12-15 11:16: done 6/6, but its stop said "4 questions" from the round of 09:36
+        self.threads([("demo", "6/6 finished", "idle")])
+        self.round("demo", 100)
+        self.e.transcript("s-demo", [prompt(0), answer(90),
+                                     dict(prompt(200, "Owner's answer: A"), origin={"kind": "human"}), answer(400)])
+        d = os.path.join(self.e.dir, "state", "agentic", "progress")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "demo.json"), "w") as f:
+            json.dump({"name": "demo", "state": "needs you", "detail": "2 questions", "signal": "questions",
+                       "at": 1, "since": 1}, f)
+        self.e.run("watch")
+        p = self.progress("demo")
+        self.assertEqual((p["state"], p["signal"]), ("idle", "done"))
+        self.assertEqual(self.lines(), [])
+
+    def test_a_done_stop_after_a_stale_round_is_done_not_questions(self):
+        self.threads([("demo", "6/6 finished", "idle")])
+        self.round("demo", 100)
+        tp = self.e.transcript("s-demo", [prompt(0), answer(90),
+                                          dict(prompt(200, "Owner's answer: A"), origin={"kind": "human"}),
+                                          answer(400, "All done.")])
+        self.assertEqual(self.e.run("signal", "demo").split("\t")[0], "done")
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[0], "done")
 
 
 class InboxRetryTest(WatchBase):
@@ -1107,6 +1281,21 @@ class AskTest(unittest.TestCase):
         self.assertIn("notified", rnd)
         tp = self.e.transcript("s-demo", [prompt(0), answer(5)])
         self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "questions\t2 questions\tnotified\n")
+
+    def test_a_second_ask_waits_for_answers_unless_the_thread_got_a_prompt_since(self):
+        self.inbox()
+        _, first = self.ask()
+        r = subprocess.run([sys.executable, THREAD, "ask", "demo"], input=json.dumps(ROUND), capture_output=True,
+                           text=True, env=self.e.env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("already has an open round", r.stderr)
+        later = datetime.now(timezone.utc) + timedelta(seconds=60)
+        self.e.transcript("s-demo", [prompt(0), {"type": "user", "timestamp": later.isoformat().replace("+00:00", "Z"),
+                                                 "origin": {"kind": "human"},
+                                                 "message": {"role": "user", "content": "the owner said: A"}}])
+        time.sleep(1.1)                                                 # round ids are per second
+        _, second = self.ask()
+        self.assertNotEqual(second["round"], first["round"])
 
     def test_without_an_inbox_or_when_it_fails_the_stop_still_sends_it(self):
         out, rnd = self.ask()                                           # no inbox at all

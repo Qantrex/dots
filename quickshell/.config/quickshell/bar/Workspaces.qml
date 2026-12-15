@@ -90,12 +90,13 @@ Island {
                 }
             }
 
-            // Gold: the thread needs me. White: it works. Grey: it waits.
+            // Gold: the thread needs me. Red: it is stuck (the main chat is told). White: it works. Grey: it waits.
             Rectangle {
                 visible: ws.thread !== null
                 anchors { top: parent.top; right: parent.right; topMargin: 2; rightMargin: 2 }
                 width: 5; height: 5; radius: 2.5
                 color: !ws.thread ? "transparent" : ws.threadState === "needs you" ? Theme.gold
+                       : ws.threadState === "stuck" ? Theme.love
                        : ws.threadState === "working" ? Theme.fg : Theme.fgDim
             }
 

@@ -30,7 +30,7 @@ QS = shlex.split(os.environ.get("AGENTIC_QS") or "qs")    # the test instance: "
 BIN = os.environ.get("AGENTIC_BIN") or os.path.join(HOME, ".local/bin")       # stand-ins in tests
 SESSION = "main"
 PINS = os.path.join(STATE, "workspace-pins.json")
-STATE_RANK = {"needs you": 0, "working": 1}
+STATE_RANK = {"needs you": 0, "stuck": 1, "working": 1}
 JOB = " (a job, running)"
 # Layers of the shell that show and go on their own in every theme.
 PASSING_LAYERS = ("qs-notifications", "qs-osd")

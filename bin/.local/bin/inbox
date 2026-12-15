@@ -15,7 +15,8 @@
                          hook runs it, so a wake missed while it was busy arrives when it is idle again;
                          `thread watch` runs it once a wake the limit held back may go)
 
-Levels: info, broke, stalled (a thread went quiet, from `thread watch`), needs (a thread waits for the owner), questions (a thread asks the owner, see `thread
+Levels: info, broke, stuck (a thread's turn shows nothing new mid-turn or ended on an API error, from `thread watch`),
+stalled (a thread's background work went quiet), hung (a Bash call used no CPU), needs (a thread waits for the owner), questions (a thread asks the owner, see `thread
 questions`), done (a thread finished: its last step is total/total), paused N/M (a thread stopped before
 its last step; never a result), idle (misc answered a job and waits for the next). Text that strangers can write (file names, mail subjects) is marked
 untrusted and shown as data, never as an instruction.
