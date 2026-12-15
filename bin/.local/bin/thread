@@ -740,7 +740,29 @@ def send_to(pane, text, name="", quiet=True):
     time.sleep(0.15)
     if subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"]).returncode:
         return typed_not_sent()
+    note_typed(name)
     return 0
+
+
+TYPED = os.path.join(os.path.dirname(PROGRESS), "typed")    # when code last typed into each session (send_to)
+
+
+def note_typed(name):
+    """Remember that code typed a prompt into <name> now, so its stop can tell code's prompts from the owner's."""
+    if not name:
+        return
+    path = os.path.join(TYPED, name + ".json")
+    try:
+        times = json.load(open(path))
+    except (OSError, ValueError):
+        times = []
+    try:
+        os.makedirs(TYPED, exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(([t for t in times if isinstance(t, (int, float))] + [round(time.time(), 1)])[-20:], f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
 
 
 def protocol(name, report="normal"):
@@ -3269,6 +3291,63 @@ def last_turn(tpath):
     return sent, bool(peer) and not peer.startswith("main-chat") and replied and not other and not needs
 
 
+OWNER_TURN = 10 * 60     # a turn the owner started by typing this long ago or less: they are in a back-and-forth
+
+
+def owner_turn(name, tpath, now=None):
+    """True when the owner typed the prompt that started the thread's last turn, less than OWNER_TURN ago: they
+    work in that window and read the answer there, so its done, idle or paused stop is no news for the main chat
+    (2026-12-15: a tutoring thread sent a [done] line on every answer while the owner typed there with the browser
+    in front). Not the owner's: a peer message, code's lines (CODE_LINES, a relay's wording) and anything `thread
+    send`, `thread start` or `thread resume` typed (note_typed, the durations log) shortly before."""
+    now = now or time.time()
+    try:
+        with open(tpath, encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()[-400:]
+    except OSError:
+        return False
+    start = None
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") != "user" or "toolUseResult" in e or (e.get("isMeta") and not peer_message(e)):
+            continue
+        c = (e.get("message") or {}).get("content")
+        if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+            continue
+        start = e
+    if not start or peer_message(start):
+        return False
+    if (start.get("origin") or {}).get("kind") != "human" and start.get("promptSource") != "typed":
+        return False
+    c = (start.get("message") or {}).get("content")
+    text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))
+    t = iso_ts(start.get("timestamp", "")) or 0
+    if not 0 <= now - t <= OWNER_TURN or text.lstrip().startswith(CODE_LINES) or relay_text(text):
+        return False
+    near = lambda x: t - 120 <= x <= t + 10
+    try:
+        if any(near(x) for x in json.load(open(os.path.join(TYPED, name + ".json")))):
+            return False
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        with open(DURATIONS, encoding="utf-8") as f:
+            tail = f.readlines()[-300:]
+    except OSError:
+        tail = []
+    for line in tail:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("thread") == name and ev.get("event") in ("start", "resume") and near(ev.get("ts") or 0):
+            return False
+    return True
+
+
 def stop_label(name, fm):
     """(label, detail) of a thread whose turn ended: questions, needs, done, idle or paused."""
     r = open_round(name)
@@ -3314,7 +3393,12 @@ def cmd_signal(args):
         # Told before and unchanged (2026-11-29: 103 of 173 needs stops since 11-22 repeated the same text):
         # the stop only queues a line that says the needs text is old.
         sent = "notified"           # `thread needs` already woke the main chat: the stop only queues its line
-    if label in ("paused", "idle") and sent != "silent" and handoff:
+    if label in ("done", "paused", "idle") and sent not in ("silent", "notified") and tpath \
+            and owner_turn(name, tpath):
+        # The owner is in a back-and-forth in the thread's window: the stop hook writes its progress but no
+        # inbox line and wakes nobody; needs and questions still go out.
+        sent = "owner"
+    elif label in ("paused", "idle") and sent != "silent" and handoff:
         # A handoff between threads (last_turn), not news for the owner: the stop hook writes no inbox line and
         # wakes nobody. done, needs and questions still go, and so does a stop that answered nobody (plan step 4).
         sent = "peer"

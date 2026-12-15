@@ -197,6 +197,41 @@ class LogTest(unittest.TestCase):
         tp = self.e.transcript("s-demo", [prompt(0), send, answer(6), meta, answer(12)])
         self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[2], "sent\n")
 
+    def test_a_turn_the_owner_typed_minutes_ago_ends_without_a_line_for_the_main_chat(self):
+        # 2026-12-15: a tutoring thread sent [done] on every answer while the owner typed in its window.
+        now = time.time() - T0
+        typed = lambda sec, text="why 0,84": dict(prompt(sec, text), origin={"kind": "human"}, promptSource="typed")
+        sent = lambda tp: self.e.run("signal", "demo", "--transcript", tp).split("\t")[2].strip()
+        self.e.run("step", "demo", "3/3", "done")
+        tp = self.e.transcript("s-demo", [typed(now - 120), answer(now - 100)])
+        self.assertEqual(sent(tp), "owner")
+        self.e.run("step", "demo", "1/3", "building")                       # a pause too
+        self.assertEqual(sent(tp), "owner")
+        tp = self.e.transcript("s-demo", [typed(now - 900), answer(now - 100)])    # typed 15 min ago: gone
+        self.assertEqual(sent(tp), "")
+        tp = self.e.transcript("s-demo", [typed(now - 120, "Owner, word for word: go on"), answer(now - 100)])
+        self.assertEqual(sent(tp), "")                                      # the main chat's relay
+        tp = self.e.transcript("s-demo", [prompt(now - 120), answer(now - 100)])
+        self.assertEqual(sent(tp), "")                                      # not marked as typed by a person
+        self.e.run("needs", "demo", "log in to the site")
+        tp = self.e.transcript("s-demo", [typed(now - 60), answer(now - 50)])
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[0], "needs")
+        self.assertNotEqual(sent(tp), "owner")                              # a needs always goes out
+
+    def test_a_prompt_code_typed_is_not_the_owners(self):
+        now = time.time() - T0
+        typed = dict(prompt(now - 60, "go on with step 2"), origin={"kind": "human"}, promptSource="typed")
+        tp = self.e.transcript("s-demo", [typed, answer(now - 50)])
+        self.e.run("step", "demo", "3/3", "done")
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[2].strip(), "owner")
+        os.makedirs(os.path.join(self.e.dir, "state", "agentic", "typed"))
+        with open(os.path.join(self.e.dir, "state", "agentic", "typed", "demo.json"), "w") as f:
+            json.dump([T0 + now - 61], f)                                   # `thread send` typed it
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[2].strip(), "")
+        os.remove(os.path.join(self.e.dir, "state", "agentic", "typed", "demo.json"))
+        self.e.events([{"ts": now - 70, "thread": "demo", "event": "resume"}])  # `thread resume` typed its brief
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[2].strip(), "")
+
     def test_a_paused_or_idle_stop_that_answered_another_thread_is_a_quiet_handoff(self):
         def peer(sec, who):
             o = {"kind": "peer", "name": who} if who else {"kind": "peer"}
@@ -1100,6 +1135,8 @@ class SendTest(unittest.TestCase):
     def test_a_short_line_is_one_piece_then_enter(self):
         code, p, _ = self.send("  hello   there ")
         self.assertEqual((code, p["sent"], p["pieces"], p["keys"]), (0, ["hello there"], [11], 2))
+        typed = json.load(open(os.path.join(self.e.dir, "state", "agentic", "typed", "demo.json")))
+        self.assertLess(abs(typed[-1] - time.time()), 30)              # its stop won't count it as the owner's
         code, p, _ = self.send("-x starts with a dash")
         self.assertEqual((code, p["sent"]), (0, ["-x starts with a dash"]))
         code, p, _ = self.send("x" * 300)
