@@ -12,6 +12,7 @@ say in one line whether they are.
                                 when the result changes
   insync manifest               this machine's manifest as JSON (what the other machine compares against)
   insync folders                the work folders with their Syncthing state
+  insync conflicts              the conflict copies Syncthing kept (both versions stay; keep one, delete the other)
   insync packages               packages the other machine has and this one lacks, as one yay command
   insync vault                  exit 0 when ~/Notes holds what the other machine's vault held at its last
                                 manifest, else one line per kind of difference (vault-sync uses it)
@@ -481,6 +482,11 @@ def evaluate(c, mine=None):
             elif s.get("needFiles"):
                 res["ok"] = False
                 res["problems"].append(f"{fid} still receiving {s['needFiles']} files ({s['needBytes'] // 1048576} MB)")
+    # Conflict copies: both versions are kept, so it's a note, not a problem; someone picks one and deletes the other.
+    conflicts = [f"{fid}/{r}" for fid, mf in mine.get("folders", {}).items()
+                 for r in mf.get("files", {}) if ".sync-conflict-" in r]
+    if conflicts:
+        res["notes"].append(f"{len(conflicts)} conflict copies to sort out (insync conflicts)")
     for h in others(c):
         theirs, asof = peer_manifest(h)
         lab = label(c, h)
@@ -744,6 +750,17 @@ def cmd_tick(args):
     print(res["line"])
 
 
+def cmd_conflicts(args):
+    """The conflict copies Syncthing kept (name.sync-conflict-<date>-<time>-<device>.ext), next to their file."""
+    c = load_conf()
+    for f in folder_list(c):
+        if not f.get("work"):
+            continue
+        for r in sorted(scan_files(f["abs"], Matcher(ignore_patterns(f)))):
+            if ".sync-conflict-" in r:
+                print(os.path.join(f["abs"], r))
+
+
 def cmd_status(args):
     c = load_conf()
     res = evaluate(c)
@@ -778,6 +795,11 @@ def cmd_vault(args):
     c = load_conf()
     mine = {"vault": vault_files(c)}
     bad = False
+    # Conflict copies: both versions are kept, so it's a note, not a problem; someone picks one and deletes the other.
+    conflicts = [f"{fid}/{r}" for fid, mf in mine.get("folders", {}).items()
+                 for r in mf.get("files", {}) if ".sync-conflict-" in r]
+    if conflicts:
+        res["notes"].append(f"{len(conflicts)} conflict copies to sort out (insync conflicts)")
     for h in others(c):
         theirs, asof = peer_manifest(h)
         if not theirs or not theirs.get("vault"):
@@ -794,7 +816,7 @@ def main():
     if not a or a[0] in ("-h", "--help", "help"):
         print(__doc__.strip())
         return
-    cmds = {"setup": cmd_setup, "status": cmd_status, "tick": cmd_tick, "folders": cmd_folders,
+    cmds = {"setup": cmd_setup, "status": cmd_status, "tick": cmd_tick, "folders": cmd_folders, "conflicts": cmd_conflicts,
             "packages": cmd_packages, "vault": cmd_vault,
             "manifest": lambda _: print(json.dumps(build_manifest(load_conf()), indent=1))}
     if a[0] not in cmds:

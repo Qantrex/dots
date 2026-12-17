@@ -123,6 +123,16 @@ class InsyncTest(unittest.TestCase):
         self.assertIn("vault: 1 notes differ", res["line"])
         self.assertIn("hub unreachable", res["line"])
 
+    def test_conflict_copies_are_a_note_not_a_problem(self):
+        touch(self.school("a.md"), mtime=1_000_000)
+        touch(self.school("a.sync-conflict-20261217-192524-ABCDEFG.md"), mtime=1_000_000)
+        c = self.m.load_conf()
+        mine = self.m.build_manifest(c)
+        self.write_peer(mine, int(time.time()) - 60)
+        res = self.m.evaluate(c, mine)
+        self.assertTrue(res["ok"], res["line"])
+        self.assertIn("1 conflict copies to sort out", res["line"])
+
     def test_no_peer_state_and_no_syncthing(self):
         c = self.m.load_conf()
         self.m.syncthing_state = lambda c: None
