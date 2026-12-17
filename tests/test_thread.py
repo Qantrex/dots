@@ -457,6 +457,28 @@ class HeldTest(WatchBase):
         self.assertEqual(len(self.lines()), 1)
         self.assertTrue(self.lines()[0].startswith("add done thread 'demo': finished while the owner was in its"))
 
+    def test_the_same_open_needs_is_released_once_until_the_owner_was_back(self):
+        # 2026-12-17: a thread's needs was released at 15:58 and again at 16:03, unchanged, screen locked.
+        self.e.run("needs", "demo", "sign the form")
+        self.talk(16 * 60)
+        for _ in range(2):
+            self.e.run("hold", "demo", "needs")
+            self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)
+        self.e.run("needs", "demo", "sign the other form")               # changed: told again
+        self.e.run("hold", "demo", "needs")
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 2)
+        self.talk(17 * 60)                                                  # the owner was back after the release
+        with open(os.path.join(self.e.threads, ".run", "demo.released")) as f:
+            r = json.load(f)
+        r["at"] -= 3600                                                     # released before that prompt
+        with open(os.path.join(self.e.threads, ".run", "demo.released"), "w") as f:
+            json.dump(r, f)
+        self.e.run("hold", "demo", "needs")
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 3)
+
     def test_a_lock_releases_at_once_and_nothing_open_sends_nothing(self):
         self.talk(60)
         self.e.run("hold", "demo", "paused 2/3")

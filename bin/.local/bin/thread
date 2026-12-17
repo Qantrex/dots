@@ -3525,6 +3525,16 @@ def release_held(wins, now=None):
                                 f"'{name}': finished while the owner was in its window: {detail}"[:400]],
                                stdin=subprocess.DEVNULL, capture_output=True)
             continue
+        said = os.path.join(RUN, name + ".released")
+        try:
+            last = json.load(open(said))
+        except (OSError, ValueError):
+            last = {}
+        if last.get("open") == open_items and owner_prompt_at(name, tpath) <= (last.get("at") or 0):
+            continue                # told once already, unchanged, and the owner hasn't been back since
+        os.makedirs(RUN, exist_ok=True)
+        with open(said, "w") as fh:
+            json.dump({"open": open_items, "at": round(now)}, fh)
         since = datetime.fromtimestamp(h.get("since") or now).strftime("%H:%M")
         text = (f"'{name}': the owner left its window ({away or f'no prompt typed there for {OWNER_TALK // 60} min'}); "
                 f"still open for them: {'; '.join(open_items)} (lines held since {since})")
