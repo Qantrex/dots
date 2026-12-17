@@ -2306,7 +2306,7 @@ class ResultCardTest(unittest.TestCase):
         paths = [self.put(self.scratch, n) for n in names]
         paths.append(self.put(self.scratch, "plain.txt", 0o600))           # only its owner may read it
         paths.append(self.put(os.path.join(self.e.dir, ".config", "tool"), "settings.json"))
-        paths.append(self.put(os.path.join(self.e.dir, ".local", "share", "bw-rescue"), "dump.json"))
+        paths.append(self.put(os.path.join(self.e.dir, "temp", "old-keys"), "dump.json"))   # a folder named so
         c = self.done_card("demo", *paths)
         self.assertEqual(self.copied(), [])
         for p in paths:
@@ -2324,6 +2324,8 @@ class ResultCardTest(unittest.TestCase):
             self.assertEqual(self.copied(), [], name)
             self.assertIn(f"(file://{self.pdf})", c)
             self.assertIn("(not copied: security thread)", c)
+        self.done_card("site", self.pdf, goal="Set up the admin password and the backup")    # merely mentions one
+        self.assertEqual(self.copied(), ["report.pdf"])
 
     def test_what_the_thread_showed_the_owner_is_on_its_card(self):
         env = dict(self.e.env, PATH=self.scratch + ":" + os.environ["PATH"])

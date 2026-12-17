@@ -3636,21 +3636,24 @@ def vault_link(real):
 
 
 DOWNLOADS = os.path.join(HOME, "Downloads") + "/"
-SECRET_DIRS = tuple(os.path.join(HOME, d) + "/" for d in (".local/share/bw-rescue", ".config", ".ssh", ".gnupg"))
+SECRET_DIRS = tuple(os.path.join(HOME, d) + "/" for d in (".config", ".ssh", ".gnupg"))
 SECRET_NAME = re.compile(r"recovery|export|secret|key|token|passw|backup-code|2fa|totp|seed|vault|rescue|credential"
                          r"|\.(pem|kdbx|gpg|asc|p12|pfx)$|\.env\b", re.I)
 SECURITY_WORK = re.compile(r"secur|cyber|incident|recover|compromis|exploit|pentest|password|credential", re.I)
+SECURITY_GOAL = re.compile(r"\bincident|compromis|hacked|account recovery|recovery case|personal security", re.I)
 
 
 def looks_sensitive(path):
     """A file the result card never copies into the synced vault (2026-12-17: a secret file from Downloads
     was copied into Results/files and synced): a secret-looking name, a file only its owner may
-    read, or anything in the folders where keys and exports live."""
+    read, or anything in a folder with such a name or where keys and configs live."""
     real = os.path.realpath(path)
     if any(p.startswith(d) for p in (path, real) for d in SECRET_DIRS):
         return True
-    if SECRET_NAME.search(os.path.basename(path)) or SECRET_NAME.search(os.path.basename(real)):
-        return True
+    for p in (path, real):
+        rel = os.path.relpath(p, HOME) if p.startswith(HOME + "/") else os.path.basename(p)
+        if any(SECRET_NAME.search(part) for part in rel.split(os.sep)):
+            return True
     try:
         return not os.stat(real).st_mode & 0o044          # no group or world read bit: private on purpose
     except OSError:
@@ -3658,10 +3661,11 @@ def looks_sensitive(path):
 
 
 def security_thread(name, fm, body=""):
-    """A thread about security, account recovery or an incident: its card links files and copies none."""
+    """A thread about security, account recovery or an incident: its card links files and copies none. Its name
+    or folder says so, or its goal names an incident (a goal that merely mentions a password is no such thread)."""
     goal = re.search(r"^## Goal\n(.*?)(?=^## |\Z)", body or "", re.S | re.M)
     return bool(SECURITY_WORK.search(name or "") or SECURITY_WORK.search(fm.get("folder") or "")
-                or (goal and SECURITY_WORK.search(goal.group(1))))
+                or (goal and SECURITY_GOAL.search(goal.group(1))))
 
 
 def path_link(real):
