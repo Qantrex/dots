@@ -34,6 +34,9 @@ class VaultSyncTest(unittest.TestCase):
 esac''',
             "systemctl": f'[ -e {self.dir}/active ]',
             "obsidian": f'echo "obsidian $*" >> {self.log}',
+            "getent": f'[ -e {self.dir}/dns-ok ]',
+            "insync": f'[ -e {self.dir}/vault-behind ] && exit 1; exit 0',
+            "pkill": f'echo "pkill $*" >> {self.log}; rm -f {self.flag}',
         }
         for name, body in stubs.items():
             with open(os.path.join(self.stubs, name), "w") as f:
@@ -122,6 +125,38 @@ esac''',
         self.assertIn("started 30s ago", r.stderr)
         self.obsidian_runs(300)
         self.assertEqual(self.run_("ready").returncode, 0)
+
+    def test_keep_waits_for_the_server_name_before_starting(self):
+        os.makedirs(os.path.join(self.dir, ".config", "vault-sync"))
+        with open(os.path.join(self.dir, ".config", "vault-sync", "server"), "w") as f:
+            f.write("couch.example\n")
+        self.keep_for(0.5)
+        self.assertFalse([l for l in self.lines() if "exec_cmd" in l])     # no DNS yet: Obsidian not started
+        open(os.path.join(self.dir, "dns-ok"), "w").close()
+        self.keep_for(0.5)
+        self.assertTrue([l for l in self.lines() if "exec_cmd" in l])
+
+    def behind_setup(self, clients):
+        os.makedirs(os.path.join(self.dir, ".config", "insync"))
+        open(os.path.join(self.dir, ".config", "insync", "config.json"), "w").close()
+        open(os.path.join(self.dir, "vault-behind"), "w").close()
+        with open(os.path.join(self.dir, "clients"), "w") as f:
+            f.write(clients)
+        self.env["VAULT_SYNC_CHECK_EVERY"] = "1"
+        self.obsidian_runs()
+
+    def test_a_vault_that_stays_behind_restarts_obsidian_out_of_sight_once(self):
+        self.behind_setup(CLIENTS_HIDDEN)
+        self.assertEqual(self.run_("ready").returncode, 1)                 # behind: no note writing
+        self.keep_for(4)
+        log = self.lines()
+        self.assertEqual(sum(l.startswith("pkill") for l in log), 1)       # once, then the 30-min gap
+        self.assertTrue([l for l in log if "exec_cmd" in l])
+
+    def test_no_restart_while_obsidian_is_on_my_workspace(self):
+        self.behind_setup('[{"address":"0xa1","class":"md.obsidian.Obsidian","workspace":{"name":"3"}}]')
+        self.keep_for(1.5)
+        self.assertFalse([l for l in self.lines() if l.startswith("pkill")])
 
 
 if __name__ == "__main__":

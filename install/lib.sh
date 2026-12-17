@@ -311,7 +311,8 @@ link_dotfiles() {
   done
   local pkgs
   mapfile -t pkgs < <(printf '%s\n' "${LINKS[@]}" | cut -d'|' -f2 | sort -u)
-  run stow --dir="$DOTFILES" --target="$HOME" --restow "${pkgs[@]}" \
+  # Python caches the tests leave next to the scripts are no configs (they blocked every stow on 2026-12-17).
+  run stow --dir="$DOTFILES" --target="$HOME" --ignore="__pycache__" --restow "${pkgs[@]}" \
     || { FAILED+=("stow"); warn "stow failed -- see above"; return; }
   ((moved)) && TODO+=("Your previous configs are in $BACKUP_DIR")
   ok "${#LINKS[@]} links in place"

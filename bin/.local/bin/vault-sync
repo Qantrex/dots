@@ -8,11 +8,16 @@
 #   vault-sync open [<uri>]  open Obsidian for me (the launcher's entry): its window comes from the virtual screen
 #                            to my workspace, or it starts here
 #   vault-sync ready         exit 0 when a tool may write notes now: Obsidian has run for 2 min (LiveSync has
-#                            caught up), else say why and exit 1 (`atlas` skips its scheduled `moodle sync`:
-#                            on 2026-12-07 one ran against a stale vault and made 11 conflicts)
+#                            caught up) and the vault holds what the other machine's held at its last check
+#                            (`insync vault`), else say why and exit 1 (`atlas` skips its scheduled `moodle
+#                            sync`: on 2026-12-07 one ran against a stale vault and made 11 conflicts)
 #   vault-sync check         one line per problem, nothing when all is well (`agentic doctor`): notes changed
 #                            while Obsidian wasn't running, the keeper not running
-# State: ~/.local/state/vault-sync/seen (touched while Obsidian runs).
+# The keeper starts Obsidian only once the LiveSync server's name resolves (one line in
+# ~/.config/vault-sync/server; 2026-12-17 LiveSync failed on DNS at login and never retried), and restarts it
+# out of sight when `insync vault` says the vault stayed behind the other machine for 10 min (at most every
+# 30 min, never while its window is on one of my workspaces).
+# State: ~/.local/state/vault-sync/seen (touched while Obsidian runs), restarted (the last restart).
 
 set -u
 VAULT=${VAULT_SYNC_DIR:-$HOME/Notes}
@@ -21,6 +26,9 @@ seen="$state/seen"
 CLASS=md.obsidian.Obsidian
 EVERY=${VAULT_SYNC_EVERY:-20}
 WARM=${VAULT_SYNC_WARM:-120}     # seconds Obsidian runs before its vault counts as caught up
+SERVER_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/vault-sync/server
+CHECK_EVERY=${VAULT_SYNC_CHECK_EVERY:-15}    # loops between vault compares (15 x 20 s = 5 min)
+RESTART_GAP=${VAULT_SYNC_RESTART_GAP:-1800}
 
 running() { pgrep -f 'obsidian/app\.asar' >/dev/null; }
 dsp() { hyprctl dispatch "$1" >/dev/null 2>&1; }
@@ -31,12 +39,55 @@ start_hidden() {
     dsp "hl.dsp.exec_cmd(\"obsidian\", { workspace = \"name:agent silent\" })"
 }
 
+# The LiveSync server's name resolves (or no server is configured): starting Obsidian before that leaves
+# LiveSync failed until the next start.
+net_ready() {
+    local h
+    h=$(head -1 "$SERVER_FILE" 2>/dev/null | tr -d '[:space:]')
+    [[ -z $h ]] && return 0
+    getent hosts "$h" >/dev/null 2>&1
+}
+
+# Obsidian's windows are all out of sight (or it has none): a restart can't take it away from me.
+hidden() {
+    local ws
+    while IFS=$'\t' read -r _ ws; do
+        [[ $ws == agent ]] || return 1
+    done < <(windows)
+    return 0
+}
+
+# The vault is behind the other machine (insync's compare); no insync or no config: never behind.
+behind() {
+    command -v insync >/dev/null 2>&1 || return 1
+    [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/insync/config.json ]] || return 1
+    ! insync vault >/dev/null 2>&1
+}
+
+restart_hidden() {
+    local last
+    last=$(stat -c %Y "$state/restarted" 2>/dev/null || echo 0)
+    (( $(date +%s) - last >= RESTART_GAP )) || return 0
+    hidden || return 0
+    touch "$state/restarted"
+    pkill -f 'obsidian/app\.asar'
+    sleep 3
+    start_hidden
+}
+
 keep() {
     mkdir -p "$state"
-    local tries=0
+    local tries=0 loops=0 late=0
     while :; do
         if running; then
             touch "$seen"; tries=0
+            loops=$((loops + 1))
+            if (( loops % CHECK_EVERY == 0 )); then
+                if behind; then late=$((late + 1)); else late=0; fi
+                if (( late >= 2 )); then restart_hidden; late=0; fi
+            fi
+        elif ! net_ready; then
+            :                    # wait for the network; the start comes with the first loop that resolves
         elif [[ -n ${WAYLAND_DISPLAY:-} ]] && hyprctl version >/dev/null 2>&1 && [[ -d $VAULT ]]; then
             # A start that never comes up (broken install) is retried at most every 5 min, not every 20 s.
             if (( tries < 3 || tries % 15 == 0 )); then start_hidden; fi
@@ -66,6 +117,7 @@ ready() {
     if [[ -z $pid ]]; then echo "vault-sync: Obsidian isn't running, so ~/Notes may be behind the other machine" >&2; return 1; fi
     up=$(ps -o etimes= -p "$pid" | tr -d ' ')
     if (( ${up:-0} < WARM )); then echo "vault-sync: Obsidian started ${up}s ago; LiveSync may still be catching up" >&2; return 1; fi
+    if behind; then echo "vault-sync: ~/Notes is behind the other machine's vault (insync vault)" >&2; return 1; fi
     return 0
 }
 

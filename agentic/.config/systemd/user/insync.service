@@ -1,0 +1,8 @@
+[Unit]
+Description=Laptop and PC in step through the always-on hub: ignores, manifest, compare, the arrival line (insync tick)
+After=syncthing.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/insync tick
+TimeoutStartSec=10min

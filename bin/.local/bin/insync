@@ -1,0 +1,767 @@
+#!/usr/bin/env python3
+"""insync: keep this machine and the other one in step through an always-on hub (Syncthing on all three), and
+say in one line whether they are.
+
+  insync setup [--join <host>]  set up Syncthing here (once, then safe to re-run): no discovery, no relays,
+                                Tailscale addresses only; the other machines and the hub as devices; the work
+                                folders, each with a .stignore written first. --join <host>: first copy the
+                                shared config from <host> (read-only ssh), for the second machine
+  insync status [--json]        the arrival line: "In step with the laptop as of 18:43", or what is missing
+  insync tick                   the 5-minute timer (insync.timer): ignores, this machine's manifest, the compare;
+                                one inbox line on arrival (first tick after login, wake or a long gap) and
+                                when the result changes
+  insync manifest               this machine's manifest as JSON (what the other machine compares against)
+  insync folders                the work folders with their Syncthing state
+  insync packages               packages the other machine has and this one lacks, as one yay command
+  insync vault                  exit 0 when ~/Notes holds what the other machine's vault held at its last
+                                manifest, else one line per kind of difference (vault-sync uses it)
+
+Config: ~/.config/insync/config.json (hosts, hub, work folders and what they leave out). ~/.config/insync is
+itself a Syncthing folder, so the config and every machine's manifest (state/<host>.json) reach all of them.
+Local state: ~/.local/state/insync. The hub is reached over ssh for its API (`ssh <hub> curl ...`); nothing
+there is changed except its device list.
+"""
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+HOME = os.path.expanduser("~")
+CONF_DIR = os.environ.get("INSYNC_CONF", os.path.join(HOME, ".config/insync"))
+CONF = os.path.join(CONF_DIR, "config.json")
+SHARED_STATE = os.path.join(CONF_DIR, "state")
+LOCAL = os.environ.get("INSYNC_LOCAL", os.path.join(os.environ.get("XDG_STATE_HOME", HOME + "/.local/state"), "insync"))
+CACHE = os.environ.get("INSYNC_CACHE", os.path.join(HOME, ".cache/insync"))
+ST_HOME = os.environ.get("INSYNC_ST_HOME", os.path.join(HOME, ".local/state/syncthing"))
+ME = os.environ.get("INSYNC_ME") or socket.gethostname()
+ARRIVAL_GAP = 15 * 60          # a tick this long after the last one is an arrival (login, wake, unlock)
+SETTLE = int(os.environ.get("INSYNC_SETTLE", "180"))   # seconds an arrival waits for Syncthing to catch up
+VERSIONS_DAYS = 30
+JUNK = ["(?d).DS_Store", "(?d)Thumbs.db", "(?d)__pycache__", "(?d)node_modules", "(?d).venv", "(?d).cache"]
+INSYNC_FOLDER = "insync"       # the folder that carries config.json and the manifests
+
+
+def die(msg, code=1):
+    print(f"insync: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_conf():
+    try:
+        with open(CONF) as f:
+            c = json.load(f)
+    except FileNotFoundError:
+        die(f"no {CONF} (on the second machine: insync setup --join <first machine>)")
+    except ValueError as e:
+        die(f"{CONF} is not valid JSON: {e}")
+    c.setdefault("hosts", {})
+    c.setdefault("folders", [])
+    return c
+
+
+def save_conf(c):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    tmp = CONF + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(c, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, CONF)
+
+
+def machines(c):
+    """The machines that sync work (not the hub), this one included."""
+    return [h for h in c["hosts"] if h != c.get("hub")]
+
+
+def others(c):
+    return [h for h in machines(c) if h != ME]
+
+
+def label(c, h):
+    return c["hosts"].get(h, {}).get("label") or h
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, separators=(",", ":"), sort_keys=True)
+    os.replace(tmp, path)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+# ---------------------------------------------------------------- ssh
+
+def ssh(c, host, cmd, stdin=None, timeout=60):
+    """One ssh to <host> (a key of hosts), by its Tailscale address but with the alias's key and host key."""
+    h = c["hosts"].get(host, {})
+    alias = h.get("ssh", host)
+    env = dict(os.environ)
+    agent = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "ssh-agent.socket")
+    if not env.get("SSH_AUTH_SOCK") and os.path.exists(agent):
+        env["SSH_AUTH_SOCK"] = agent
+    args = [os.environ.get("INSYNC_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+    if h.get("addr"):
+        args += ["-o", f"HostName={h['addr']}"]
+    try:
+        p = subprocess.run(args + [alias, cmd], input=stdin, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{host}: no answer within {timeout} s"
+    return p.returncode, p.stdout, p.stderr
+
+
+# ---------------------------------------------------------------- Syncthing (this machine's REST API)
+
+def st_conf_xml():
+    return os.path.join(ST_HOME, "config.xml")
+
+
+def st_api():
+    """(base url, api key) of the local Syncthing, from its config.xml."""
+    if os.environ.get("INSYNC_API"):
+        return os.environ["INSYNC_API"], os.environ.get("INSYNC_APIKEY", "")
+    root = ET.parse(st_conf_xml()).getroot()
+    gui = root.find("gui")
+    addr = gui.findtext("address") or "127.0.0.1:8384"
+    scheme = "https" if gui.get("tls") == "true" else "http"
+    return f"{scheme}://{addr}", gui.findtext("apikey") or ""
+
+
+def rest(method, path, body=None, timeout=20):
+    base, key = st_api()
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(base + path, data=data, method=method, headers={"X-API-Key": key})
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw) if raw.strip() else None
+
+
+def st_up():
+    try:
+        rest("GET", "/rest/system/ping", timeout=3)
+        return True
+    except Exception:
+        return False
+
+
+def hub_rest(c, method, path, body=None):
+    """The hub's Syncthing API, called on the hub itself with curl over ssh (its GUI listens on 127.0.0.1 only)."""
+    if not re.fullmatch(r"/rest/[a-z/]+(\?[A-Za-z0-9=&_.-]*)?", path) or method not in ("GET", "POST", "PUT", "PATCH"):
+        raise ValueError(path)
+    hub = c["hub"]
+    xml = c["hosts"][hub]["st_config"]           # the hub's Syncthing config.xml, as the config names it
+    cmd = (f"k=$(sed -n 's:.*<apikey>\\(.*\\)</apikey>.*:\\1:p' {xml}); "
+           f"curl -sS -f -X {method} -H \"X-API-Key: $k\" -H 'Content-Type: application/json' "
+           f"{'--data-binary @- ' if body is not None else ''}'http://127.0.0.1:8384{path}'")
+    rc, out, err = ssh(c, hub, cmd, stdin=None if body is None else json.dumps(body))
+    if rc != 0:
+        raise RuntimeError(f"{hub} API {method} {path}: {err.strip() or rc}")
+    return json.loads(out) if out.strip() else None
+
+
+# Options for every device: only the Tailscale address, nothing that finds or reaches devices through the internet.
+def quiet_options(addr):
+    return {"listenAddresses": [f"tcp://{addr}:22000"], "globalAnnounceEnabled": False,
+            "localAnnounceEnabled": False, "relaysEnabled": False, "natEnabled": False, "urAccepted": -1,
+            "autoUpgradeIntervalH": 0, "crashReportingEnabled": False, "startBrowser": False}
+
+
+def harden_xml(path, addr):
+    """The same options written into a config.xml before Syncthing first starts, so it never announces itself."""
+    tree = ET.parse(path)
+    opts = tree.getroot().find("options")
+    for la in opts.findall("listenAddress"):
+        opts.remove(la)
+    el = ET.SubElement(opts, "listenAddress")
+    el.text = f"tcp://{addr}:22000"
+    for k, v in quiet_options(addr).items():
+        if k == "listenAddresses":
+            continue
+        e = opts.find(k)
+        if e is None:
+            e = ET.SubElement(opts, k)
+        e.text = str(v).lower() if isinstance(v, bool) else str(v)
+    tree.write(path)
+
+
+# ---------------------------------------------------------------- folders and ignores
+
+def folder_list(c):
+    """Every Syncthing folder insync keeps: the shared insync folder and the work folders."""
+    fl = [{"id": INSYNC_FOLDER, "label": "insync", "abs": CONF_DIR, "ignore": [], "raw": ["*.tmp"], "work": False}]
+    for f in c["folders"]:
+        fl.append({**f, "abs": os.path.join(HOME, f["path"]), "work": True})
+    return fl
+
+
+def esc(rel):
+    """A path as a literal Syncthing ignore pattern."""
+    return re.sub(r"([\\*?\[\]{}])", r"\\\1", rel)
+
+
+def find_repos(root, skip):
+    """Folders below <root> that are git repos or worktrees (a .git folder or file), not descending into them."""
+    out = []
+    for d, dirs, files in os.walk(root):
+        rel = os.path.relpath(d, root)
+        if rel != "." and (".git" in dirs or ".git" in files):
+            out.append(rel)
+            dirs[:] = []
+            continue
+        dirs[:] = sorted(x for x in dirs if x not in (".stversions", ".stfolder")
+                         and os.path.join(rel, x).lstrip("./") not in skip
+                         and not os.path.islink(os.path.join(d, x)))
+    return out
+
+
+def ignore_patterns(f):
+    """Patterns for one folder: what the config leaves out, junk, and every git repo inside it."""
+    skip = {p.strip("/") for p in f.get("ignore", [])}
+    pats = [f"/{esc(p)}" for p in sorted(skip)] + list(f.get("raw", []))
+    if f["work"]:
+        pats += JUNK + [f"/{esc(r)}" for r in find_repos(f["abs"], skip)]
+    return pats
+
+
+def write_ignores(f):
+    """Writes the folder's .stignore when it changed. True when it was written."""
+    os.makedirs(f["abs"], exist_ok=True)
+    text = ("// Written by insync every 5 minutes: leave-outs come from ~/.config/insync/config.json,\n"
+            "// git repos are found by themselves (git carries them, not Syncthing).\n"
+            + "\n".join(ignore_patterns(f)) + "\n")
+    p = os.path.join(f["abs"], ".stignore")
+    try:
+        if open(p).read() == text:
+            return False
+    except OSError:
+        pass
+    with open(p + ".tmp", "w") as fh:
+        fh.write(text)
+    os.replace(p + ".tmp", p)
+    return True
+
+
+class Matcher:
+    """The subset of Syncthing patterns insync writes: anchored literal paths and (?d)<name> anywhere."""
+
+    def __init__(self, pats):
+        self.paths, self.names = set(), set()
+        for p in pats:
+            if p.startswith("(?d)"):
+                self.names.add(p[4:])
+            elif p.startswith("/"):
+                self.paths.add(re.sub(r"\\(.)", r"\1", p[1:]))
+
+    def ignored(self, rel):
+        parts = rel.split("/")
+        if any(x in self.names for x in parts):
+            return True
+        return any("/".join(parts[:i]) in self.paths for i in range(1, len(parts) + 1))
+
+
+SYNC_INTERNAL = re.compile(r"(^|/)(\.stfolder|\.stignore|\.stversions)(/|$)|(^|/)\.syncthing\..*\.tmp$|(^|/)~syncthing~")
+
+
+def scan_files(root, matcher):
+    """{relative path: [size, mtime seconds]} for the files Syncthing carries in <root>."""
+    out = {}
+    for d, dirs, files in os.walk(root):
+        rel_d = os.path.relpath(d, root)
+        rel_d = "" if rel_d == "." else rel_d + "/"
+        dirs[:] = [x for x in dirs if not matcher.ignored(rel_d + x) and not SYNC_INTERNAL.search(rel_d + x)]
+        for n in files:
+            rel = rel_d + n
+            if matcher.ignored(rel) or SYNC_INTERNAL.search(rel):
+                continue
+            try:
+                st = os.lstat(os.path.join(d, n))
+            except OSError:
+                continue
+            out[rel] = [st.st_size, int(st.st_mtime)]
+    return out
+
+
+# ---------------------------------------------------------------- vault (LiveSync, compared by content)
+
+def vault_files(c):
+    root = os.path.join(HOME, c.get("vault", "Notes"))
+    skip_dirs = {".git", ".obsidian", ".trash", ".stversions"}
+    cache_p = os.path.join(CACHE, "vault-hash.json")
+    cache = read_json(cache_p, {}) or {}
+    out, new_cache = {}, {}
+    for d, dirs, files in os.walk(root):
+        # LiveSync leaves hidden files and folders out by default, so the compare does too.
+        dirs[:] = [x for x in dirs if x not in skip_dirs and not x.startswith(".")
+                   and not os.path.islink(os.path.join(d, x))]
+        for n in files:
+            p = os.path.join(d, n)
+            if n.startswith(".") or os.path.islink(p):
+                continue
+            rel = os.path.relpath(p, root)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            key = f"{st.st_size}:{st.st_mtime_ns}"
+            hit = cache.get(rel)
+            if hit and hit[0] == key:
+                h = hit[1]
+            else:
+                hh = hashlib.sha1()
+                try:
+                    with open(p, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            hh.update(chunk)
+                except OSError:
+                    continue
+                h = hh.hexdigest()[:16]
+            new_cache[rel] = [key, h]
+            out[rel] = [h, int(st.st_mtime)]
+    write_json(cache_p, new_cache)
+    return out
+
+
+# ---------------------------------------------------------------- manifest and compare
+
+def packages():
+    try:
+        p = subprocess.run(["pacman", "-Qqe"], capture_output=True, text=True, timeout=30)
+        return sorted(p.stdout.split()) if p.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def build_manifest(c):
+    m = {"v": 1, "host": ME, "folders": {}, "vault": vault_files(c), "packages": packages()}
+    for f in folder_list(c):
+        if not f["work"] or not os.path.isdir(f["abs"]):
+            continue
+        pats = ignore_patterns(f)
+        m["folders"][f["id"]] = {"ignore": pats, "files": scan_files(f["abs"], Matcher(pats))}
+    return m
+
+
+def publish(c, m):
+    """Writes state/<me>.json when its content changed, and state/<me>.seen.json (the time it was last checked)
+    every tick. Returns the time the content was last written."""
+    p = os.path.join(SHARED_STATE, f"{ME}.json")
+    old = read_json(p)
+    now = int(time.time())
+    if not old or {k: v for k, v in old.items() if k != "at"} != m:
+        write_json(p, {**m, "at": now})
+        changed_at = now
+    else:
+        changed_at = old.get("at", now)
+    write_json(os.path.join(SHARED_STATE, f"{ME}.seen.json"), {"at": now})
+    return changed_at
+
+
+def peer_manifest(h):
+    m = read_json(os.path.join(SHARED_STATE, f"{h}.json"))
+    if not isinstance(m, dict):
+        return None, None
+    seen = read_json(os.path.join(SHARED_STATE, f"{h}.seen.json"), {}) or {}
+    asof = max(m.get("at") or 0, seen.get("at") or 0)
+    return m, asof
+
+
+def compare_files(mine, theirs, asof, my_ignore, their_ignore):
+    """Files the other side had at <asof> that this side lacks or holds older, and files only here that are
+    older than <asof> (the other side lacks them or deleted them). Ignored on either side: left out."""
+    mine_ig, their_ig = Matcher(my_ignore), Matcher(their_ignore)
+    behind, extra = [], []
+    for rel, (size, mt) in theirs.items():
+        if mine_ig.ignored(rel):
+            continue
+        cur = mine.get(rel)
+        if cur == [size, mt] or cur == (size, mt):
+            continue
+        if cur and cur[1] > asof:          # changed here after the other side's check: this side is newer
+            continue
+        if cur and cur[1] > mt:            # newer here than there: the other side is behind, not this one
+            continue
+        behind.append(rel)
+    for rel, (size, mt) in mine.items():
+        if rel in theirs or their_ig.ignored(rel) or mt > asof:
+            continue
+        extra.append(rel)
+    return sorted(behind), sorted(extra)
+
+
+def compare_vault(mine, theirs, asof):
+    behind, extra = [], []
+    for rel, (h, _mt) in theirs.items():
+        cur = mine.get(rel)
+        if cur and cur[0] == h:
+            continue
+        if cur and cur[1] > asof:
+            continue
+        behind.append(rel)
+    for rel, (h, mt) in mine.items():
+        if rel not in theirs and mt <= asof:
+            extra.append(rel)
+    return sorted(behind), sorted(extra)
+
+
+def syncthing_state(c):
+    """Folder needs and connections from the local Syncthing; None when it isn't running."""
+    if not st_up():
+        return None
+    out = {"folders": {}, "connected": {}}
+    try:
+        cfg_dev = {d["deviceID"]: d.get("name", "") for d in rest("GET", "/rest/config/devices")}
+        conns = rest("GET", "/rest/system/connections").get("connections", {})
+        ids = {v.get("id"): h for h, v in c["hosts"].items() if v.get("id")}
+        for did, cinfo in conns.items():
+            h = ids.get(did) or cfg_dev.get(did)
+            if h:
+                out["connected"][h] = bool(cinfo.get("connected"))
+        for f in folder_list(c):
+            try:
+                s = rest("GET", f"/rest/db/status?folder={f['id']}")
+            except urllib.error.HTTPError:
+                out["folders"][f["id"]] = {"state": "missing"}
+                continue
+            out["folders"][f["id"]] = {"state": s.get("state"), "needBytes": s.get("needBytes", 0),
+                                       "needFiles": s.get("needFiles", 0), "error": s.get("error", "")}
+    except Exception as e:
+        out["error"] = str(e)[:200]
+    return out
+
+
+def when(ts):
+    t = time.localtime(ts)
+    if time.strftime("%Y-%m-%d", t) == time.strftime("%Y-%m-%d"):
+        return time.strftime("%H:%M", t)
+    return time.strftime("%d.%m. %H:%M", t)
+
+
+def short_list(paths, n=3):
+    s = ", ".join(paths[:n])
+    return s + (f" and {len(paths) - n} more" if len(paths) > n else "")
+
+
+def evaluate(c, mine=None):
+    """The compare against every other machine. Returns a dict with ok, line and the details."""
+    mine = mine or read_json(os.path.join(SHARED_STATE, f"{ME}.json")) or build_manifest(c)
+    st = syncthing_state(c)
+    res = {"ok": True, "peers": {}, "notes": [], "problems": []}
+    if st is None:
+        res["ok"] = False
+        res["problems"].append("Syncthing isn't running here (systemctl --user start syncthing)")
+    else:
+        hub = c.get("hub")
+        if hub and not st["connected"].get(hub):
+            res["notes"].append(f"{hub} unreachable: files only travel directly while both machines are on")
+        for fid, s in st["folders"].items():
+            if s.get("state") == "missing":
+                res["ok"] = False
+                res["problems"].append(f"folder {fid} isn't set up here (insync setup)")
+            elif s.get("error"):
+                res["ok"] = False
+                res["problems"].append(f"folder {fid}: {s['error'][:120]}")
+            elif s.get("needFiles"):
+                res["ok"] = False
+                res["problems"].append(f"{fid} still receiving {s['needFiles']} files ({s['needBytes'] // 1048576} MB)")
+    for h in others(c):
+        theirs, asof = peer_manifest(h)
+        lab = label(c, h)
+        if not theirs:
+            res["ok"] = False
+            res["problems"].append(f"no state from the {lab} yet (insync setup there)")
+            continue
+        p = {"asof": asof, "folders": {}, "vault": {}, "packages": []}
+        for fid, tf in theirs.get("folders", {}).items():
+            mf = mine.get("folders", {}).get(fid)
+            if mf is None:
+                continue
+            b, e = compare_files(mf["files"], tf["files"], asof, mf["ignore"], tf["ignore"])
+            p["folders"][fid] = {"behind": b, "extra": e}
+            if b:
+                res["ok"] = False
+                res["problems"].append(f"{fid}: {len(b)} files from the {lab} missing or older here ({short_list(b)})")
+        if theirs.get("vault") and mine.get("vault"):
+            b, e = compare_vault(mine["vault"], theirs["vault"], asof)
+            p["vault"] = {"behind": b, "extra": e}
+            if b:
+                res["ok"] = False
+                res["problems"].append(f"vault: {len(b)} notes differ from the {lab}'s ({short_list(b)})")
+        skip = set(c.get("packages_skip", []))
+        p["packages"] = sorted(set(theirs.get("packages", [])) - set(mine.get("packages", [])) - skip)
+        if p["packages"]:
+            res["notes"].append(f"{len(p['packages'])} packages of the {lab} not installed here (insync packages)")
+        res["peers"][h] = p
+    names = " and ".join(f"the {label(c, h)} as of {when(res['peers'][h]['asof'])}" for h in res["peers"])
+    if res["ok"]:
+        line = f"In step with {names}" if names else "In step"
+    else:
+        line = ("Not in step" + (f" with {names}" if names else "") + ": " + "; ".join(res["problems"]))
+    if res["notes"]:
+        line += " (" + "; ".join(res["notes"]) + ")"
+    if res["peers"] and any(time.time() - p["asof"] > 600 for p in res["peers"].values()):
+        line += ". Work from its last minutes before it went off may be missing"
+    res["line"] = line
+    return res
+
+
+# ---------------------------------------------------------------- setup
+
+def device_id_local():
+    try:
+        return rest("GET", "/rest/system/status")["myID"]
+    except Exception:
+        p = subprocess.run(["syncthing", "device-id", "--home", ST_HOME], capture_output=True, text=True)
+        return p.stdout.strip() or None
+
+
+def device_id_remote(c, h):
+    if h == c.get("hub"):
+        cmd = "docker exec syncthing syncthing device-id --home /var/syncthing/config"
+    else:
+        cmd = "syncthing device-id --home ~/.local/state/syncthing"
+    rc, out, _ = ssh(c, h, cmd)
+    out = out.strip()
+    return out if rc == 0 and re.fullmatch(r"[A-Z0-9-]{50,70}", out) else None
+
+
+def ensure_device(c, h, api, auto_accept=False):
+    did = c["hosts"][h]["id"]
+    want = {"deviceID": did, "name": h, "addresses": [f"tcp://{c['hosts'][h]['addr']}:22000"],
+            "autoAcceptFolders": auto_accept}
+    have = {d["deviceID"]: d for d in api("GET", "/rest/config/devices")}
+    if did not in have:
+        api("POST", "/rest/config/devices", want)
+        return "added"
+    d = have[did]
+    if any(d.get(k) != v for k, v in want.items()):
+        api("PATCH", f"/rest/config/devices/{did}", want)
+        return "updated"
+    return "ok"
+
+
+def ensure_folder(c, f, devs):
+    versioning = ({"type": "trashcan", "params": {"cleanoutDays": str(VERSIONS_DAYS)}} if f["work"]
+                  else {"type": "", "params": {}})
+    want = {"id": f["id"], "label": f.get("label", f["id"]), "path": f["abs"], "type": "sendreceive",
+            "devices": [{"deviceID": d} for d in devs], "fsWatcherEnabled": True, "rescanIntervalS": 3600,
+            "versioning": versioning, "maxConflicts": 10}
+    have = {x["id"]: x for x in rest("GET", "/rest/config/folders")}
+    if f["id"] not in have:
+        rest("POST", "/rest/config/folders", want)
+        return "added"
+    cur = have[f["id"]]
+    cur_devs = {d["deviceID"] for d in cur.get("devices", [])}
+    patch = {}
+    if not set(devs) <= cur_devs:
+        patch["devices"] = [{"deviceID": d} for d in sorted(cur_devs | set(devs))]
+    if cur.get("path") != f["abs"]:
+        die(f"folder {f['id']} points at {cur.get('path')}, the config says {f['abs']}; fix one by hand")
+    if (cur.get("versioning") or {}).get("type") != versioning["type"]:
+        patch["versioning"] = versioning
+    if patch:
+        rest("PATCH", f"/rest/config/folders/{f['id']}", patch)
+        return "updated"
+    return "ok"
+
+
+def cmd_setup(args):
+    if args[:1] == ["--join"]:
+        if len(args) < 2 or not re.fullmatch(r"[A-Za-z0-9.-]+", args[1]):
+            die("insync setup --join <host>")
+        if not os.path.exists(CONF):
+            env = dict(os.environ)
+            agent = f"/run/user/{os.getuid()}/ssh-agent.socket"
+            if not env.get("SSH_AUTH_SOCK") and os.path.exists(agent):
+                env["SSH_AUTH_SOCK"] = agent
+            p = subprocess.run(["ssh", "-o", "BatchMode=yes", args[1], "cat ~/.config/insync/config.json"],
+                               capture_output=True, text=True, timeout=60, env=env)
+            if p.returncode != 0:
+                die(f"could not read the config on {args[1]}: {p.stderr.strip()}")
+            json.loads(p.stdout)
+            os.makedirs(CONF_DIR, exist_ok=True)
+            with open(CONF, "w") as fh:
+                fh.write(p.stdout)
+            print(f"config copied from {args[1]}")
+    c = load_conf()
+    if ME not in c["hosts"]:
+        die(f"this machine ({ME}) isn't in {CONF} hosts")
+    addr = c["hosts"][ME]["addr"]
+    # 1. Syncthing here: a config written and quieted before its first start, then the user service.
+    if not os.path.exists(st_conf_xml()):
+        subprocess.run(["syncthing", "generate", "--home", ST_HOME], check=True, capture_output=True)
+        harden_xml(st_conf_xml(), addr)
+        print("Syncthing config made (no discovery, relays or NAT; listens on the Tailscale address only)")
+    subprocess.run(["systemctl", "--user", "enable", "--now", "syncthing.service"], check=True, capture_output=True)
+    for _ in range(60):
+        if st_up():
+            break
+        time.sleep(1)
+    else:
+        die("Syncthing did not answer on its API within 60 s (journalctl --user -u syncthing)")
+    rest("PATCH", "/rest/config/options", quiet_options(addr))
+    # 2. Device IDs: this one, the others (read-only ssh), cached in the shared config.
+    changed = False
+    my_id = device_id_local()
+    if c["hosts"][ME].get("id") != my_id:
+        c["hosts"][ME]["id"] = my_id
+        changed = True
+    for h in c["hosts"]:
+        if h == ME:
+            continue
+        did = device_id_remote(c, h)
+        if did and c["hosts"][h].get("id") != did:
+            c["hosts"][h]["id"] = did
+            changed = True
+        if not c["hosts"][h].get("id"):
+            print(f"{h}: no device ID yet (Syncthing not set up there, or not reachable); run setup again later")
+    if changed:
+        save_conf(c)
+    # 3. Devices here.
+    for h in c["hosts"]:
+        if h != ME and c["hosts"][h].get("id"):
+            print(f"device {h}: {ensure_device(c, h, rest)}")
+    # 4. Folders: .stignore first, so the first scan already leaves out what it should.
+    devs = [c["hosts"][h]["id"] for h in c["hosts"] if h != ME and c["hosts"][h].get("id")]
+    for f in folder_list(c):
+        write_ignores(f)
+        print(f"folder {f['id']} ({f['abs']}): {ensure_folder(c, f, devs)}")
+    # 5. The hub knows the machines and accepts their folders by itself.
+    hub = c.get("hub")
+    if hub and c["hosts"].get(hub, {}).get("id"):
+        hub_api = lambda m, p, b=None: hub_rest(c, m, p, b)
+        try:
+            for h in machines(c):
+                if c["hosts"][h].get("id"):
+                    print(f"{hub}: device {h}: {ensure_device(c, h, hub_api, auto_accept=True)}")
+        except Exception as e:
+            print(f"{hub}: could not update its devices: {e}")
+    print("setup done; `insync status` in a few minutes")
+
+
+# ---------------------------------------------------------------- tick, status
+
+def inbox(text, wake=False):
+    args = [os.path.join(HOME, ".local/bin/inbox"), "add"] + (["--wake"] if wake else []) + ["info", "insync", text]
+    subprocess.run(args, capture_output=True, timeout=30)
+
+
+def settle(c, limit):
+    """On arrival: wait up to <limit> s while Syncthing still receives (or has not connected to anyone yet)."""
+    end = time.time() + limit
+    while time.time() < end:
+        st = syncthing_state(c)
+        if st is None:
+            return
+        busy = any(s.get("needFiles") or s.get("state") in ("syncing", "scanning", "sync-preparing")
+                   for s in st["folders"].values())
+        if not busy and any(st["connected"].values()):
+            return
+        time.sleep(10)
+
+
+def cmd_tick(args):
+    c = load_conf()
+    os.makedirs(LOCAL, exist_ok=True)
+    sp = os.path.join(LOCAL, "status.json")
+    prev = read_json(sp, {}) or {}
+    now = time.time()
+    arrival = now - prev.get("tick", 0) > ARRIVAL_GAP or "--arrival" in args
+    for f in folder_list(c):
+        if os.path.isdir(f["abs"]) or f["work"]:
+            write_ignores(f)
+    if arrival:
+        settle(c, SETTLE)
+    m = build_manifest(c)
+    publish(c, m)
+    res = evaluate(c, m)
+    # The kind of problem, without its numbers: "still receiving 12 files" and "... 3 files" are the same.
+    key = "ok" if res["ok"] else "|".join(sorted(re.sub(r"\d+", "N", p) for p in res["problems"]))
+    told = prev.get("told_key")
+    # Besides the arrival line: a problem once it showed in two ticks in a row (a sync in progress passes),
+    # and being back in step after a problem was told.
+    tell = arrival or (key != told and (key == "ok" and told not in (None, "ok")
+                                        or key != "ok" and prev.get("key") == key))
+    if tell:
+        inbox(("Arrived: " if arrival else "") + res["line"], wake=not res["ok"] and not arrival)
+    write_json(sp, {"tick": now, "line": res["line"], "ok": res["ok"], "key": key,
+                    "told_key": key if tell else told, "told_at": now if tell else prev.get("told_at", 0)})
+    print(res["line"])
+
+
+def cmd_status(args):
+    c = load_conf()
+    res = evaluate(c)
+    if "--json" in args:
+        print(json.dumps(res, indent=1))
+    else:
+        print(res["line"])
+    sys.exit(0 if res["ok"] else 1)
+
+
+def cmd_folders(args):
+    c = load_conf()
+    st = syncthing_state(c) or {"folders": {}, "connected": {}}
+    for f in folder_list(c):
+        s = st["folders"].get(f["id"], {})
+        print(f"{f['id']:16} {s.get('state', '?'):10} need {s.get('needFiles', 0)} files  {f['abs']}")
+    print("connected: " + ", ".join(f"{h} {'yes' if v else 'no'}" for h, v in st["connected"].items()))
+
+
+def cmd_packages(args):
+    c = load_conf()
+    res = evaluate(c)
+    for h, p in res["peers"].items():
+        if p["packages"]:
+            print(f"# {len(p['packages'])} packages of the {label(c, h)} missing here (skip list: packages_skip in {CONF})")
+            print("yay -S --needed " + " ".join(p["packages"]))
+        else:
+            print(f"# every package of the {label(c, h)} is here")
+
+
+def cmd_vault(args):
+    c = load_conf()
+    mine = {"vault": vault_files(c)}
+    bad = False
+    for h in others(c):
+        theirs, asof = peer_manifest(h)
+        if not theirs or not theirs.get("vault"):
+            continue
+        b, _ = compare_vault(mine["vault"], theirs["vault"], asof)
+        if b:
+            bad = True
+            print(f"vault: {len(b)} notes differ from the {label(c, h)}'s as of {when(asof)} ({short_list(b)})")
+    sys.exit(1 if bad else 0)
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    cmds = {"setup": cmd_setup, "status": cmd_status, "tick": cmd_tick, "folders": cmd_folders,
+            "packages": cmd_packages, "vault": cmd_vault,
+            "manifest": lambda _: print(json.dumps(build_manifest(load_conf()), indent=1))}
+    if a[0] not in cmds:
+        die(f"unknown command {a[0]} (insync --help)", 2)
+    cmds[a[0]](a[1:])
+
+
+if __name__ == "__main__":
+    main()
