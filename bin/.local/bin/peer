@@ -189,13 +189,14 @@ copy() {                          # rsync <from>... <to>, with -e for the hub or
     "${a[@]}" "$@" < /dev/null
 }
 
-# A message left on the hub for <to>: <to> <id> <from>, the text on stdin.
+# A message left on the hub for <to>: <to> <id> <from>, the text on stdin. Only for a machine that collects from
+# there (its collect leaves .collects in its box): a typo or a machine with an older peer would never see it.
 hub_drop_text() {
     local to=$1 id=$2 from=$3 p
     box_ok "$to" && id_ok "$id" && name_ok "$from" || return 1
     hub_info || return 1
     p="$HUB_DIR/$to/.part-$id"
-    hub_run "umask 077; mkdir -p '$p' && cat > '$p/text' && echo msg > '$p/kind' && echo '$from' > '$p/from' && mv '$p' '$HUB_DIR/$to/$id'"
+    hub_run "[ -e '$HUB_DIR/$to/.collects' ] || exit 9; umask 077; mkdir -p '$p' && cat > '$p/text' && echo msg > '$p/kind' && echo '$from' > '$p/from' && mv '$p' '$HUB_DIR/$to/$id'"
 }
 
 # A message for this machine, the text on stdin: into the inbox, and a long one whole into a file.
@@ -278,7 +279,7 @@ collect_hub() {
     [ -n "$HUB" ] && RSH=$(hub_rsh)
     for box in $(my_names); do
         box_ok "$box" || continue
-        ids=$(hub_run "ls -1 '$HUB_DIR/$box' 2>/dev/null; find '$HUB_DIR/$box' -maxdepth 1 -name '.part-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null; true" < /dev/null) || return 1
+        ids=$(hub_run "umask 077; mkdir -p '$HUB_DIR/$box' && touch '$HUB_DIR/$box/.collects'; ls -1 '$HUB_DIR/$box' 2>/dev/null; find '$HUB_DIR/$box' -maxdepth 1 -name '.part-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null; true" < /dev/null) || return 1
         for id in $ids; do
             id_ok "$id" && [ ! -e "$INCOMING/.bad-$id" ] || continue
             if ! seen "$id"; then
@@ -383,8 +384,9 @@ case $cmd in
             fi
             mkdir -p "$OUTBOX/$host"
             printf '%s' "$text" > "$OUTBOX/$host/$id.tmp" && mv "$OUTBOX/$host/$id.tmp" "$OUTBOX/$host/$id"
-            echo "peer: not delivered, and the hub is out of reach too; kept in the outbox here. $host collects it" \
-                 "when it reaches this machine, or the next peer collect here moves it to the hub" >&2
+            echo "peer: not delivered and not left on the hub (out of reach, or $host doesn't collect from there:" \
+                 "a typo, or its peer is older); kept in the outbox here. $host collects it when it reaches this" \
+                 "machine, or the next peer collect here moves it to the hub once $host collects there" >&2
             exit 75
         fi
         [ "$rc" = 0 ] || exit "$rc"
@@ -431,6 +433,11 @@ case $cmd in
         if ! hub_info; then echo "peer: $host not reached and no hub set up; nothing sent" >&2; exit 75; fi
         RSH=; [ -n "$HUB" ] && RSH=$(hub_rsh)
         p="$HUB_DIR/$host/.part-$id"
+        rc=0; hub_run "[ -e '$HUB_DIR/$host/.collects' ]" < /dev/null || rc=$?
+        if [ "$rc" = 1 ]; then
+            echo "peer: $host not reached, and it doesn't collect from the hub (a typo, or its peer is older: pull dotfiles there); nothing sent" >&2
+            exit 75
+        fi
         avail=$(hub_run "umask 077; mkdir -p '$p/files' && df -B1 --output=avail '$HUB_DIR' | tail -1" < /dev/null) || {
             echo "peer: neither $host nor the hub reached; nothing sent" >&2; exit 75; }
         if ! [[ $avail =~ ^[0-9]+$ ]] || (( avail < size + KEEP_FREE )); then

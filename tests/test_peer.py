@@ -234,6 +234,9 @@ class PeerHubTest(unittest.TestCase):
                             PEER_NAME="a-host" if h == self.a else "b-host", PEER_HUB_DIR=self.hub, REMOTE=self.b,
                             PEER_KEEP_FREE="1048576")
                     for h in (self.a, self.b)}
+        if self._testMethodName != "test_the_hub_takes_mail_only_for_a_machine_that_collects_there":
+            for h in (self.a, self.b):
+                self.peer(h, "collect", "--all")
 
     def tearDown(self):
         shutil.rmtree(self.dir)
@@ -251,7 +254,7 @@ class PeerHubTest(unittest.TestCase):
 
     def waiting(self, box):
         d = os.path.join(self.hub, box)
-        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+        return sorted(n for n in os.listdir(d) if not n.startswith(".")) if os.path.isdir(d) else []
 
     def make(self, rel, text):
         p = os.path.join(self.a, "Downloads", rel)
@@ -259,6 +262,21 @@ class PeerHubTest(unittest.TestCase):
         with open(p, "w") as f:
             f.write(text)
         return p
+
+    def test_the_hub_takes_mail_only_for_a_machine_that_collects_there(self):
+        r = self.peer(self.a, "send", "b-host", "too early", mode="down")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("doesn't collect from there", r.stderr)
+        self.assertEqual(self.waiting("b-host"), [])
+        self.make("f.txt", "x\n")
+        r = self.peer(self.a, "put", "b-host", os.path.join(self.a, "Downloads", "f.txt"), mode="down")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn("doesn't collect from the hub", r.stderr)
+        self.assertEqual(self.waiting("b-host"), [])
+        self.peer(self.b, "collect", "--all")                              # b-host collects there from now on
+        self.peer(self.a, "collect", "--all", mode="down")                 # the kept message moves to the hub
+        self.peer(self.b, "collect", "--all")
+        self.assertEqual(self.inbox(self.b), ["too early"])
 
     def test_a_message_waits_on_the_hub_and_is_taken_once(self):
         r = self.peer(self.a, "send", "b-host", "hello there", mode="down")
