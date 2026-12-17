@@ -253,5 +253,170 @@ class ReposTest(unittest.TestCase):
         self.assertIn("Projects/new", buf.getvalue())
 
 
+class PrivateTest(unittest.TestCase):
+    """The private configs: only the listed files, through their own repo, written mode 600, never over a change."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        os.environ.update(GITENV, INSYNC_GIT_LOCAL="1")
+        self.conf = {"hub": "hub", "hosts": {"lap": {"label": "laptop"}, "pc": {"label": "PC"}, "hub": {}},
+                     "folders": [],
+                     "repos": {"hosts": ["lap", "pc"], "roots": [], "hub_root": os.path.join(self.root, "hub"),
+                               "private": [".config/mail/accounts.conf", ".config/tool/list"]}}
+        self.lap = load(self.root, "lap")
+        self.pc = load(self.root, "pc")
+        self.lap.save_conf(self.conf)
+        for a, b in ((self.lap, self.pc), (self.pc, self.lap)):
+            a.peer_manifest = (lambda other: lambda h: ({"private": other.private_head()}, 0))(b)
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def put(self, who, rel, text):
+        p = os.path.join(self.root, who, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+
+    def get(self, who, rel):
+        with open(os.path.join(self.root, who, rel)) as f:
+            return f.read()
+
+    def sync(self, who):
+        return (self.lap if who == "lap" else self.pc).sync_repos(self.conf)
+
+    def test_a_change_travels_and_lands_private(self):
+        self.put("lap", ".config/mail/accounts.conf", "source = imaps://me@host\n")
+        self.put("lap", ".config/other", "not listed")
+        self.sync("lap")
+        res = self.sync("pc")
+        self.assertEqual(self.get("pc", ".config/mail/accounts.conf"), "source = imaps://me@host\n")
+        self.assertEqual(os.stat(os.path.join(self.root, "pc", ".config/mail/accounts.conf")).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "pc", ".config/other")))
+        self.assertTrue(any("taken from the other machine" in n for n in res["notes"]), res)
+        self.put("pc", ".config/mail/accounts.conf", "source = imaps://me@host2\n")
+        self.sync("pc")
+        self.sync("lap")
+        self.assertEqual(self.get("lap", ".config/mail/accounts.conf"), "source = imaps://me@host2\n")
+
+    def test_different_files_changed_on_both_machines_merge(self):
+        self.put("lap", ".config/mail/accounts.conf", "a\n")
+        self.sync("lap")
+        self.sync("pc")
+        self.put("lap", ".config/mail/accounts.conf", "a2\n")
+        self.put("pc", ".config/tool/list", "b\n")
+        self.sync("lap")
+        self.sync("pc")
+        self.sync("lap")
+        for who in ("lap", "pc"):
+            self.assertEqual(self.get(who, ".config/mail/accounts.conf"), "a2\n")
+            self.assertEqual(self.get(who, ".config/tool/list"), "b\n")
+
+    def test_the_same_file_changed_on_both_is_told_and_untouched(self):
+        self.put("lap", ".config/tool/list", "one\n")
+        self.sync("lap")
+        self.sync("pc")
+        self.put("lap", ".config/tool/list", "lap\n")
+        self.put("pc", ".config/tool/list", "pc\n")
+        self.sync("lap")
+        res = self.sync("pc")
+        self.assertEqual(self.get("pc", ".config/tool/list"), "pc\n")
+        self.assertTrue(any("changed on both machines" in n for n in res["notes"]), res)
+
+    def test_a_file_with_a_password_in_it_stays_here(self):
+        self.put("lap", ".config/mail/accounts.conf", "source = imaps://me:hunter2@host\n")
+        res = self.sync("lap")
+        self.assertTrue(any("holds a password itself" in p for p in res["problems"]), res)
+        self.sync("pc")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "pc", ".config/mail/accounts.conf")))
+
+    def test_works_from_a_folder_inside_home(self):
+        # The timer and hand runs start anywhere; inside ~, git reads paths from the current folder.
+        sub = os.path.join(self.root, "lap", "Projects", "x")
+        os.makedirs(sub)
+        self.put("lap", ".config/tool/list", "x\n")
+        old = os.getcwd()
+        os.chdir(sub)
+        try:
+            res = self.sync("lap")
+        finally:
+            os.chdir(old)
+        self.assertEqual(res["problems"], [])
+        self.assertTrue(self.lap.private_head())
+
+    def test_a_deletion_deletes_nothing_elsewhere(self):
+        self.put("lap", ".config/tool/list", "x\n")
+        self.sync("lap")
+        self.sync("pc")
+        os.remove(os.path.join(self.root, "lap", ".config/tool/list"))
+        self.sync("lap")
+        self.sync("pc")
+        self.assertEqual(self.get("pc", ".config/tool/list"), "x\n")
+
+
+class MailKeysTest(unittest.TestCase):
+    """insync mailkeys with stand-ins for rbw and secret-tool: values only through pipes, only changes stored."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.bin = os.path.join(self.root, "bin")
+        os.makedirs(self.bin)
+        self.store = os.path.join(self.root, "keyring")
+        os.makedirs(self.store)
+        with open(os.path.join(self.bin, "rbw"), "w") as f:
+            f.write('#!/bin/sh\n[ "$1" = unlocked ] && exit "${RBW_LOCKED:-0}"\n'
+                    '[ "$1" = get ] && [ -f "$VAULT/$2" ] && { cat "$VAULT/$2"; echo; exit 0; }\nexit 1\n')
+        with open(os.path.join(self.bin, "secret-tool"), "w") as f:
+            f.write('#!/bin/sh\nset -- "$@"\ncase $1 in\n'
+                    'lookup) [ -f "$KEYRING/$5" ] && cat "$KEYRING/$5";;\n'
+                    'store) cat > "$KEYRING/$6"; echo x >> "$KEYRING/stores";;\nesac\n')
+        for n in ("rbw", "secret-tool"):
+            os.chmod(os.path.join(self.bin, n), 0o755)
+        self.vault = os.path.join(self.root, "vault")
+        os.makedirs(self.vault)
+        with open(os.path.join(self.vault, "Mail item"), "w") as f:
+            f.write("abcd efgh")
+        os.environ.update(PATH=self.bin + os.pathsep + os.environ["PATH"], VAULT=self.vault, KEYRING=self.store,
+                          RBW_LOCKED="0")
+        self.m = load(self.root, "lap")
+        self.m.save_conf({"hub": "hub", "hosts": {"lap": {}, "hub": {}}, "folders": [],
+                          "mail_keys": [{"account": "work", "rbw": "Mail item", "strip": " "}]})
+
+    def tearDown(self):
+        os.environ["PATH"] = os.environ["PATH"].split(os.pathsep, 1)[1]
+        shutil.rmtree(self.root)
+
+    def run_keys(self):
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.m.cmd_mailkeys([])
+        return buf.getvalue()
+
+    def test_fills_the_keyring_once_and_prints_no_value(self):
+        out = self.run_keys()
+        self.assertEqual(out, "work: keyring updated\n")
+        with open(os.path.join(self.store, "work")) as f:
+            self.assertEqual(f.read(), "abcdefgh")
+        self.assertEqual(self.run_keys(), "work: keyring already current\n")
+        with open(os.path.join(self.store, "stores")) as f:
+            self.assertEqual(len(f.readlines()), 1)
+        st = self.m.mailkey_state()["work"]
+        self.assertIn("changed", st)
+        self.assertNotIn("abcd", json_dump(st))
+
+    def test_a_locked_rbw_stops_before_anything(self):
+        os.environ["RBW_LOCKED"] = "1"
+        with self.assertRaises(SystemExit):
+            self.run_keys()
+        self.assertFalse(os.path.exists(os.path.join(self.store, "work")))
+
+
+def json_dump(x):
+    import json
+    return json.dumps(x)
+
+
 if __name__ == "__main__":
     unittest.main()
