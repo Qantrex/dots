@@ -987,7 +987,7 @@ def worktree(repo):
         except OSError:
             continue
         if n > SNAP_FILE_MAX:
-            return None, f"an untracked file is over {SNAP_FILE_MAX >> 20} MB"
+            return None, f"an untracked file is over {SNAP_FILE_MAX >> 20} MB ({p})"
         total += n
     if total > SNAP_UNTRACKED_MAX:
         return None, f"untracked files over {SNAP_UNTRACKED_MAX >> 20} MB in all"
@@ -1019,22 +1019,22 @@ def snap_check(repo, head_tree, tree):
     new = [(blob, path) for st, blob, path in ch if st[0] in "AMT"]
     for st, _, path in ch:
         if st[0] == "A" and secret_name(repo, path):
-            return "a new file's name looks secret"
+            return f"a new file's name looks secret ({path})"
     if new:
         rc, out, _ = git(repo, "check-attr", "-z", "filter", "--", *[p for _, p in new])
         vals = out.split("\0")
         if rc or any(v not in ("unspecified", "unset", "") for v in vals[2::3]):
-            return "Git LFS or filtered files changed"
+            return f"Git LFS or filtered files changed ({short_list([p for p, v in zip(vals[0::3], vals[2::3]) if v not in ('unspecified', 'unset', '')])})"
     for blob, path in new:
         rc, size, _ = git(repo, "cat-file", "-s", blob)
         if rc or not size.isdigit():
             return "git can't read a changed file"
         if int(size) > SNAP_FILE_MAX:
-            return f"a changed file is over {SNAP_FILE_MAX >> 20} MB"
+            return f"a changed file is over {SNAP_FILE_MAX >> 20} MB ({path})"
         if int(size) <= SNAP_TEXT_MAX:
             p = subprocess.run(["git", "-C", os.path.join(HOME, repo), "cat-file", "blob", blob], capture_output=True)
             if p.returncode or SECRET_RE.search(p.stdout.decode("utf-8", "replace")):
-                return "a changed file looks like it holds a secret"
+                return f"a changed file looks like it holds a secret ({path})"
     return None
 
 
@@ -1166,7 +1166,11 @@ def take_snapshot(c, rel, h, snap, st, need_hub, env, out, mode):
         if mode == "on" or not forward:
             s["last"], s["taken"] = record, (taken + [want])[-50:]
         return
-    if not (w == rev(rel, "HEAD^{tree}") and base == head or w == frm_tree):
+    # The files here are their commit as it is, or a snapshot their work grew from (theirs or one made here: the
+    # second parents link both machines' snapshots, so missed ones in between don't matter).
+    grew = w == frm_tree or last.get("tree") == w and last.get("commit") and \
+        git(rel, "merge-base", "--is-ancestor", last["commit"], want)[0] == 0
+    if not (w == rev(rel, "HEAD^{tree}") and base == head or grew):
         return why("this copy has uncommitted changes of its own")
     n = len(changed(rel, w, ts) or [])
     if mode != "on":

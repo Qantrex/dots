@@ -343,6 +343,30 @@ class SnapshotTest(unittest.TestCase):
         # Quiet once both have the same files: no further tells either way.
         self.assertEqual(self.sync("lap")["tell"] + self.sync("pc")["tell"] + self.sync("lap")["tell"], [])
 
+    def test_snapshots_missed_here_still_come(self):
+        self.edit_lap()
+        self.sync("pc")
+        self.write("lap", self.A, "a.txt", "second\n")
+        self.sync("lap")
+        self.write("lap", self.A, "a.txt", "third\n")
+        self.sync("lap")
+        res = self.sync("pc")
+        self.assertEqual(self.read("pc", "a.txt"), b"third\n", res)
+        self.assertEqual(self.pc.index_tree(self.A), self.lap.index_tree(self.A))
+
+    def test_on_the_way_back_missed_snapshots_still_come(self):
+        self.edit_lap()
+        self.sync("pc")
+        self.write("pc", self.A, "a.txt", "pc once\n")
+        self.sync("pc")
+        self.sync("lap")
+        self.write("lap", self.A, "a.txt", "lap once\n")
+        self.sync("lap")
+        self.write("lap", self.A, "a.txt", "lap twice\n")
+        self.sync("lap")
+        res = self.sync("pc")
+        self.assertEqual(self.read("pc", "a.txt"), b"lap twice\n", res)
+
     def test_changes_on_both_are_told_and_nothing_is_touched(self):
         self.edit_lap()
         self.write("pc", self.A, "a.txt", "pc's own\n")
@@ -408,18 +432,18 @@ class SnapshotTest(unittest.TestCase):
     def test_a_secret_stays_home(self):
         self.write("lap", self.A, "conf.ini", "[db]\npassword = hunter2hunter2\n")
         self.sync("lap")
-        self.assert_withheld("a changed file looks like it holds a secret")
+        self.assert_withheld("a changed file looks like it holds a secret (conf.ini)")
 
     def test_a_secret_name_stays_home(self):
         self.write("lap", self.A, "recovery-codes.txt", "1234\n")
         self.sync("lap")
-        self.assert_withheld("a new file's name looks secret")
+        self.assert_withheld("a new file's name looks secret (recovery-codes.txt)")
 
     def test_a_big_untracked_file_keeps_it_home(self):
         with open(os.path.join(self.root, "lap", self.A, "big.iso"), "wb") as f:
             f.truncate(51 << 20)
         self.sync("lap")
-        self.assert_withheld("an untracked file is over 50 MB")
+        self.assert_withheld("an untracked file is over 50 MB (big.iso)")
 
     def test_lfs_files_stay_home(self):
         self.write("lap", self.A, ".gitattributes", "*.psd filter=lfs diff=lfs merge=lfs -text\n")
@@ -429,7 +453,7 @@ class SnapshotTest(unittest.TestCase):
         self.sync("pc")
         self.write("lap", self.A, "art.psd", "layers")
         self.sync("lap")
-        self.assert_withheld("Git LFS or filtered files changed")
+        self.assert_withheld("Git LFS or filtered files changed (art.psd)")
 
     def test_a_rebase_there_keeps_it_home(self):
         self.write("lap", self.A, "a.txt", "mid-rebase\n")
