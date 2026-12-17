@@ -633,26 +633,53 @@ def cmd_setup(args):
             print(f"{h}: no device ID yet (Syncthing not set up there, or not reachable); run setup again later")
     if changed:
         save_conf(c)
-    # 3. Devices here.
+    link_all(c, say=print)
+    print("setup done; `insync status` in a few minutes")
+
+
+def link_all(c, say=lambda *_: None):
+    """Devices and folders here, and the machines on the hub, for every device ID the shared config knows.
+    Safe to run every tick: it only adds or widens."""
     for h in c["hosts"]:
         if h != ME and c["hosts"][h].get("id"):
-            print(f"device {h}: {ensure_device(c, h, rest)}")
-    # 4. Folders: .stignore first, so the first scan already leaves out what it should.
+            r = ensure_device(c, h, rest)
+            say(f"device {h}: {r}")
     devs = [c["hosts"][h]["id"] for h in c["hosts"] if h != ME and c["hosts"][h].get("id")]
     for f in folder_list(c):
-        write_ignores(f)
-        print(f"folder {f['id']} ({f['abs']}): {ensure_folder(c, f, devs)}")
-    # 5. The hub knows the machines and accepts their folders by itself.
+        write_ignores(f)              # first, so the first scan already leaves out what it should
+        say(f"folder {f['id']} ({f['abs']}): {ensure_folder(c, f, devs)}")
     hub = c.get("hub")
-    if hub and c["hosts"].get(hub, {}).get("id"):
+    if hub and c["hosts"].get(hub, {}).get("id") and ME != hub:
         hub_api = lambda m, p, b=None: hub_rest(c, m, p, b)
         try:
             for h in machines(c):
                 if c["hosts"][h].get("id"):
-                    print(f"{hub}: device {h}: {ensure_device(c, h, hub_api, auto_accept=True)}")
+                    say(f"{hub}: device {h}: {ensure_device(c, h, hub_api, auto_accept=True)}")
         except Exception as e:
-            print(f"{hub}: could not update its devices: {e}")
-    print("setup done; `insync status` in a few minutes")
+            say(f"{hub}: could not update its devices: {e}")
+
+
+def link_new(c):
+    """The tick's cheap check: a device in the shared config that Syncthing here doesn't know yet (the other
+    machine just ran setup) gets linked without anyone running setup again."""
+    if not st_up():
+        return
+    # A host whose ID isn't in the config yet (the shared config only travels once both are linked):
+    # ask it over read-only ssh, at most every 30 minutes.
+    stamp = os.path.join(LOCAL, "id-lookup")
+    missing = [h for h in c["hosts"] if h != ME and not c["hosts"][h].get("id")]
+    if missing and time.time() - (os.path.getmtime(stamp) if os.path.exists(stamp) else 0) > 1800:
+        os.makedirs(LOCAL, exist_ok=True)
+        open(stamp, "w").close()
+        found = {h: device_id_remote(c, h) for h in missing}
+        if any(found.values()):
+            for h, did in found.items():
+                if did:
+                    c["hosts"][h]["id"] = did
+            save_conf(c)
+    known = {d["deviceID"] for d in rest("GET", "/rest/config/devices")}
+    if any(v.get("id") and v["id"] not in known for h, v in c["hosts"].items() if h != ME):
+        link_all(c)
 
 
 # ---------------------------------------------------------------- tick, status
@@ -683,6 +710,10 @@ def cmd_tick(args):
     prev = read_json(sp, {}) or {}
     now = time.time()
     arrival = now - prev.get("tick", 0) > ARRIVAL_GAP or "--arrival" in args
+    try:
+        link_new(c)
+    except Exception as e:
+        print(f"insync: linking a new device failed: {e}", file=sys.stderr)
     for f in folder_list(c):
         if os.path.isdir(f["abs"]) or f["work"]:
             write_ignores(f)
