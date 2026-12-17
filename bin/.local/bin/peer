@@ -9,6 +9,7 @@
 #                                ~/.config/peer/collect, one per line: <host> [<this machine's name there>
 #                                [<name shown here>]]; `thread peers` shows the hosts listed there)
 #   peer thread <host> owner-away | questions <name> | answer <name> [--resend] | incoming | snapshot
+#                      | release <name> | export <session>
 #                                the `thread` calls a question round needs on <host> (`thread ask`, `thread
 #                                questions|answer <host>:<name>` use them; `thread peers fetch` uses
 #                                snapshot); stdin goes along; 75: not reached
@@ -191,6 +192,11 @@ case $cmd in
             answer)     [ $# -ge 1 ] && [ $# -le 2 ] && name_ok "$1" || usage 1
                         [ $# -eq 1 ] || [ "$2" = --resend ] || usage 1 ;;
             incoming)   [ $# -eq 0 ] || usage 1; set -- "$(my_name_at "$host")"; name_ok "$1" || exit 1 ;;
+            release)    # take thread <name> over from <host>: stopped there after its turn, handed to this machine
+                        [ $# -eq 1 ] && name_ok "$1" || usage 1
+                        set -- "$1" "$(my_name_at "$host")"; name_ok "$2" || exit 1 ;;
+            export)     # a released transcript (tar.gz on stdout); only a session id goes over
+                        [ $# -eq 1 ] && [[ $1 =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || usage 1 ;;
             *) usage 1 ;;
         esac
         rc=0

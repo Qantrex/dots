@@ -71,7 +71,11 @@
   thread stop <name> | --all                 end the session (/exit); state and transcript stay
   thread resume <name> [[--] brief] | --open reopen a thread where it was (claude --resume), with the brief as
                                              its first message (a running thread gets it as `thread send`);
-                                             --open: all that a shutdown or crash left open (what `cr` did)
+                                             --open: all that a shutdown or crash left open (what `cr` did).
+                                             A thread that lives on the other machine is taken over: stopped
+                                             there once its turn has ended, or, that machine off, from the copy
+                                             Syncthing brought (exit 5 and a question when it may have been
+                                             working there: --take to go ahead)
   thread model <name> <model>                switch the model (only while it's idle)
   thread send [--now] <name|main> <text...>  type a message into a thread or the main chat and send it, as if
                                              typed there (several lines stay several lines, one message).
@@ -214,6 +218,11 @@
                                              projects as the watch tick last fetched them (`fetch`: ask now)
   thread snapshot                            this machine's running threads and lead projects as JSON, for
                                              `peer thread <host> snapshot` from the other machine
+  thread home [<session>]                    where each thread lives (here or the other machine); with a session
+                                             id: exit 1 when that thread moved away (the prompt hook)
+  thread release <name> <to-host>            (run by `peer thread <host> release`) stop <name> here after its
+                                             turn, hand it to <to-host>; exit 3 mid-turn, 4 a dialog open
+  thread export <session>                    (run by `peer thread <host> export`) a released transcript as tar.gz
   thread relay <from-host> <name>            text on stdin into thread <name> here, headed "From the main chat
                                              on <from-host>", with a copy to the main chat (run by `peer thread
                                              <host> send` there); not typed: the main chat gets it to pass on
@@ -256,8 +265,10 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -344,7 +355,7 @@ def write(name, fm, body):
     fm["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
     keys = ["name", "folder", "model", "effort", "advisor", "status", "origin", "vs", "verdict", "ref", "profile",
             "report", "archive",
-            "session", "started", "updated", "progress", "needs"]
+            "session", "started", "updated", "progress", "needs", "home", "gen", "taken"]
     head = "\n".join(f"{k}: {fm[k]}" for k in keys if k in fm)
     with open(path(name) + ".tmp", "w", encoding="utf-8") as f:
         f.write(f"---\n{head}\n---\n{body}")
@@ -385,7 +396,7 @@ def all_threads(archived=False):
     out = []
     for f in sorted(glob.glob(os.path.join(DIR, "*.md"))):
         fm, _ = read(os.path.basename(f)[:-3])
-        if fm and (archived or fm.get("status") != "archived"):
+        if fm and (archived or fm.get("status") not in ("archived", "moved")):   # moved: lives on another machine
             fm.setdefault("name", os.path.basename(f)[:-3])  # a state file without name: (e.g. copied by hand) must not crash every command
             out.append(fm)
     return out
@@ -1186,15 +1197,16 @@ def cmd_resume(args):
             cmd_resume([n])
         return
     force = "--force" in args
-    args = [a for a in args if a != "--force"]
+    anyway = "--take" in args       # take it over from an unreachable machine although it may have been working
+    args = [a for a in args if a not in ("--force", "--take")]
     if not args:
-        sys.exit("thread resume <name> [--force] [[--] brief] | --open")
+        sys.exit("thread resume <name> [--force] [--take] [[--] brief] | --open")
     name = slug(args[0])
     # Everything after the name is the brief, its first message once it is back (2026-12-09: it was dropped
     # without a word, and resumed threads sat at an empty prompt).
     rest = args[1:]
     brief = message(" ".join(rest[1:] if rest[:1] == ["--"] else rest))
-    fm, body = read(name)
+    fm, body = take_over(name, *read(name), anyway=anyway)    # it lives on the other machine: bring it here
     if fm is None:
         sys.exit(f"No thread '{name}' (thread list).")
     if brief and fm.get("origin") == "bare":
@@ -2793,6 +2805,356 @@ def owner_at(host):
         return code == 0 and json.loads(out).get("away") == ""
     except (ValueError, AttributeError):
         return False
+
+
+# ---------------------------------------------------------------- home machine (threads follow the owner)
+# Each machine runs its own threads. Syncthing (`insync`) carries a read-only copy of every machine's state files and
+# recent transcripts to the others, under PEERS/<host>/threads and PEERS/<host>/projects. A thread has one home
+# (front matter `home:`, empty = the machine its file is on) and a claim counter `gen`. `thread resume` of a thread
+# that lives on the other machine takes it over: awake there, `thread release` stops it once its turn has ended and
+# hands over its transcript; off or asleep, the copy here is used (asking first when it was mid-work), and the other
+# machine gives the thread up when it wakes (home_check). The highest claim wins, so a machine that was away can't
+# win the thread back by accident. Its transcript leaves ~/.claude/projects on release, so it is counted once.
+ME = os.environ.get("THREAD_HOST") or socket.gethostname()
+PEERS = os.path.join(DATA, "peers")
+MOVED = os.path.join(DATA, "moved")
+SESSION_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+TAKE_CODES = {"turn": 3, "open": 4, "ask": 5}
+
+
+def home_of(fm, where=None):
+    return fm.get("home") or where or ME
+
+
+def gen_of(fm):
+    try:
+        return int(fm.get("gen") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_state(text):
+    m = re.match(r"---\n(.*?)\n---\n?(.*)", text, re.S)
+    fm = {}
+    if m:
+        for line in m.group(1).splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                fm[k.strip()] = v.strip()
+    return fm, (m.group(2) if m else text)
+
+
+def read_copy(host, name):
+    """Thread <name> as the copy from <host> has it: (front matter, body), or (None, "")."""
+    try:
+        return parse_state(open(os.path.join(PEERS, host, "threads", name + ".md"), encoding="utf-8").read())
+    except OSError:
+        return None, ""
+
+
+def copy_hosts():
+    try:
+        return sorted(h for h in os.listdir(PEERS) if h != ME and HOST_RE.fullmatch(h))
+    except OSError:
+        return []
+
+
+def lives_elsewhere(name, fm):
+    """None when thread <name> belongs here; else (host, its copy's front matter or None, body) of the machine it
+    lives on now. A copy with another session is a different thread with the same name (both machines have a
+    `fixes`): the one here wins."""
+    mine = bool(fm) and home_of(fm) == ME
+    for host in copy_hosts():
+        cf, cb = read_copy(host, name)
+        if not cf or not cf.get("session") or home_of(cf, host) != host or cf.get("status") == "archived":
+            continue
+        if fm and cf["session"] != fm.get("session"):
+            continue
+        if not mine or gen_of(cf) > gen_of(fm):
+            return host, cf, cb
+    if fm and not mine:
+        return fm["home"], None, ""
+    return None
+
+
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def move_out(session):
+    """Move a session's transcript and its folder (subagents, tool results) from ~/.claude/projects to MOVED/<session>:
+    it can't be resumed here any more, it isn't counted twice, and it stays for the other machine to fetch.
+    Returns {"project", "size", "sha"}, or {} when it has no transcript (never written to)."""
+    p = transcript_of(session)
+    proj = os.path.basename(os.path.dirname(p)) if p else None
+    dest = os.path.join(MOVED, session)
+    if not p:
+        try:
+            return json.load(open(os.path.join(dest, "moved.json")))
+        except (OSError, ValueError):
+            return {}
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
+    os.makedirs(dest)
+    shutil.move(p, os.path.join(dest, session + ".jsonl"))
+    side = os.path.join(PROJECTS_DIR, proj, session)
+    if os.path.isdir(side):
+        shutil.move(side, os.path.join(dest, session))
+    info = {"project": proj, "size": os.path.getsize(os.path.join(dest, session + ".jsonl")),
+            "sha": sha256(os.path.join(dest, session + ".jsonl"))}
+    with open(os.path.join(dest, "moved.json"), "w") as f:
+        json.dump(info, f)
+    return info
+
+
+def put_back(session, project, src_dir):
+    """Install a transcript (and its folder) from <src_dir> into ~/.claude/projects/<project>. A longer one already
+    here is kept aside in MOVED, never overwritten."""
+    dest_dir = os.path.join(PROJECTS_DIR, project)
+    os.makedirs(dest_dir, exist_ok=True)
+    new = os.path.join(src_dir, session + ".jsonl")
+    old = os.path.join(dest_dir, session + ".jsonl")
+    if os.path.exists(old):
+        if os.path.getsize(old) > os.path.getsize(new):
+            move_out(session)
+            print(f"The transcript here was longer than the one taken over; kept in {os.path.join(MOVED, session)}.",
+                  file=sys.stderr)
+        else:
+            os.remove(old)
+    shutil.copy2(new, old)
+    if os.path.isdir(os.path.join(src_dir, session)):
+        shutil.rmtree(os.path.join(dest_dir, session), ignore_errors=True)
+        shutil.copytree(os.path.join(src_dir, session), os.path.join(dest_dir, session))
+
+
+def peer_bytes(host, *args, timeout=50):
+    """`peer thread <host> ...` with binary output: (exit code, bytes)."""
+    peer = os.path.join(HOME, ".local/bin/peer")
+    try:
+        r = subprocess.run([peer, "thread", host, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=timeout + 10, env=dict(os.environ, PEER_TIMEOUT=str(timeout)))
+    except (OSError, subprocess.SubprocessError):
+        return 75, b""
+    return r.returncode, r.stdout
+
+
+def take_over(name, fm, body, anyway=False):
+    """Bring thread <name> here when it lives on the other machine (see the section's comment); returns the front
+    matter and body to resume with. Exits with TAKE_CODES when it can't move now."""
+    where = lives_elsewhere(name, fm)
+    if not where:
+        return fm, body
+    host, cf, cb = where
+    src = cf or fm
+    session = src.get("session", "")
+    if name in KEEP_OPEN or src.get("profile") or src.get("origin") == "bare":
+        sys.exit(f"'{name}' is a standing thread of {host}; each machine runs its own (thread start {name} here).")
+    if not SESSION_RE.fullmatch(session):
+        sys.exit(f"'{name}' from {host}: no valid session id in its state file.")
+    folder = src.get("folder") or HOME
+    if not os.path.isdir(folder):
+        sys.exit(f"'{name}' works in {folder}, which isn't on this machine. Bring it here first (git clone), then "
+                 f"`thread resume {name}` again.")
+    code, out = peer_bytes(host, "release", name)
+    tmp = tempfile.mkdtemp(prefix="thread-take-")
+    try:
+        if code == 0:
+            try:
+                info = json.loads(out.decode())
+                nfm, nbody = parse_state(info["state"])
+                ok = (info.get("session") == session and nfm.get("session") == session
+                      and (not info.get("project") or re.fullmatch(r"[A-Za-z0-9._-]+", info["project"])))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                ok = False
+            if not ok:
+                sys.exit(f"'{name}': {host} released it, but its answer doesn't fit; it lives there as moved. "
+                         f"Look at it there (thread show {name}).")
+            if info.get("project"):
+                code, tar = peer_bytes(host, "export", session)
+                if code or subprocess.run(["tar", "-xzf", "-", "-C", tmp, "--no-same-owner"], input=tar,
+                                          capture_output=True).returncode:
+                    sys.exit(f"'{name}': released on {host}, but its transcript didn't arrive (exit {code}). "
+                             f"Run `thread resume {name}` again; it is kept there in its moved folder.")
+                got = os.path.join(tmp, session + ".jsonl")
+                if not os.path.exists(got) or sha256(got) != info.get("sha"):
+                    sys.exit(f"'{name}': the transcript from {host} doesn't match its checksum; nothing changed "
+                             f"here. Run `thread resume {name}` again.")
+                put_back(session, info["project"], tmp)
+            how, size = f"stopped on {host} and moved here", info.get("size", 0)
+            claim = gen_of(nfm)                 # the release there already raised it
+        elif code == TAKE_CODES["turn"]:
+            print(f"'{name}' is in the middle of a turn on {host}. It moves once that turn has ended: run "
+                  f"`thread resume {name}` again in a minute or two.", file=sys.stderr)
+            sys.exit(TAKE_CODES["turn"])
+        elif code == TAKE_CODES["open"]:
+            print(f"'{name}' has a question, a dialog or typed text open on {host}. Answer or close it there "
+                  f"(or `thread stop {name}` there), then `thread resume {name}` here.", file=sys.stderr)
+            sys.exit(TAKE_CODES["open"])
+        elif code == 75 or cf is not None and code not in (0, 2):
+            if cf is None:
+                sys.exit(f"{host} isn't reachable, and no copy of '{name}' from it is here yet.")
+            if cf.get("status") not in ("stopped", "moved") and not anyway:
+                print(f"{host} isn't reachable, and '{name}' may have been working there (status "
+                      f"{cf.get('status')}, last update {cf.get('updated')}). The copy here can miss its last "
+                      f"minutes. Ask the owner first; on a yes: `thread resume {name} --take`.", file=sys.stderr)
+                sys.exit(TAKE_CODES["ask"])
+            nfm, nbody = cf, cb
+            proj = None
+            for p in glob.glob(os.path.join(PEERS, host, "projects", "*", session + ".jsonl")):
+                proj = os.path.basename(os.path.dirname(p))
+            if proj:
+                put_back(session, proj, os.path.join(PEERS, host, "projects", proj))
+            elif nfm.get("status") != "new":
+                print(f"No transcript of '{name}' from {host} is here; it starts with its state file only.",
+                      file=sys.stderr)
+            how = f"taken from the copy of {host} (not reachable)"
+            claim = max(gen_of(cf), gen_of(fm or {})) + 1
+            size = os.path.getsize(transcript_of(session)) if transcript_of(session) else 0
+        else:
+            sys.exit(f"'{name}': {host} says it has no such thread (exit {code}).")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    nfm = dict(nfm, name=name, home=ME, gen=str(claim),
+               status="stopped", taken=f"{host} {size} {int(time.time())}")
+    write(name, nfm, nbody)
+    log_event(name, "taken", nfm, src=host)
+    print(f"Thread '{name}' {how}.")
+    return nfm, nbody
+
+
+def cmd_release(args):
+    """`thread release <name> <to-host>` (run by `peer thread <host> release` from the machine taking the thread
+    over): stop it here once its turn has ended, move its transcript out and mark it as living on <to-host>. Prints
+    JSON (session, project, size, sha, state) on stdout. Exit 2: no such thread here; 3: in the middle of a turn;
+    4: a question, dialog or typed text open."""
+    if len(args) != 2 or slug(args[0]) != args[0] or not HOST_RE.fullmatch(args[1]):
+        sys.exit("thread release <name> <to-host>")
+    name, to = args
+    fm, body = read(name)
+    if fm is None or not fm.get("session") or fm.get("status") == "archived":
+        sys.exit(2)
+    if home_of(fm) != ME and fm.get("home") != to:
+        print(f"'{name}' lives on {fm.get('home')}, not here", file=sys.stderr)
+        sys.exit(2)
+    if home_of(fm) == ME:
+        ag, wins = agents(), windows()
+        st = live_state(fm, ag, wins)
+        if st in ("working", "starting", "running"):
+            sys.exit(TAKE_CODES["turn"])
+        if st not in ("stopped", "left open") and not stop(name):
+            sys.exit(TAKE_CODES["open"])
+        fm, body = read(name)
+        fm.update(home=to, gen=str(gen_of(fm) + 1), status="moved")
+        info = move_out(fm["session"])
+        write(name, fm, body)
+        clear_progress(name)
+        log_event(name, "moved", fm, to=to)
+    else:                                       # asked again (the transcript didn't arrive): the same answer
+        info = move_out(fm["session"])
+    print(json.dumps({"session": fm["session"], **info,
+                      "state": open(path(name), encoding="utf-8").read()}))
+
+
+def cmd_export(args):
+    """`thread export <session>` (run by `peer thread <host> export`): a released thread's transcript and its
+    folder as a tar.gz on stdout. Only what `release` moved out, nothing else."""
+    if len(args) != 1 or not SESSION_RE.fullmatch(args[0]):
+        sys.exit("thread export <session id>")
+    d = os.path.join(MOVED, args[0])
+    if not os.path.exists(os.path.join(d, args[0] + ".jsonl")):
+        sys.exit(2)
+    names = [n for n in (args[0] + ".jsonl", args[0]) if os.path.exists(os.path.join(d, n))]
+    sys.stdout.flush()
+    r = subprocess.run(["tar", "-czf", "-", "-C", d, *names], stdout=sys.stdout.buffer)
+    sys.exit(r.returncode)
+
+
+def claimed_elsewhere(fm):
+    """(host, copy) when another machine took this thread over while this one was away: its copy has the same
+    session, lives there, and has a higher claim."""
+    for host in copy_hosts():
+        cf, _ = read_copy(host, fm.get("name", ""))
+        if (cf and cf.get("session") == fm.get("session") and home_of(cf, host) == host
+                and gen_of(cf) > gen_of(fm)):
+            return host, cf
+    return None
+
+
+def home_check(now=None):
+    """Run by `thread watch`: give up a thread the other machine took over while this one was off or asleep. It is
+    stopped once it sits at an empty prompt (the prompt hook refuses new prompts until then), its transcript moves
+    out, and the main chat hears of it, with a wake when this copy has more than was taken over."""
+    ag, wins = agents(), windows()
+    for t in all_threads():
+        if home_of(t) != ME or not t.get("session"):
+            continue
+        c = claimed_elsewhere(t)
+        if not c:
+            continue
+        host, cf = c
+        name = t["name"]
+        st = live_state(t, ag, wins)
+        if st not in ("stopped", "left open") and not stop(name):
+            continue                            # mid-turn or a dialog open: next tick
+        fm, body = read(name)
+        p = transcript_of(fm["session"])
+        mine = os.path.getsize(p) if p else 0
+        taken = (cf.get("taken") or "").split()
+        try:
+            had = int(taken[1]) if len(taken) > 1 and taken[0] == ME else None
+        except ValueError:
+            had = None
+        info = move_out(fm["session"])
+        fm.update(home=host, gen=cf.get("gen", "0"), status="moved")
+        write(name, fm, body)
+        clear_progress(name)
+        log_event(name, "moved", fm, to=host)
+        inbox = os.path.join(HOME, ".local/bin/inbox")
+        if had is not None and mine > had:
+            note = [inbox, "add", "--wake", "info", "thread",
+                    f"thread {name} was taken over by {host} while this machine was away, and the copy here had "
+                    f"{mine - had} bytes more transcript after that point (kept in {os.path.join(MOVED, fm['session'])}). "
+                    f"Look at what is missing there."]
+        else:
+            note = [inbox, "add", "info", "thread", f"thread {name} now lives on {host} (taken over there)"]
+        subprocess.run(note, stdin=subprocess.DEVNULL, capture_output=True)
+        print(f"'{name}' moved to {host}" + (f" ({info.get('size', 0)} bytes kept)" if info else ""))
+
+
+def cmd_home(args):
+    """`thread home [<session>]`: where a thread lives. With a session id (the prompt hook): exit 1 and the reason
+    when that thread doesn't belong here any more, else 0."""
+    if args == ["--check"]:                     # what `thread watch` runs every 5 minutes
+        home_check()
+        return
+    if args and SESSION_RE.fullmatch(args[0]):
+        for t in all_threads(archived=True):
+            if t.get("session") != args[0]:
+                continue
+            if home_of(t) != ME:
+                print(f"Thread {t['name']} moved to {t['home']}; it continues there (`thread resume {t['name']}` "
+                      f"there). This copy takes no more prompts.")
+                sys.exit(1)
+            c = claimed_elsewhere(t)
+            if c:
+                print(f"Thread {t['name']} was taken over by {c[0]} while this machine was away; it continues "
+                      f"there. This copy takes no more prompts and stops at its next quiet moment.")
+                sys.exit(1)
+        return
+    if args:
+        sys.exit("thread home [<session id> | --check]")
+    for t in all_threads():
+        w = lives_elsewhere(t["name"], t)
+        print(f"{t['name']}: " + (f"lives on {w[0]}" if w else "here"))
+    for host in copy_hosts():
+        for f in sorted(glob.glob(os.path.join(PEERS, host, "threads", "*.md"))):
+            cf, _ = read_copy(host, os.path.basename(f)[:-3])
+            if cf and home_of(cf, host) == host and cf.get("status") not in ("archived", "moved"):
+                print(f"{os.path.basename(f)[:-3]}: on {host} ({cf.get('status')}, {cf.get('updated')})")
 
 
 def forward_target():
@@ -5175,6 +5537,7 @@ def cmd_watch(args):
     asking_check(now, wins)     # a dialog open in a thread window while the owner is away
     away_check()                # `thread away on` ends once the screen here was locked and unlocked again
     forwarded_check(now)        # a round sent to the other machine that nobody answered there
+    home_check(now)             # a thread the other machine took over while this one was away
     if retire_finished(ag, wins, now):
         wins = windows()
     seen = set()
@@ -6457,6 +6820,12 @@ def main():
         cmd_peers(rest)
     elif cmd == "relay":
         cmd_relay(rest)
+    elif cmd == "release":
+        cmd_release(rest)
+    elif cmd == "export":
+        cmd_export(rest)
+    elif cmd == "home":
+        cmd_home(rest)
     elif cmd == "incoming":
         cmd_incoming(rest)
     elif cmd == "handover":
