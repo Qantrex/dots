@@ -6,7 +6,8 @@
   journal search <text> [--days N]
                                 find <text> in commits, shell history, window titles, changed file names and
                                 Claude prompts of the last N days (default 30)
-  journal record                log which window has focus (started at login; listens to Hyprland's events)
+  journal record                log which window has focus (started at login; listens to Hyprland's events);
+                                programs started by `vault run` are logged as "(private)", without a title
 
 Sources: git logs of the atlas repo roots, ~/.zsh_history, ~/.claude/history.jsonl, file times under the
 atlas roots, and the focus log in ~/.local/share/agentic/journal/ (written by `journal record`).
@@ -215,6 +216,17 @@ def search(text, days):
         print(f"Nothing with '{text}' in the last {days} days.")
 
 
+def private_window():
+    """The focused window belongs to a program started by `vault run` (VAULT_RUN=1 in its environment):
+    it is logged without class or title, so nothing in the focus log names what runs from the vault."""
+    try:
+        pid = json.loads(subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True,
+                                        text=True, timeout=2).stdout or "{}").get("pid", -1)
+        return pid > 0 and b"\0VAULT_RUN=1\0" in b"\0" + open(f"/proc/{pid}/environ", "rb").read()
+    except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+        return False
+
+
 def record():
     """Append 'time<TAB>class<TAB>title' on every focus change, from Hyprland's event socket."""
     sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
@@ -245,6 +257,8 @@ def record():
             if not ev.startswith("activewindow>>"):
                 continue
             cls, _, title = ev[len("activewindow>>"):].partition(",")
+            if private_window():
+                cls, title = "(private)", ""
             cur = (cls, title)
             if cur == last:
                 continue
