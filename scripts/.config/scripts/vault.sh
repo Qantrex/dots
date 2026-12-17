@@ -13,9 +13,20 @@
 # read, even while rbw is unlocked. The key goes straight from rbw into
 # gocryptfs; it is never shown, typed or put on the clipboard.
 #
+# Each machine has its own vault (nothing syncs it). They share the one key:
+# on a machine without a vault, `vault init` makes one with the key already in
+# the entry, so Bitwarden is only read, never written (rbw 1.15 can't add
+# entries on Vaultwarden 1.37, doy/rbw#385). Recovery there is a copy of
+# gocryptfs.conf in ~/.config/vault/, which opens only with that key.
+#
 # Usage (`vault` is an alias for this script):
-#   vault init     create the vault and its Bitwarden entry (once)
+#   vault init     create this machine's vault (and the entry, if none yet)
 #   vault [open]   unlock if needed
+#   vault run <program> [args]
+#                  unlock, then start a program whose home is ~/Vault/.home,
+#                  so its settings, caches and history stay in the vault
+#   vault start    unlock, then run ~/Vault/.start through `vault run` if the
+#                  vault has one, else open ~/Vault in the file manager
 #   vault lock     close it again
 #   vault get      print locked/unlocked
 #   vault status   print the bar's JSON (lock icon)
@@ -25,6 +36,8 @@ set -uo pipefail
 readonly CIPHER=${VAULT_CIPHER:-$HOME/.vault}
 readonly PLAIN=${VAULT_DIR:-$HOME/Vault}
 readonly ENTRY=${VAULT_ENTRY:-"Vault (gocryptfs)"}
+readonly CONFCOPY=${XDG_CONFIG_HOME:-$HOME/.config}/vault/gocryptfs.conf
+readonly RUNHOME=$PLAIN/.home
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 readonly SELF
 
@@ -81,8 +94,8 @@ init() {
         return 1
     fi
     if grep -qxF "$ENTRY" <<<"$names"; then
-        say "Bitwarden already has an entry called \"$ENTRY\""
-        return 1
+        init_from_entry
+        return
     fi
 
     local key mk
@@ -106,6 +119,22 @@ init() {
         return 1
     fi
     say "created. Now open \"$ENTRY\" in the Bitwarden app, tick \"Master password re-prompt\", save, and run 'rbw sync'."
+}
+
+# The entry exists (another machine made it): a new vault with its key. rbw
+# asks for the master password (re-prompt); the key goes straight into gocryptfs.
+init_from_entry() {
+    mkdir -p "$CIPHER" && chmod 700 "$CIPHER" || return 1
+    rbw get "$ENTRY" | gocryptfs -init -q -passfile /dev/stdin "$CIPHER" >/dev/null 2>&1
+    local st=("${PIPESTATUS[@]}")
+    if (( st[0] != 0 || st[1] != 0 )) || [[ ! -e $CIPHER/gocryptfs.conf ]]; then
+        rm -f "$CIPHER/gocryptfs.conf" "$CIPHER/gocryptfs.diriv"
+        rmdir "$CIPHER" 2>/dev/null
+        say "not created: Bitwarden didn't hand out the key, or gocryptfs -init failed"
+        return 1
+    fi
+    mkdir -p "${CONFCOPY%/*}" && cp "$CIPHER/gocryptfs.conf" "$CONFCOPY"
+    say "created with the key in \"$ENTRY\"; recovery copy of gocryptfs.conf in $CONFCOPY"
 }
 
 unlock() {
@@ -138,6 +167,46 @@ unlock() {
     return 0
 }
 
+# A program started here keeps everything it writes under ~/Vault/.home:
+# HOME and the XDG folders point there, Wine makes no menu entries or icons
+# outside, sound streams carry no program name into PipeWire's saved state,
+# and `journal record` logs its windows without a title (VAULT_RUN=1).
+run() {
+    if (( $# == 0 )); then
+        echo "usage: vault run <program> [args]" >&2
+        return 2
+    fi
+    unlock || return 1
+    # Programs that run as one instance per session (Lutris, most GTK apps)
+    # would hand the start over to a copy running outside the vault.
+    local pid
+    for pid in $(pgrep -x "$(basename -- "$1" | head -c 15)"); do
+        if ! tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | grep -qx 'VAULT_RUN=1'; then
+            say "${1##*/} is already running outside the vault, close it first"
+            return 1
+        fi
+    done
+    mkdir -p "$RUNHOME"/{.config,.local/share,.local/state,.cache} || return 1
+    cd "$RUNHOME" || return 1
+    env HOME="$RUNHOME" \
+        XDG_CONFIG_HOME="$RUNHOME/.config" XDG_DATA_HOME="$RUNHOME/.local/share" \
+        XDG_STATE_HOME="$RUNHOME/.local/state" XDG_CACHE_HOME="$RUNHOME/.cache" \
+        __GL_SHADER_DISK_CACHE_PATH="$RUNHOME/.cache/nvidia" \
+        HISTFILE="$RUNHOME/.local/state/shell_history" GTK_USE_PORTAL=0 \
+        WINEDLLOVERRIDES="winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}" \
+        PULSE_PROP="application.name=Vault" PIPEWIRE_PROPS='{ application.name = "Vault" }' \
+        VAULT_RUN=1 VAULT_REAL_HOME="$HOME" "$@"
+}
+
+start() {
+    unlock || return 1
+    if [[ -x $PLAIN/.start ]]; then
+        run "$PLAIN/.start"
+    else
+        xdg-open "$PLAIN"
+    fi
+}
+
 lock() {
     if ! is_open; then
         rmdir "$PLAIN" 2>/dev/null   # only if empty, i.e. our leftover mountpoint
@@ -155,11 +224,13 @@ lock() {
 case "${1:-open}" in
     init)        init ;;
     open|unlock) unlock ;;
+    run)         shift; run "$@" ;;
+    start)       start ;;
     lock)        lock ;;
     get)         current ;;
     status)      status_json ;;
     *)
-        echo "usage: ${0##*/} {init|open|lock|get|status}" >&2
+        echo "usage: ${0##*/} {init|open|run <program>|start|lock|get|status}" >&2
         exit 2
         ;;
 esac

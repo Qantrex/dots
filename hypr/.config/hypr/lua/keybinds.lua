@@ -35,11 +35,11 @@ hl.bind(mod .. " + SHIFT + L", hl.dsp.exec_cmd(apps.larp),      { description = 
 hl.bind(mod .. " + SHIFT + E", hl.dsp.exec_cmd(apps.emoji),     { description = "Emoji picker" })
 hl.bind(mod .. " + SHIFT + W", hl.dsp.exec_cmd(apps.wallpaper), { description = "Wallpaper picker" })
 
--- rbw asks for the Bitwarden master password, then the vault opens in the
--- default file manager (Nautilus). Already unlocked: just opens it.
+-- Asks for the password, then runs the vault's own ~/Vault/.start, or opens
+-- the vault in the default file manager (Nautilus) when it has none.
 hl.bind(
     mod .. " + SHIFT + V",
-    hl.dsp.exec_cmd(apps.vault .. " open && xdg-open ~/Vault"),
+    hl.dsp.exec_cmd(apps.vault .. " start"),
     { description = "Unlock vault and open it" }
 )
 

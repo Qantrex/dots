@@ -197,7 +197,7 @@ git show 8122bbf:hypr/.config/hypr/_backup-hyprlang-2026-09-23/hyprland.conf
 | `F1` / `F2` / `F3` | Power profile: Quiet / Performance / Balanced |
 | `SHIFT+S` | Screenshot menu: region, window, monitor, all screens |
 | `SHIFT+R` | Reload config and restart the shell |
-| `SHIFT+V` | Unlock `~/Vault` and open it ([Vault](#vault)) |
+| `SHIFT+V` | Unlock `~/Vault` and run its start script or open it ([Vault](#vault)) |
 
 `Fn+F6` (no `SUPER`) turns the touchpad on and off, as does the Touchpad tile in
 the control centre (a crossed-out mouse in the bar means it is off). The state survives reloads and reboots
@@ -808,6 +808,17 @@ vault init
 
 Then open the entry in the Bitwarden app, tick *Master password re-prompt*,
 save, and run `rbw sync`.
+
+Each machine has its own vault; nothing syncs them. On a machine without one,
+`vault init` makes a new vault with the key already in the entry (Bitwarden is
+only read: rbw 1.15 can't add entries on Vaultwarden 1.37) and keeps a recovery
+copy of its `gocryptfs.conf` in `~/.config/vault/`.
+
+`vault run <program>` starts a program with its home inside the vault
+(`~/Vault/.home`): its settings, caches and history stay encrypted, Wine makes
+no menu entries outside it, and `journal record` logs its windows as
+"(private)". `SUPER+SHIFT+V` runs `vault start`: unlock, then the vault's own
+`~/Vault/.start` script if it has one, else the file manager.
 
 `~/.vault` is not part of these dotfiles. Back it up like any other data; it is
 encrypted, so any backup location is fine. After a reinstall, restore it and the
