@@ -165,6 +165,9 @@ WRITE_OFF = ("rbw 1.15 cannot safely write to Vaultwarden (entries with their ow
 
 def cmd_check(a):
     """compare the clipboard with the saved password, by hash; prints only same/different"""
+    st = subprocess.run(["clip-private", "status"], capture_output=True, text=True)
+    if not st.stdout.startswith("private"):
+        die("the clipboard history is recording: press SUPER+SHIFT+C (clip-private on) before copying the password, then copy it again")
     ensure_unlocked()
     ensure_server()
     sync()
