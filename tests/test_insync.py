@@ -135,23 +135,24 @@ class InsyncTest(unittest.TestCase):
         self.assertTrue(res["ok"], res["line"])
         self.assertIn("1 conflict copies to sort out", res["line"])
 
-    def test_thread_folders_go_one_way_and_only_recent_transcripts_travel(self):
+    def test_thread_folders_go_one_way_and_only_what_thread_lets_travel(self):
         fl = {f["id"]: f for f in self.m.folder_list(self.m.load_conf())}
         self.assertEqual((fl["threads-lap"]["type"], fl["threads-pc"]["type"]), ("sendonly", "receiveonly"))
         self.assertEqual(fl["threads-pc"]["abs"], os.path.join(self.home, "agentic", "peers", "pc", "threads"))
         self.assertEqual(fl["talks-lap"]["abs"], os.path.join(self.home, ".claude", "projects"))
         self.assertNotIn("threads-hub", fl)
-        sid, old, gone = ("0b1c2d3e-0000-4000-8000-00000000000%s" % c for c in "abc")
-        for name, session, status in (("demo", sid, "running"), ("old", old, "stopped"), ("gone", gone, "moved")):
-            touch(os.path.join(self.home, "agentic", "threads", name + ".md"),
-                  f"---\nname: {name}\nstatus: {status}\nsession: {session}\n---\n")
-            touch(os.path.join(self.home, ".claude", "projects", "-work", session + ".jsonl"), "{}")
-        os.utime(os.path.join(self.home, "agentic", "threads", "old.md"), (1_000_000, 1_000_000))
-        touch(os.path.join(self.home, ".claude", "projects", "-x-agentic-main", "m1.jsonl"), "{}")
-        pats = self.m.ignore_patterns(fl["talks-lap"])
-        self.assertEqual(pats, [f"!/-work/{sid}.jsonl", f"!/-work/{sid}", "!/-x-agentic-main/m1.jsonl",
-                                "!/-x-agentic-main/m1", "*"])
+        sid, other = "0b1c2d3e-0000-4000-8000-00000000000a", "0b1c2d3e-0000-4000-8000-00000000000b"
+        for s_ in (sid, other):
+            touch(os.path.join(self.home, ".claude", "projects", "-work", s_ + ".jsonl"), "{}")
+        self.m.TRAVEL = False
+        self.m.travel = lambda: {"names": ["demo", "a*b"], "sessions": [sid, "../x"]}
+        self.assertEqual(self.m.ignore_patterns(fl["talks-lap"]), [f"!/-work/{sid}.jsonl", f"!/-work/{sid}", "*"])
+        self.assertEqual(self.m.ignore_patterns(fl["threads-lap"]), ["!/demo.*", "*"])
         self.assertEqual(self.m.ignore_patterns(fl["talks-pc"]), [])          # the copy here takes what comes
+        self.m.TRAVEL = False
+        self.m.travel = lambda: None                                          # thread can't say: send nothing
+        self.assertEqual(self.m.ignore_patterns(fl["threads-lap"]), ["*"])
+        self.assertEqual(self.m.ignore_patterns(fl["talks-lap"]), ["*"])
 
     def test_no_peer_state_and_no_syncthing(self):
         c = self.m.load_conf()

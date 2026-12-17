@@ -224,6 +224,18 @@ class HomeTest(unittest.TestCase):
         # the pc's copy here is still the old one (Syncthing hasn't brought the release yet): it must not win back
         self.assertIn("demo: here", self.lap.thread("home").stdout)
 
+    def test_security_and_silent_threads_never_travel(self):
+        two, three = S[:-1] + "2", S[:-1] + "3"
+        self.lap.state("demo")
+        self.lap.state("cyber-lab", session=two)
+        self.lap.state("quiet", session=three, extra=["report: none"])
+        self.lap.state("old", session=S[:-1] + "4", status="archived")
+        r = self.lap.thread("travel", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        j = json.loads(r.stdout)
+        self.assertEqual(sorted(j["names"]), ["demo", "old"])     # an archived thread's state still says where it is
+        self.assertEqual(j["sessions"], [S])
+
 
 if __name__ == "__main__":
     unittest.main()

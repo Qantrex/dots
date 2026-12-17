@@ -52,7 +52,7 @@ JUNK = ["(?d).DS_Store", "(?d)Thumbs.db", "(?d)__pycache__", "(?d)node_modules",
 INSYNC_FOLDER = "insync"       # the folder that carries config.json and the manifests
 AGENTIC = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "agentic")
 CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
-TALKS_DAYS = 7                 # transcripts of threads touched this recently travel (older: fetched on a takeover)
+TRAVEL = False                 # `thread travel` once per run: False = not asked yet, None = no answer (send nothing)
 
 
 def die(msg, code=1):
@@ -219,40 +219,50 @@ def folder_list(c):
     for h in machines(c):
         home = h == ME
         peer = os.path.join(AGENTIC, "peers", h)
-        fl.append({"id": f"threads-{h}", "label": f"threads of {label(c, h)}", "work": False, "talks": False,
+        fl.append({"id": f"threads-{h}", "label": f"threads of {label(c, h)}", "work": False,
+                   "travel": "threads" if home else None,
                    "abs": os.path.join(AGENTIC, "threads") if home else os.path.join(peer, "threads"),
-                   "type": "sendonly" if home else "receiveonly", "ignore": [],
-                   "raw": ["/.run", "*.tmp"] if home else []})
-        fl.append({"id": f"talks-{h}", "label": f"transcripts of {label(c, h)}", "work": False, "talks": home,
+                   "type": "sendonly" if home else "receiveonly", "ignore": [], "raw": []})
+        fl.append({"id": f"talks-{h}", "label": f"transcripts of {label(c, h)}", "work": False,
+                   "travel": "talks" if home else None,
                    "abs": CLAUDE_PROJECTS if home else os.path.join(peer, "projects"),
                    "type": "sendonly" if home else "receiveonly", "ignore": [], "raw": []})
     return fl
 
 
-def talk_includes(now=None):
-    """The transcripts that travel: those of the threads here touched in the last TALKS_DAYS days (not archived or
-    moved away), and the newest main chat. Everything else in ~/.claude/projects stays here."""
-    now = now or time.time()
-    keep = []
-    for f in sorted(glob.glob(os.path.join(AGENTIC, "threads", "*.md"))):
-        try:
-            if now - os.path.getmtime(f) > TALKS_DAYS * 86400:
-                continue
-            head = open(f, encoding="utf-8").read(2000)
-        except OSError:
-            continue
-        if re.search(r"^status: (archived|moved)$", head, re.M):
-            continue
-        m = re.search(r"^session: ([0-9a-f-]{36})$", head, re.M)
-        if m:
-            keep += glob.glob(os.path.join(CLAUDE_PROJECTS, "*", m.group(1) + ".jsonl"))
-    mains = glob.glob(os.path.join(CLAUDE_PROJECTS, "*-agentic-main", "*.jsonl"))
-    if mains:
-        keep.append(max(mains, key=os.path.getmtime))
+def travel():
+    """What of the threads here may leave this machine, as `thread travel --json` decides (no security or silent
+    thread; transcripts of the last days only). None when it can't say: then nothing of them is sent."""
+    try:
+        p = subprocess.run([os.path.join(HOME, ".local/bin/thread"), "travel", "--json"], capture_output=True,
+                           text=True, timeout=60)
+        j = json.loads(p.stdout) if p.returncode == 0 else None
+        if isinstance(j, dict) and isinstance(j.get("names"), list) and isinstance(j.get("sessions"), list):
+            return j
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def thread_includes(t):
+    """The state files that travel: <name>.md and its companions (.history, .questions.json, ...), then nothing."""
     pats = []
-    for p in sorted(set(keep)):
-        rel = os.path.relpath(p, CLAUDE_PROJECTS)
-        pats += [f"!/{esc(rel)}", f"!/{esc(rel[:-6])}"]       # the transcript and its folder (tool results)
+    for n in (t or {}).get("names", []):
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", n):
+            pats += [f"!/{esc(n)}.*"]
+    return pats + ["*"]
+
+
+def talk_includes(t):
+    """The transcripts that travel, with their folders (tool results); everything else in ~/.claude/projects
+    stays here."""
+    pats = []
+    for sid in (t or {}).get("sessions", []):
+        if not re.fullmatch(r"[0-9a-f-]{36}", sid):
+            continue
+        for p in sorted(glob.glob(os.path.join(CLAUDE_PROJECTS, "*", sid + ".jsonl"))):
+            rel = os.path.relpath(p, CLAUDE_PROJECTS)
+            pats += [f"!/{esc(rel)}", f"!/{esc(rel[:-6])}"]
     return pats + ["*"]
 
 
@@ -282,8 +292,11 @@ def ignore_patterns(f):
     pats = [f"/{esc(p)}" for p in sorted(skip)] + list(f.get("raw", []))
     if f["work"]:
         pats += JUNK + [f"/{esc(r)}" for r in find_repos(f["abs"], skip)]
-    if f.get("talks"):
-        pats += talk_includes()
+    if f.get("travel"):
+        global TRAVEL
+        if TRAVEL is False:
+            TRAVEL = travel()
+        pats += (thread_includes if f["travel"] == "threads" else talk_includes)(TRAVEL)
     return pats
 
 

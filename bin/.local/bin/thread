@@ -218,6 +218,8 @@
                                              projects as the watch tick last fetched them (`fetch`: ask now)
   thread snapshot                            this machine's running threads and lead projects as JSON, for
                                              `peer thread <host> snapshot` from the other machine
+  thread travel --json                       what of the threads here may go to the other machines (insync): no
+                                             security or silent thread, transcripts only of the last 7 days
   thread home [<session>]                    where each thread lives (here or the other machine); with a session
                                              id: exit 1 when that thread moved away (the prompt hook)
   thread release <name> <to-host>            (run by `peer thread <host> release`) stop <name> here after its
@@ -3123,6 +3125,32 @@ def home_check(now=None):
             note = [inbox, "add", "info", "thread", f"thread {name} now lives on {host} (taken over there)"]
         subprocess.run(note, stdin=subprocess.DEVNULL, capture_output=True)
         print(f"'{name}' moved to {host}" + (f" ({info.get('size', 0)} bytes kept)" if info else ""))
+
+
+TRAVEL_DAYS = 7
+
+
+def cmd_travel(args):
+    """`thread travel --json`: what of this machine's threads may leave it, for insync's one-way folders
+    threads-<host> and talks-<host>. State files of every thread but security and silent ones (their files and
+    transcripts stay here; an awake machine still hands them over with `peer export`); transcripts only of those
+    touched in the last TRAVEL_DAYS days and not archived or moved. insync sends none of it when this fails."""
+    names, sessions, now = [], [], time.time()
+    for fm in all_threads(archived=True):
+        name = fm["name"]
+        _, body = read(name)
+        if silent(fm) or security_thread(name, fm, body):
+            continue
+        names.append(name)
+        try:
+            recent = now - os.path.getmtime(os.path.join(DIR, name + ".md")) < TRAVEL_DAYS * 86400
+        except OSError:
+            recent = False
+        if recent and fm.get("status") not in ("archived", "moved") and SESSION_RE.fullmatch(fm.get("session") or ""):
+            sessions.append(fm["session"])
+    if args != ["--json"]:
+        sys.exit("thread travel --json")
+    print(json.dumps({"names": names, "sessions": sessions}))
 
 
 def cmd_home(args):
@@ -6826,6 +6854,8 @@ def main():
         cmd_export(rest)
     elif cmd == "home":
         cmd_home(rest)
+    elif cmd == "travel":
+        cmd_travel(rest)
     elif cmd == "incoming":
         cmd_incoming(rest)
     elif cmd == "handover":
