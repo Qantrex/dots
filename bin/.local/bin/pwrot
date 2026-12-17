@@ -7,14 +7,21 @@
   pwrot copy ENTRY [USER] [--old]   current (or previous) password to the clipboard
   pwrot set ENTRY [USER] [--new]     save what is on the clipboard (e.g. an app password a site
                                      showed you) as the entry's password, then clear the clipboard
+  pwrot done ENTRY [USER]            end a rotation (copy --old then gives the newest history entry again)
   pwrot clear                        clear the clipboard now
   pwrot mark ACCOUNT [--2fa yes|no|app|sms|key] [--rotated yes|DATE] [--mail TEXT]
       update a row of the tracker note (path in ~/.config/pwrot/tracker)
   pwrot status                       counts from the tracker
 
 Secrets never go to stdout or stderr. Needs rbw (unlocked) and wl-clipboard.
+Refuses to change anything unless rbw talks to the server in ~/.config/pwrot/server, and refuses entries whose
+notes `rbw edit` would damage (a line starting with "#", leading blank lines) or that are listed in
+~/.config/pwrot/no-edit (one entry name per line, e.g. entries with a passkey: rbw does not know passkeys).
+After every save it checks that username, notes, TOTP, URIs and fields are unchanged (by hash, nothing printed).
+`copy --old` gives the password from before the first `gen` of a rotation, even after several `gen` runs;
+`pwrot done ENTRY` ends the rotation.
 """
-import argparse, datetime, json, os, re, subprocess, sys
+import argparse, datetime, hashlib, json, os, re, subprocess, sys
 
 TTL = 45
 
@@ -35,6 +42,73 @@ def rbw(*args, input=None, env=None, check=True):
 def ensure_unlocked():
     if subprocess.run(["rbw", "unlocked"], capture_output=True).returncode != 0:
         die("rbw is locked: run `rbw unlock` yourself first")
+
+
+def cfg_lines(name):
+    p = os.path.expanduser(f"~/.config/pwrot/{name}")
+    return [l.strip() for l in open(p)] if os.path.exists(p) else None
+
+
+def ensure_server():
+    want = cfg_lines("server")
+    if not want or not want[0]:
+        die("put the vault URL in ~/.config/pwrot/server first")
+    got = rbw("config", "show").stdout
+    try:
+        url = (json.loads(got).get("base_url") or "").rstrip("/")
+    except ValueError:
+        die("cannot read `rbw config show`")
+    if url != want[0].rstrip("/"):
+        die(f"rbw talks to {url or 'bitwarden.com'}, not {want[0]}: nothing changed")
+
+
+STATE = os.path.expanduser("~/.local/state/pwrot/rotations.json")
+
+
+def state_load():
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {}
+
+
+def state_save(st):
+    os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
+    fd = os.open(STATE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(st, f)
+
+
+def fingerprint(raw):
+    """hash of everything besides the password that an edit must keep"""
+    d = raw.get("data") or {}
+    keep = {"user": d.get("username"), "totp": d.get("totp"), "uris": d.get("uris"),
+            "notes": raw.get("notes"), "fields": raw.get("fields"), "folder": raw.get("folder"), "name": raw.get("name")}
+    return hashlib.sha256(json.dumps(keep, sort_keys=True).encode()).hexdigest()
+
+
+def check_editable(a, raw):
+    if a.entry in (cfg_lines("no-edit") or []):
+        die(f"'{a.entry}' is in ~/.config/pwrot/no-edit (passkey?): change it in the web vault")
+    notes = raw.get("notes") or ""
+    if notes and (notes[0] in "\n\r" or any(l.lstrip().startswith("#") for l in notes.split("\n"))):
+        die("the entry's notes start with a blank line or have a line starting with '#', which `rbw edit` drops: "
+            "fix the notes in the web vault first")
+
+
+def save_verified(a, pw, before):
+    """edit or add, then check the password landed and nothing else changed"""
+    if before:
+        rbw("edit", *entry_args(a), input=pw + "\n" + (before.get("notes") or ""))
+    else:
+        rbw("add", *(["--uri", a.uri] if getattr(a, "uri", None) else []), *entry_args(a), input=pw + "\n")
+    got = get_raw(a)
+    if not got or got["data"].get("password") != pw:
+        die("saving did not verify; check the entry in the web vault")
+    if before and fingerprint(got) != fingerprint(before):
+        die("the password was saved, but username, notes, TOTP, URIs or fields changed: "
+            "compare with the entry's history in the web vault NOW")
+    return got
 
 
 def entry_args(a):
@@ -60,26 +134,28 @@ def to_clipboard(secret, ttl):
 
 def cmd_gen(a):
     ensure_unlocked()
+    ensure_server()
     exists = get_raw(a)
     if not exists and not a.new:
         die(f"no entry '{a.entry}'{' / ' + a.user if a.user else ''}; add --new to create it")
     if exists and a.new:
         die("entry exists; drop --new to rotate it")
+    if exists:
+        check_editable(a, exists)
     gargs = ["generate", str(a.len)] + (["--no-symbols"] if a.no_symbols else [])
     pw = rbw(*gargs).stdout.strip()
     if len(pw) < 12:
         die("generated password looks wrong, nothing saved")
     # rbw add/edit read "password\nnotes" from stdin when it is not a terminal;
     # pass the old notes back so they survive, rbw keeps the old password in its history
-    notes = (exists.get("notes") or "") if exists else ""
+    got = save_verified(a, pw, exists)
     if exists:
-        rbw("edit", *entry_args(a), input=pw + "\n" + notes)
-    else:
-        extra = ["--uri", a.uri] if a.uri else []
-        rbw("add", *extra, *entry_args(a), input=pw + "\n")
-    got = get_raw(a)
-    if not got or got["data"]["password"] != pw:
-        die("saving to Bitwarden did not verify; old password still in place, check `rbw history`")
+        st = state_load()
+        if got["id"] not in st:   # first gen of this rotation: remember which history entry is the old password
+            hist = sorted(got.get("history") or [], key=lambda h: h.get("last_used_date") or "")
+            if hist:
+                st[got["id"]] = hist[-1].get("last_used_date")
+                state_save(st)
     print(f"saved new password for '{a.entry}' to Bitwarden", file=sys.stderr)
     to_clipboard(pw, a.ttl)
 
@@ -90,10 +166,16 @@ def cmd_copy(a):
     if raw is None:
         die("entry not found (give USER when the name is shared)")
     if a.old:
-        hist = raw.get("history") or []
+        hist = sorted(raw.get("history") or [], key=lambda h: h.get("last_used_date") or "")
         if not hist:
             die("no password history for this entry")
-        pw = sorted(hist, key=lambda h: h.get("last_used_date") or "")[-1]["password"]
+        mark = state_load().get(raw["id"])
+        hit = [h for h in hist if mark and h.get("last_used_date") == mark]
+        if mark and not hit:
+            die("the password from before this rotation is no longer in the history; look in the web vault")
+        pw = (hit or hist)[-1]["password"]
+        if not mark:
+            print("no rotation in progress: this is the newest history entry", file=sys.stderr)
     else:
         pw = raw["data"]["password"]
     if not pw:
@@ -107,18 +189,25 @@ def cmd_set(a):
     pw = r.stdout.strip()
     if r.returncode != 0 or not pw or "\n" in pw:
         die("clipboard is empty or has more than one line")
+    ensure_server()
     exists = get_raw(a)
     if not exists and not a.new:
         die("no such entry; add --new to create it")
     if exists:
-        rbw("edit", *entry_args(a), input=pw + "\n" + (exists.get("notes") or ""))
-    else:
-        rbw("add", *entry_args(a), input=pw + "\n")
-    got = get_raw(a)
-    if not got or got["data"]["password"] != pw:
-        die("saving did not verify")
+        check_editable(a, exists)
+    save_verified(a, pw, exists)
     subprocess.run(["wl-copy", "--clear"])
     print(f"saved clipboard as the password of '{a.entry}', clipboard cleared", file=sys.stderr)
+
+
+def cmd_done(a):
+    raw = get_raw(a)
+    if raw is None:
+        die("entry not found")
+    st = state_load()
+    st.pop(raw["id"], None)
+    state_save(st)
+    print(f"rotation of '{a.entry}' closed", file=sys.stderr)
 
 
 def cmd_clear(a):
@@ -169,11 +258,12 @@ def main():
     c.add_argument("--old", action="store_true"); c.add_argument("--ttl", type=int, default=TTL)
     st = sp.add_parser("set"); st.add_argument("entry"); st.add_argument("user", nargs="?"); st.add_argument("--new", action="store_true")
     sp.add_parser("clear")
+    dn = sp.add_parser("done"); dn.add_argument("entry"); dn.add_argument("user", nargs="?")
     m = sp.add_parser("mark"); m.add_argument("account")
     m.add_argument("--2fa", dest="twofa"); m.add_argument("--rotated"); m.add_argument("--mail")
     sp.add_parser("status")
     a = ap.parse_args()
-    {"gen": cmd_gen, "copy": cmd_copy, "set": cmd_set, "clear": cmd_clear, "mark": cmd_mark, "status": cmd_status}[a.cmd](a)
+    {"gen": cmd_gen, "copy": cmd_copy, "set": cmd_set, "clear": cmd_clear, "done": cmd_done, "mark": cmd_mark, "status": cmd_status}[a.cmd](a)
 
 
 if __name__ == "__main__":
