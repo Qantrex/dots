@@ -21,6 +21,7 @@ itself a Syncthing folder, so the config and every machine's manifest (state/<ho
 Local state: ~/.local/state/insync. The hub is reached over ssh for its API (`ssh <hub> curl ...`); nothing
 there is changed except its device list.
 """
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -706,6 +707,13 @@ def settle(c, limit):
 def cmd_tick(args):
     c = load_conf()
     os.makedirs(LOCAL, exist_ok=True)
+    # One tick at a time: the timer and a hand-run tick at the same moment both told the arrival (2026-12-17).
+    lock = open(os.path.join(LOCAL, "tick.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("insync: another tick is running", file=sys.stderr)
+        return
     sp = os.path.join(LOCAL, "status.json")
     prev = read_json(sp, {}) or {}
     now = time.time()
