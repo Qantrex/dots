@@ -14,13 +14,19 @@ say in one line whether they are.
   insync folders                the work folders with their Syncthing state
   insync conflicts              the conflict copies Syncthing kept (both versions stay; keep one, delete the other)
   insync packages               packages the other machine has and this one lacks, as one yay command
+  insync repos                  the git repos carried through the hub, how each stands against the other
+                                machines, and the repos that exist only there
+  insync clone <path>           clone a repo that exists only on the other machine, from the hub, to ~/<path>
   insync vault                  exit 0 when ~/Notes holds what the other machine's vault held at its last
                                 manifest, else one line per kind of difference (vault-sync uses it)
 
 Config: ~/.config/insync/config.json (hosts, hub, work folders and what they leave out). ~/.config/insync is
 itself a Syncthing folder, so the config and every machine's manifest (state/<host>.json) reach all of them.
 Local state: ~/.local/state/insync. The hub is reached over ssh for its API (`ssh <hub> curl ...`); nothing
-there is changed except its device list.
+there is changed except its device list, and the bare repos under repos.hub_root that carry git branches:
+each machine pushes its own into refs/hosts/<host>/heads/* and fetches the others' into refs/remotes/<host>/*;
+a branch here only fast-forwards, never past uncommitted changes, and origin is never touched (except a clone
+whose origin is the other machine itself, which then reads from the hub).
 """
 import fcntl
 import fnmatch
@@ -29,6 +35,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -226,7 +233,10 @@ def folder_list(c):
         fl.append({"id": f"talks-{h}", "label": f"transcripts of {label(c, h)}", "work": False,
                    "travel": "talks" if home else None,
                    "abs": CLAUDE_PROJECTS if home else os.path.join(peer, "projects"),
-                   "type": "sendonly" if home else "receiveonly", "ignore": [], "raw": []})
+                   "type": "sendonly" if home else "receiveonly", "ignore": [], "raw": [],
+                   # A busy transcript is rewritten every few seconds and a long one is 100+ MB: without the
+                   # watcher it travels at most every 10 minutes (a takeover of an awake machine uses peer export).
+                   "watch": False, "rescan": 600})
     return fl
 
 
@@ -409,7 +419,8 @@ def packages():
 
 
 def build_manifest(c):
-    m = {"v": 1, "host": ME, "folders": {}, "vault": vault_files(c), "packages": packages()}
+    m = {"v": 1, "host": ME, "folders": {}, "vault": vault_files(c), "packages": packages(),
+         "repos": {r: i for r in repo_list(c) for i in [repo_info(r)] if i}}
     for f in folder_list(c):
         if not f["work"] or not os.path.isdir(f["abs"]):
             continue
@@ -540,6 +551,11 @@ def evaluate(c, mine=None):
             elif s.get("needFiles"):
                 res["ok"] = False
                 res["problems"].append(f"{fid} still receiving {s['needFiles']} files ({s['needBytes'] // 1048576} MB)")
+    rr = read_json(os.path.join(LOCAL, "repos-result.json"), {}) or {}
+    res["notes"] += rr.get("notes", [])
+    if rr.get("problems"):
+        res["ok"] = False
+        res["problems"] += rr["problems"]
     # Conflict copies: both versions are kept, so it's a note, not a problem; someone picks one and deletes the other.
     conflicts = [f"{fid}/{r}" for fid, mf in mine.get("folders", {}).items()
                  for r in mf.get("files", {}) if ".sync-conflict-" in r]
@@ -586,6 +602,426 @@ def evaluate(c, mine=None):
     return res
 
 
+# ---------------------------------------------------------------- git repos through the hub
+# Every machine pushes its branches into its own namespace of a bare repo on the hub (refs/hosts/<me>/heads/*,
+# forced: it is a mirror of this machine) and fetches the others' into refs/remotes/<host>/*. Never origin,
+# upstreams or another remote. A branch here then moves only by fast-forward: not checked out, or checked out in a
+# clean tree, or in a tree whose files already are exactly the newer commit (a repo inside a folder that another
+# tool syncs gets its files before git does). A branch new on the other machine is created here once; one deleted
+# here stays deleted. Everything else becomes a note. Config, in config.json:
+#   "repos": {"hosts": [machines that take part], "roots": [{"path": "Projects", "depth": 1}, {"path": "x"}],
+#             "skip": [paths], "hub_root": "/srv/sync/git",
+#             "relink": [repos whose install.sh --links runs after they moved],
+#             "settings": {repo: {"file in the repo": "live file under ~"}, compared after it moved, never copied},
+#             "settings_ignore": [top-level keys left out of that compare]}
+# The repos inside work folders are always carried: Syncthing leaves them out (ignore_patterns).
+
+REPO_SKIP = {"node_modules", ".venv", ".uv", "vendor", ".cache", "_archive", ".worktrees", ".stversions"}
+BUSY = {"rebase-merge": "rebase", "rebase-apply": "rebase", "MERGE_HEAD": "merge", "CHERRY_PICK_HEAD": "cherry-pick",
+        "REVERT_HEAD": "revert", "BISECT_LOG": "bisect"}
+
+
+def repos_on(c):
+    rc = c.get("repos") or {}
+    return bool(rc) and bool(c.get("hub")) and ME in rc.get("hosts", [])
+
+
+def repo_list(c):
+    """Paths (relative to HOME) of the repos insync carries: a root that is a repo, or repos below it up to its
+    depth (a .git folder; worktrees and repos inside repos are not walked into), and the repos in work folders."""
+    rc = c.get("repos") or {}
+    skip = {s.strip("/") for s in rc.get("skip", [])}
+    out = []
+    for r in rc.get("roots", []):
+        root = r["path"].strip("/")
+        depth = int(r.get("depth", 0))
+
+        def walk(rel, d):
+            if rel in skip:
+                return
+            ab = os.path.join(HOME, rel)
+            if os.path.isdir(os.path.join(ab, ".git")):
+                out.append(rel)
+                return
+            if d >= depth or os.path.exists(os.path.join(ab, ".git")):
+                return
+            try:
+                names = sorted(os.listdir(ab))
+            except OSError:
+                return
+            for n in names:
+                if n in REPO_SKIP or n.startswith(".") or os.path.islink(os.path.join(ab, n)):
+                    continue
+                if os.path.isdir(os.path.join(ab, n)):
+                    walk(f"{rel}/{n}", d + 1)
+        walk(root, 0)
+    for f in folder_list(c):
+        if f.get("work") and os.path.isdir(f["abs"]):
+            for r in find_repos(f["abs"], {p.strip("/") for p in f.get("ignore", [])}):
+                rel = os.path.relpath(os.path.join(f["abs"], r), HOME)
+                if rel not in skip and os.path.isdir(os.path.join(HOME, rel, ".git")):
+                    out.append(rel)
+    return sorted(set(out))
+
+
+def repo_slug(rel):
+    """The hub repo's name for a path: readable, safe for any shell and path, unique by a short hash."""
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", rel).strip("-.")[:80] or "repo"
+    return f"{base}-{hashlib.sha1(rel.encode()).hexdigest()[:8]}"
+
+
+def hub_root(c):
+    return (c.get("repos") or {}).get("hub_root", "/srv/sync/git")
+
+
+def hub_url(c, rel):
+    root = hub_root(c)
+    if os.environ.get("INSYNC_GIT_LOCAL"):                  # tests: the hub is a folder here
+        return os.path.join(root, repo_slug(rel) + ".git")
+    alias = c["hosts"].get(c["hub"], {}).get("ssh", c["hub"])
+    return f"{alias}:{root}/{repo_slug(rel)}.git"
+
+
+def git_env(c):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    agent = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "ssh-agent.socket")
+    if not env.get("SSH_AUTH_SOCK") and os.path.exists(agent):
+        env["SSH_AUTH_SOCK"] = agent
+    addr = c["hosts"].get(c.get("hub"), {}).get("addr")
+    os.makedirs(CACHE, exist_ok=True)
+    env["GIT_SSH_COMMAND"] = ("ssh -o BatchMode=yes -o ConnectTimeout=8 -o ControlMaster=auto -o ControlPersist=60 "
+                              f"-o ControlPath={CACHE}/ssh-%C" + (f" -o HostName={addr}" if addr else ""))
+    return env
+
+
+def git(repo, *args, env=None, timeout=600):
+    try:
+        p = subprocess.run(["git", "-C", os.path.join(HOME, repo), *args], capture_output=True, text=True,
+                           timeout=timeout, env=env)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", f"git {args[0]}: no answer within {timeout} s"
+
+
+def repo_heads(repo, prefix="refs/heads/"):
+    rc, out, _ = git(repo, "for-each-ref", "--format=%(refname)%09%(objectname)", prefix)
+    if rc:
+        return None
+    return {r[len(prefix):]: sha for r, sha in (l.split("\t") for l in out.splitlines() if l)}
+
+
+def repo_info(repo):
+    """What the manifest says about a repo: its branches, the checked-out one, origin (for `insync clone`) and
+    whether it keeps Git LFS objects."""
+    heads = repo_heads(repo)
+    if heads is None:
+        return None
+    _, head, _ = git(repo, "symbolic-ref", "-q", "--short", "HEAD")
+    _, origin, _ = git(repo, "remote", "get-url", "origin")
+    return {"heads": heads, "head": head, "origin": origin,
+            "lfs": os.path.isdir(os.path.join(HOME, repo, ".git", "lfs", "objects"))}
+
+
+def hub_reachable(c):
+    if os.environ.get("INSYNC_GIT_LOCAL"):
+        return True
+    rc, _, _ = ssh(c, c["hub"], "true", timeout=20)
+    return rc == 0
+
+
+def ensure_hub_repos(c, rels):
+    """Creates the bare repos on the hub that this machine hasn't seen there yet (one ssh for all)."""
+    seen_p = os.path.join(LOCAL, "hub-repos.json")
+    seen = set(read_json(seen_p, []) or [])
+    new = [repo_slug(r) for r in rels if repo_slug(r) not in seen]
+    if not new:
+        return True
+    root = hub_root(c)
+    if os.environ.get("INSYNC_GIT_LOCAL"):
+        for sl in new:
+            if not os.path.isdir(os.path.join(root, sl + ".git")):
+                subprocess.run(["git", "init", "-q", "--bare", os.path.join(root, sl + ".git")], check=True)
+    else:
+        script = "set -e; umask 077; mkdir -p " + root + "; for s in " + " ".join(new) + \
+                 "; do [ -d \"" + root + "/$s.git\" ] || git init -q --bare \"" + root + "/$s.git\"; done"
+        rc, _, err = ssh(c, c["hub"], script, timeout=120)
+        if rc:
+            return False
+    write_json(seen_p, sorted(seen | set(new)))
+    return True
+
+
+def lfs_copy(c, repo, direction):
+    """Git LFS objects next to the hub repo (the hub has no git-lfs): rsync, never deleting, either way."""
+    objs = os.path.join(HOME, repo, ".git", "lfs", "objects")
+    if direction == "up" and not os.path.isdir(objs):
+        return
+    os.makedirs(objs, exist_ok=True)
+    if os.environ.get("INSYNC_GIT_LOCAL"):
+        remote = os.path.join(hub_root(c), repo_slug(repo) + ".lfs") + "/"
+        if direction == "up":
+            os.makedirs(remote, exist_ok=True)
+    else:
+        remote = f"{hub_url(c, repo)[:-4]}.lfs/"
+    pair = [objs + "/", remote] if direction == "up" else [remote, objs + "/"]
+    env = git_env(c)
+    subprocess.run(["rsync", "-a", "--ignore-existing", "-e", env["GIT_SSH_COMMAND"], *pair],
+                   capture_output=True, timeout=1800, env=env)
+
+
+def tree_is(repo, new):
+    """True when the files in the work tree (tracked and untracked, minus .gitignore) are exactly commit <new>."""
+    gd = git(repo, "rev-parse", "--absolute-git-dir")[1]
+    idx = os.path.join(gd, "insync-index")
+    try:
+        shutil.copyfile(os.path.join(gd, "index"), idx)
+    except OSError:
+        return False
+    env = dict(os.environ, GIT_INDEX_FILE=idx)
+    try:
+        if git(repo, "add", "-A", env=env)[0]:
+            return False
+        rc, tree, _ = git(repo, "write-tree", env=env)
+        return rc == 0 and tree == git(repo, "rev-parse", f"{new}^{{tree}}")[1]
+    finally:
+        try:
+            os.remove(idx)
+        except OSError:
+            pass
+
+
+def ff_branch(c, repo, br, new, info, env):
+    """Moves branch <br> to <new> when that is a fast-forward and safe. Returns None when it moved or there is
+    nothing to do, else what stands in the way."""
+    old = info["heads"][br]
+    if old == new:
+        return None
+    if git(repo, "merge-base", "--is-ancestor", new, old)[0] == 0:
+        return None                                          # this machine is ahead: the other one catches up
+    if git(repo, "merge-base", "--is-ancestor", old, new)[0] != 0:
+        return f"{br} went different ways on both machines (merge or rebase by hand)"
+    rc, wt, _ = git(repo, "worktree", "list", "--porcelain")
+    trees = [blk for blk in wt.split("\n\n") if f"branch refs/heads/{br}" in blk.splitlines()]
+    main = os.path.realpath(os.path.join(HOME, repo))
+    if not trees:
+        return None if git(repo, "update-ref", f"refs/heads/{br}", new, old)[0] == 0 else f"{br}: update failed"
+    if any(os.path.realpath(b.splitlines()[0][9:]) != main for b in trees):
+        return f"{br} is newer there, but checked out in another worktree here"
+    if tree_is(repo, new):                                   # the files here already are the newer commit
+        return None if git(repo, "reset", "-q", new)[0] == 0 else f"{br}: update failed"
+    if not git(repo, "status", "--porcelain", "--untracked-files=no")[1]:
+        rc, _, err = git(repo, "merge", "--ff-only", "-q", new, env=env)
+        if rc == 0:
+            return None
+        return f"{br} is newer there, but untracked files here are in the way"
+    return f"{br} is newer there, but has uncommitted changes here"
+
+
+def switch_origin(c, repo, other):
+    """A clone whose origin is the other machine itself (made before insync): origin now reads that machine's
+    branches from the hub, so `git pull` works while it is off. The URL uses the hub's ssh alias as it stands, so
+    a hand-run pull reaches the hub where that alias does (at home); insync's own fetch goes by its Tailscale
+    address everywhere. Returns a line when it switched."""
+    _, url, _ = git(repo, "remote", "get-url", "origin")
+    alias = c["hosts"].get(other, {}).get("ssh", other)
+    if not re.match(rf"^(ssh://)?([^@/]+@)?({re.escape(other)}|{re.escape(alias)})[:/]", url or ""):
+        return None
+    git(repo, "remote", "set-url", "origin", hub_url(c, repo))
+    git(repo, "config", "--replace-all", "remote.origin.fetch", f"+refs/hosts/{other}/heads/*:refs/remotes/origin/*")
+    git(repo, "config", "--replace-all", "remote.origin.push", f"refs/heads/*:refs/hosts/{ME}/heads/*")
+    _, cfg, _ = git(repo, "config", "--get-regexp", r"^branch\..*\.merge$")
+    for line in cfg.splitlines():
+        key, _, ref = line.partition(" ")
+        br = key[len("branch."):-len(".merge")]
+        if git(repo, "config", f"branch.{br}.remote")[1] == "origin" and ref.startswith("refs/heads/"):
+            git(repo, "config", key, f"refs/hosts/{other}/heads/{ref[len('refs/heads/'):]}")
+    return f"{repo}: origin pointed at the {label(c, other)}; it reads from the hub now"
+
+
+def after_move(c, repo):
+    """Follow-ups when a sync moved a repo here (config repos.relink and repos.settings)."""
+    rc = c.get("repos") or {}
+    if repo in rc.get("relink", []) and os.path.exists(os.path.join(HOME, repo, "install.sh")):
+        p = subprocess.run([os.path.join(HOME, repo, "install.sh"), "--links", "--yes"], capture_output=True,
+                           text=True, timeout=600)
+        if p.returncode:
+            return f"{repo} moved, but install.sh --links failed ({p.returncode})"
+    out = []
+    for saved_rel, live_rel in (rc.get("settings", {}).get(repo) or {}).items():
+        saved = read_json(os.path.join(HOME, repo, saved_rel))
+        live = read_json(os.path.join(HOME, live_rel))
+        if not isinstance(saved, dict) or not isinstance(live, dict):
+            out.append(f"{repo}: {saved_rel} or ~/{live_rel} can't be read to compare")
+            continue
+        skip = set(rc.get("settings_ignore", []))
+        keys = sorted(k for k in set(saved) | set(live) if k not in skip and saved.get(k) != live.get(k))
+        if keys:
+            out.append(f"{repo}: {saved_rel} differs from ~/{live_rel} in {', '.join(keys)} (not copied: take "
+                       f"what fits by hand)")
+    return "; ".join(out) or None
+
+
+def sync_repos(c, say=lambda *_: None):
+    """Push, fetch, fast-forward. Returns {"notes", "problems", "tell"} and stores it for the arrival line; "tell"
+    are one-off lines for the main chat."""
+    out = {"notes": [], "problems": [], "tell": [], "at": int(time.time())}
+    res_p = os.path.join(LOCAL, "repos-result.json")
+    if not repos_on(c):
+        write_json(res_p, out)
+        return out
+    rels = repo_list(c)
+    env = git_env(c)
+    state_p = os.path.join(LOCAL, "repos.json")
+    state = read_json(state_p, {}) or {}
+    pushed = state.setdefault("pushed", {})
+    known = state.setdefault("known", {})
+    hub = {"ok": None}
+
+    def need_hub():
+        if hub["ok"] is None:
+            hub["ok"] = hub_reachable(c) and ensure_hub_repos(c, rels)
+        return hub["ok"]
+
+    theirs_all = {h: (peer_manifest(h)[0] or {}).get("repos") or {} for h in others(c)}
+    failed = []
+    for rel in rels:
+        info = repo_info(rel)
+        if info is None:
+            continue
+        gd = os.path.join(HOME, rel, ".git")
+        busy = [b for b in BUSY if os.path.exists(os.path.join(gd, b))]
+        if pushed.get(rel) != info["heads"]:
+            if not need_hub():
+                break
+            rc, _, err = git(rel, "push", "--no-verify", "--prune", "-q", hub_url(c, rel),
+                             f"+refs/heads/*:refs/hosts/{ME}/heads/*", env=env)
+            if rc == 0:
+                pushed[rel] = info["heads"]
+                lfs_copy(c, rel, "up")
+            else:
+                failed.append(rel)
+                say(f"push {rel}: {err[-200:]}")
+        for h, theirs_repos in theirs_all.items():
+            theirs = theirs_repos.get(rel)
+            if not theirs:
+                continue
+            lab = label(c, h)
+            have = repo_heads(rel, f"refs/remotes/{h}/") or {}
+            if have != theirs.get("heads"):
+                if not need_hub():
+                    break
+                rc, _, err = git(rel, "fetch", "--no-tags", "--prune", "-q", hub_url(c, rel),
+                                 f"+refs/hosts/{h}/heads/*:refs/remotes/{h}/*", env=env)
+                if rc:
+                    failed.append(rel)
+                    say(f"fetch {rel}: {err[-200:]}")
+                    continue
+                if theirs.get("lfs"):
+                    lfs_copy(c, rel, "down")
+                have = repo_heads(rel, f"refs/remotes/{h}/") or {}
+            if busy:
+                out["notes"].append(f"{rel}: left alone while a {BUSY[busy[0]]} is in progress here")
+                continue
+            seen = set(known.setdefault(rel, {}).get(h, []))
+            moved = False
+            for br, new in sorted(have.items()):
+                if br in info["heads"]:
+                    before = info["heads"][br]
+                    why = ff_branch(c, rel, br, new, info, env)
+                    if why:
+                        out["notes"].append(f"{rel}: {why}")
+                    elif before != new and git(rel, "rev-parse", f"refs/heads/{br}")[1] == new:
+                        moved = True
+                elif br not in seen:                         # new there: created here once (not checked out)
+                    git(rel, "update-ref", f"refs/heads/{br}", new, "")
+            known[rel][h] = sorted(have)
+            if theirs.get("head") and info.get("head") and theirs["head"] != info["head"]:
+                out["notes"].append(f"{rel}: the {lab} is on branch {theirs['head']}, this machine on {info['head']}")
+            line = switch_origin(c, rel, h)
+            if line:
+                say(line)
+                out["tell"].append(line)
+            if moved:
+                extra = after_move(c, rel)
+                if extra:
+                    out["notes"].append(extra)
+        if hub["ok"] is False:
+            break
+    if hub["ok"] is False:
+        out["notes"].append("git repos not carried: the hub can't be reached")
+    mine = set(rels)
+    for h, theirs_repos in theirs_all.items():
+        only = [r for r in theirs_repos if r not in mine and not os.path.exists(os.path.join(HOME, r))]
+        if only:
+            out["notes"].append(f"{len(only)} repos only on the {label(c, h)} (insync repos)")
+    if failed:
+        out["problems"].append(f"{len(set(failed))} git repos didn't reach the hub ({short_list(sorted(set(failed)))})")
+    write_json(state_p, state)
+    write_json(res_p, {k: v for k, v in out.items() if k != "tell"})
+    return out
+
+
+def cmd_repos(args):
+    """`insync repos`: every repo carried, how it stands against the other machines, and the ones only there."""
+    c = load_conf()
+    if not repos_on(c):
+        print("git repos are not carried on this machine (repos.hosts in the config)")
+        return
+    mine = set(repo_list(c))
+    for rel in sorted(mine):
+        info = repo_info(rel) or {"heads": {}}
+        parts = []
+        for h in others(c):
+            have = repo_heads(rel, f"refs/remotes/{h}/") or {}
+            diff = [b for b in info["heads"] if b in have and have[b] != info["heads"][b]]
+            parts.append(f"{label(c, h)}: " + (f"differs on {', '.join(diff)}" if diff else "same"))
+        print(f"{rel}  ({'; '.join(parts)})")
+    for h in others(c):
+        theirs = (peer_manifest(h)[0] or {}).get("repos") or {}
+        only = sorted(r for r in theirs if r not in mine and not os.path.exists(os.path.join(HOME, r)))
+        if only:
+            print(f"\nOnly on the {label(c, h)} (insync clone <path>):")
+            for r in only:
+                print(f"  {r}")
+
+
+def cmd_clone(args):
+    """`insync clone <path>`: a repo that exists only on the other machine, from the hub, into the same path."""
+    c = load_conf()
+    if len(args) != 1:
+        die("insync clone <path relative to home>")
+    rel = args[0].strip("/")
+    src = None
+    for h in others(c):
+        info = ((peer_manifest(h)[0] or {}).get("repos") or {}).get(rel)
+        if info:
+            src = (h, info)
+            break
+    if not src:
+        die(f"no other machine reports a repo at ~/{rel}")
+    h, info = src
+    dest = os.path.join(HOME, rel)
+    if os.path.exists(dest):
+        die(f"~/{rel} exists already")
+    os.makedirs(dest)
+    env = git_env(c)
+    for cmd in (["init", "-q"], ["fetch", "--no-tags", "-q", hub_url(c, rel), f"+refs/hosts/{h}/heads/*:refs/remotes/{h}/*"]):
+        rc, _, err = git(rel, *cmd, env=env)
+        if rc:
+            die(f"git {cmd[0]} failed: {err[-300:]}")
+    if info.get("lfs"):
+        lfs_copy(c, rel, "down")
+    head = info.get("head") or sorted(info["heads"])[0]
+    git(rel, "checkout", "-q", "-b", head, f"refs/remotes/{h}/{head}")
+    for br in info["heads"]:
+        if br != head:
+            git(rel, "branch", "-q", br, f"refs/remotes/{h}/{br}")
+    if info.get("origin"):
+        git(rel, "remote", "add", "origin", info["origin"])
+        switch_origin(c, rel, h)
+    print(f"cloned ~/{rel} from the hub (the {label(c, h)}'s branches, {head} checked out)")
+
+
 # ---------------------------------------------------------------- setup
 
 def device_id_local():
@@ -625,7 +1061,7 @@ def ensure_folder(c, f, devs):
     versioning = ({"type": "trashcan", "params": {"cleanoutDays": str(VERSIONS_DAYS)}} if f["work"]
                   else {"type": "", "params": {}})
     want = {"id": f["id"], "label": f.get("label", f["id"]), "path": f["abs"], "type": f.get("type", "sendreceive"),
-            "devices": [{"deviceID": d} for d in devs], "fsWatcherEnabled": True, "rescanIntervalS": 3600,
+            "devices": [{"deviceID": d} for d in devs], "fsWatcherEnabled": f.get("watch", True), "rescanIntervalS": f.get("rescan", 3600),
             "versioning": versioning, "maxConflicts": 10}
     have = {x["id"]: x for x in rest("GET", "/rest/config/folders")}
     if f["id"] not in have:
@@ -642,6 +1078,9 @@ def ensure_folder(c, f, devs):
         patch["versioning"] = versioning
     if cur.get("type") != want["type"]:
         patch["type"] = want["type"]
+    for k in ("fsWatcherEnabled", "rescanIntervalS"):
+        if cur.get(k) != want[k]:
+            patch[k] = want[k]
     if patch:
         rest("PATCH", f"/rest/config/folders/{f['id']}", patch)
         return "updated"
@@ -795,6 +1234,11 @@ def cmd_tick(args):
             write_ignores(f)
     if arrival:
         settle(c, SETTLE)
+    try:
+        for line in sync_repos(c, say=lambda t: print(f"insync: {t}", file=sys.stderr))["tell"]:
+            inbox(line)
+    except Exception as e:
+        write_json(os.path.join(LOCAL, "repos-result.json"), {"notes": [], "problems": [f"git repos: {e}"[:200]]})
     m = build_manifest(c)
     publish(c, m)
     res = evaluate(c, m)
@@ -857,6 +1301,11 @@ def cmd_vault(args):
     c = load_conf()
     mine = {"vault": vault_files(c)}
     bad = False
+    rr = read_json(os.path.join(LOCAL, "repos-result.json"), {}) or {}
+    res["notes"] += rr.get("notes", [])
+    if rr.get("problems"):
+        res["ok"] = False
+        res["problems"] += rr["problems"]
     # Conflict copies: both versions are kept, so it's a note, not a problem; someone picks one and deletes the other.
     conflicts = [f"{fid}/{r}" for fid, mf in mine.get("folders", {}).items()
                  for r in mf.get("files", {}) if ".sync-conflict-" in r]
@@ -879,7 +1328,7 @@ def main():
         print(__doc__.strip())
         return
     cmds = {"setup": cmd_setup, "status": cmd_status, "tick": cmd_tick, "folders": cmd_folders, "conflicts": cmd_conflicts,
-            "packages": cmd_packages, "vault": cmd_vault,
+            "packages": cmd_packages, "vault": cmd_vault, "repos": cmd_repos, "clone": cmd_clone,
             "manifest": lambda _: print(json.dumps(build_manifest(load_conf()), indent=1))}
     if a[0] not in cmds:
         die(f"unknown command {a[0]} (insync --help)", 2)
