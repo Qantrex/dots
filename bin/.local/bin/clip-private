@@ -4,9 +4,9 @@
 # The watcher is the one started in hypr autostart.lua: wl-paste --type text --watch cliphist store
 set -u
 PAT='wl-paste --type text +--watch cliphist store'
-running() { pgrep -u "$USER" -f "$PAT" >/dev/null; }
+running() { pgrep -u "$(id -u)" -f "$PAT" >/dev/null; }
 say() { notify-send -a clipboard "Clipboard" "$1" 2>/dev/null; echo "$1"; }
-on()  { pkill -u "$USER" -f "$PAT"; wl-copy --clear; say "private: history paused"; }
+on()  { pkill -u "$(id -u)" -f "$PAT"; wl-copy --clear; say "private: history paused"; }
 off() { wl-copy --clear; sleep 0.3; running || setsid -f wl-paste --type text --watch cliphist store >/dev/null 2>&1; say "history records again"; }
 case "${1:-toggle}" in
   on) on ;;
