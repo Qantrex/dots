@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """pwrot: rotate website passwords with rbw without ever printing them.
 
+  NOTE: gen and set are switched off since the move to Vaultwarden (rbw cannot write entries that have their
+  own key); save new passwords with the browser extension, then use check/copy/mark.
+
+  pwrot check ENTRY [USER]   sync, then say whether the clipboard equals the saved password (nothing printed)
   pwrot gen ENTRY [USER] [--len N] [--no-symbols] [--new] [--uri URI]
       new random password, saved to Bitwarden first (old one stays in its history),
       then put on the clipboard as sensitive (cliphist skips it), cleared after --ttl s
@@ -155,7 +159,29 @@ def to_clipboard(secret, ttl):
     print(f"on the clipboard (sensitive), cleared in {ttl} s or with `pwrot clear`", file=sys.stderr)
 
 
+WRITE_OFF = ("rbw 1.15 cannot safely write to Vaultwarden (entries with their own key would lose username, TOTP and "
+             "history): generate and save the new password with the browser extension or web vault, then `pwrot check`")
+
+
+def cmd_check(a):
+    """compare the clipboard with the saved password, by hash; prints only same/different"""
+    ensure_unlocked()
+    sync()
+    raw = get_raw(a)
+    if raw is None:
+        die("entry not found")
+    r = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True)
+    clip = r.stdout.strip() if r.returncode == 0 else ""
+    if not clip:
+        die("clipboard is empty: copy the password the site has (or the one you are about to submit) first")
+    h = lambda x: hashlib.sha256(x.encode()).digest()
+    same = h(clip) == h((raw.get("data") or {}).get("password") or "")
+    print("same: the vault holds this password" if same else "DIFFERENT: the vault does not hold this password")
+    sys.exit(0 if same else 3)
+
+
 def cmd_gen(a):
+    die(WRITE_OFF)
     ensure_unlocked()
     ensure_server()
     sync()
@@ -194,7 +220,8 @@ def cmd_copy(a):
             die("the password from before this rotation is no longer in the history; look in the web vault")
         pw = (hit or hist)[-1]["password"]
         if not mark:
-            print("no rotation in progress: this is the newest history entry", file=sys.stderr)
+            print("no rotation marker: this is the newest history entry, which is the old password only after ONE "
+                  "save; after several, pick it from the entry's history in the web vault", file=sys.stderr)
     else:
         pw = raw["data"]["password"]
     if not pw:
@@ -203,6 +230,7 @@ def cmd_copy(a):
 
 
 def cmd_set(a):
+    die(WRITE_OFF)
     ensure_unlocked()
     r = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True)
     pw = r.stdout.strip()
@@ -278,12 +306,13 @@ def main():
     c.add_argument("--old", action="store_true"); c.add_argument("--ttl", type=int, default=TTL)
     st = sp.add_parser("set"); st.add_argument("entry"); st.add_argument("user", nargs="?"); st.add_argument("--new", action="store_true")
     sp.add_parser("clear")
+    ck = sp.add_parser("check"); ck.add_argument("entry"); ck.add_argument("user", nargs="?")
     dn = sp.add_parser("done"); dn.add_argument("entry"); dn.add_argument("user", nargs="?")
     m = sp.add_parser("mark"); m.add_argument("account")
     m.add_argument("--2fa", dest="twofa"); m.add_argument("--rotated"); m.add_argument("--mail")
     sp.add_parser("status")
     a = ap.parse_args()
-    {"gen": cmd_gen, "copy": cmd_copy, "set": cmd_set, "clear": cmd_clear, "done": cmd_done, "mark": cmd_mark, "status": cmd_status}[a.cmd](a)
+    {"gen": cmd_gen, "copy": cmd_copy, "set": cmd_set, "clear": cmd_clear, "done": cmd_done, "check": cmd_check, "mark": cmd_mark, "status": cmd_status}[a.cmd](a)
 
 
 if __name__ == "__main__":
