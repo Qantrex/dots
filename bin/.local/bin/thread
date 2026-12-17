@@ -4273,8 +4273,9 @@ def vault_link(real):
 
 DOWNLOADS = os.path.join(HOME, "Downloads") + "/"
 SECRET_DIRS = tuple(os.path.join(HOME, d) + "/" for d in (".config", ".ssh", ".gnupg"))
-SECRET_NAME = re.compile(r"recovery|export|secret|key|token|passw|backup-code|2fa|totp|seed|vault|rescue|credential"
-                         r"|\.(pem|kdbx|gpg|asc|p12|pfx)$|\.env\b", re.I)
+# Two-word names with any separator or none (backup_code, "backup codes", backupcodes; 2026-12-17 only "backup-code").
+SECRET_NAME = re.compile(r"recovery|export|secret|key|token|pass(w|phrase|code)|backup[-_. ]?codes?|2fa|(?<![a-z])mfa"
+                         r"|totp|seed|vault|rescue|credential|\.(pem|kdbx|gpg|asc|p12|pfx)$|\.env\b", re.I)
 SECURITY_WORK = re.compile(r"secur|cyber|incident|recover|compromis|exploit|pentest|password|credential", re.I)
 SECURITY_GOAL = re.compile(r"\bincident|compromis|hacked|account recovery|recovery case|personal security", re.I)
 

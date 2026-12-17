@@ -2541,7 +2541,9 @@ class ResultCardTest(unittest.TestCase):
 
     def test_secret_looking_names_and_owner_only_files_stay_out(self):
         names = ["api-token.txt", "Backup-Codes.txt", "server.pem", "db.kdbx", ".env", "notes.gpg", "my-2FA.png",
-                 "vault-export.json", "seed.txt", "passwords.csv", "credentials.json", "cert.p12", "id.key"]
+                 "vault-export.json", "seed.txt", "passwords.csv", "credentials.json", "cert.p12", "id.key",
+                 "mail_backup_code.txt", "backup.codes.pdf", "BackupCodes.txt", "passphrase.txt", "phone-passcode.txt",
+                 "github_mfa.txt"]
         paths = [self.put(self.scratch, n) for n in names]
         paths.append(self.put(self.scratch, "plain.txt", 0o600))           # only its owner may read it
         paths.append(self.put(os.path.join(self.e.dir, ".config", "tool"), "settings.json"))
