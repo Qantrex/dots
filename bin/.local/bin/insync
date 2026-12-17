@@ -37,12 +37,14 @@ import fcntl
 import fnmatch
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+from importlib.machinery import SourceFileLoader
 import sys
 import time
 import urllib.error
@@ -732,7 +734,7 @@ def repo_info(repo):
     _, head, _ = git(repo, "symbolic-ref", "-q", "--short", "HEAD")
     _, origin, _ = git(repo, "remote", "get-url", "origin")
     return {"heads": heads, "head": head, "origin": origin,
-            "lfs": os.path.isdir(os.path.join(HOME, repo, ".git", "lfs", "objects"))}
+            "lfs": os.path.isdir(os.path.join(HOME, repo, ".git", "lfs", "objects")), "snap": snap_manifest(repo)}
 
 
 def hub_reachable(c):
@@ -786,23 +788,8 @@ def lfs_copy(c, repo, direction):
 def tree_is(repo, new):
     """None unless the files in the work tree (tracked and untracked, minus .gitignore) have exactly the content of
     commit <new>; else the paths whose mode alone differs (a tool that syncs files may drop the executable bit)."""
-    gd = git(repo, "rev-parse", "--absolute-git-dir")[1]
-    idx = os.path.join(gd, "insync-index")
-    try:
-        shutil.copyfile(os.path.join(gd, "index"), idx)
-    except OSError:
-        return None
-    env = dict(os.environ, GIT_INDEX_FILE=idx)
-    try:
-        if git(repo, "add", "-A", env=env)[0]:
-            return None
-        rc, tree, _ = git(repo, "write-tree", env=env)
-    finally:
-        try:
-            os.remove(idx)
-        except OSError:
-            pass
-    if rc:
+    tree = index_tree(repo)
+    if not tree:
         return None
     rc, raw, _ = git(repo, "diff-tree", "-r", "-z", tree, f"{new}^{{tree}}")
     if rc:
@@ -893,6 +880,322 @@ def after_move(c, repo):
     return "; ".join(out) or None
 
 
+# ---- uncommitted work (stage 5) ----
+SNAP_FILE_MAX = 50 << 20        # an untracked or changed file this big keeps the whole snapshot here
+SNAP_UNTRACKED_MAX = 200 << 20  # untracked files this big in all, too
+SNAP_TEXT_MAX = 2 << 20         # changed files up to this size are scanned for secrets
+SNAP_ID = {"GIT_AUTHOR_NAME": "insync", "GIT_AUTHOR_EMAIL": "insync@localhost", "GIT_COMMITTER_NAME": "insync",
+           "GIT_COMMITTER_EMAIL": "insync@localhost"}
+SENSITIVE = None                # thread's SECRET_NAME, loaded once (False: it can't be read)
+
+
+def snap_mode(c):
+    m = (c.get("repos") or {}).get("snapshots", "off")
+    return m if m in ("on", "report") else "off"
+
+
+def snap_path():
+    return os.path.join(LOCAL, "snapshots.json")
+
+
+def snap_no_apply(c, rel):
+    """Repos whose uncommitted work is never written here: their files run live (relink, settings)."""
+    rc = c.get("repos") or {}
+    return rel in set(rc.get("relink", [])) | set(rc.get("settings", {})) | set(rc.get("snapshots_no_apply", []))
+
+
+def travel_keep():
+    """Folders of the security and silent threads here (`thread travel --json`), or None when it can't say."""
+    global TRAVEL
+    if TRAVEL is False:
+        TRAVEL = travel()
+    if not TRAVEL or not isinstance(TRAVEL.get("keep"), list):
+        return None
+    return [os.path.realpath(k) for k in TRAVEL["keep"] if isinstance(k, str) and k]
+
+
+def snap_skip(c, rel):
+    """True when the uncommitted work of <rel> never leaves this machine: config repos.snapshots_skip, or a security
+    or silent thread works in or around it (or `thread travel` can't say)."""
+    for p in (c.get("repos") or {}).get("snapshots_skip", []):
+        p = p.strip("/")
+        if rel == p or rel.startswith(p + "/"):
+            return True
+    keep = travel_keep()
+    if keep is None:
+        return True
+    ab, home = os.path.realpath(os.path.join(HOME, rel)), os.path.realpath(HOME)
+    return any(k == home or ab == k or ab.startswith(k + "/") or k.startswith(ab + "/") for k in keep)
+
+
+def secret_name(repo, path):
+    """A new file whose name looks secret (thread's SECRET_NAME on its path inside the repo; thread sits next to this
+    script) or that only its owner may read. True when that can't be told."""
+    global SENSITIVE
+    if SENSITIVE is None:
+        try:
+            here = os.path.dirname(os.path.realpath(__file__))
+            spec = importlib.util.spec_from_loader("insync_thread",
+                                                   SourceFileLoader("insync_thread", os.path.join(here, "thread")))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            SENSITIVE = mod.SECRET_NAME
+        except Exception:
+            SENSITIVE = False
+    if not SENSITIVE or any(SENSITIVE.search(part) for part in path.split("/")):
+        return True
+    try:
+        return not os.lstat(os.path.join(HOME, repo, path)).st_mode & 0o044
+    except OSError:
+        return True
+
+
+def index_tree(repo):
+    """The files in the work tree (tracked and untracked, minus .gitignore) as a tree, through a copy of the
+    index, so the real one stays as it is. None when git fails."""
+    gd = git(repo, "rev-parse", "--absolute-git-dir")[1]
+    idx = os.path.join(gd, "insync-index")
+    try:
+        shutil.copyfile(os.path.join(gd, "index"), idx)
+    except OSError:
+        return None
+    env = dict(os.environ, GIT_INDEX_FILE=idx)
+    try:
+        if git(repo, "add", "-A", env=env)[0]:
+            return None
+        rc, tree, _ = git(repo, "write-tree", env=env)
+    finally:
+        try:
+            os.remove(idx)
+        except OSError:
+            pass
+    return tree if rc == 0 else None
+
+
+def worktree(repo):
+    """(tree, None) for the work tree as index_tree has it, or (None, why) when untracked files are too big."""
+    rc, out, _ = git(repo, "ls-files", "-o", "--exclude-standard", "-z")
+    if rc:
+        return None, "git can't list its files"
+    total = 0
+    for p in out.split("\0"):
+        if not p:
+            continue
+        try:
+            n = os.lstat(os.path.join(HOME, repo, p)).st_size
+        except OSError:
+            continue
+        if n > SNAP_FILE_MAX:
+            return None, f"an untracked file is over {SNAP_FILE_MAX >> 20} MB"
+        total += n
+    if total > SNAP_UNTRACKED_MAX:
+        return None, f"untracked files over {SNAP_UNTRACKED_MAX >> 20} MB in all"
+    tree = index_tree(repo)
+    return (tree, None) if tree else (None, "git can't read its files")
+
+
+def changed(repo, a, b):
+    """[(status, blob, path)] between two trees, no renames."""
+    rc, raw, _ = git(repo, "diff-tree", "-r", "-z", "--no-renames", a, b)
+    if rc:
+        return None
+    parts = raw.split("\0")
+    out = []
+    for meta, path in zip(parts[0::2], parts[1::2]):
+        f = meta.lstrip(":").split()
+        if len(f) >= 5:
+            out.append((f[4], f[3], path))
+    return out
+
+
+def snap_check(repo, head_tree, tree):
+    """Why this work stays here, or None: a changed file that looks secret by name or content, is too big, or
+    goes through a filter (Git LFS: its objects don't travel with a snapshot). Names only of new files: a tracked
+    one is on the hub with its commits already."""
+    ch = changed(repo, head_tree, tree)
+    if ch is None:
+        return "git can't compare its files"
+    new = [(blob, path) for st, blob, path in ch if st[0] in "AMT"]
+    for st, _, path in ch:
+        if st[0] == "A" and secret_name(repo, path):
+            return "a new file's name looks secret"
+    if new:
+        rc, out, _ = git(repo, "check-attr", "-z", "filter", "--", *[p for _, p in new])
+        vals = out.split("\0")
+        if rc or any(v not in ("unspecified", "unset", "") for v in vals[2::3]):
+            return "Git LFS or filtered files changed"
+    for blob, path in new:
+        rc, size, _ = git(repo, "cat-file", "-s", blob)
+        if rc or not size.isdigit():
+            return "git can't read a changed file"
+        if int(size) > SNAP_FILE_MAX:
+            return f"a changed file is over {SNAP_FILE_MAX >> 20} MB"
+        if int(size) <= SNAP_TEXT_MAX:
+            p = subprocess.run(["git", "-C", os.path.join(HOME, repo), "cat-file", "blob", blob], capture_output=True)
+            if p.returncode or SECRET_RE.search(p.stdout.decode("utf-8", "replace")):
+                return "a changed file looks like it holds a secret"
+    return None
+
+
+def rev(repo, what):
+    rc, out, _ = git(repo, "rev-parse", "-q", "--verify", what)
+    return out if rc == 0 and out else None
+
+
+def make_snapshot(c, rel, st, need_hub, env):
+    """This machine's uncommitted work in <rel>, kept as a commit on the hub (refs/hosts/<me>/snapshot, never on a
+    branch) and described in st[rel]["pub"] for the manifest: clean, dirty, same (the files are the snapshot taken
+    from the other machine), withheld (with why) or kept."""
+    s = st.setdefault(rel, {})
+    if snap_skip(c, rel):
+        s["pub"] = {"state": "kept"}
+        return
+    gd = os.path.join(HOME, rel, ".git")
+    busy = [b for b in BUSY if os.path.exists(os.path.join(gd, b))]
+    if busy:
+        s["pub"] = {"state": "withheld", "why": f"a {BUSY[busy[0]]} is in progress there"}
+        return
+    _, branch, _ = git(rel, "symbolic-ref", "-q", "--short", "HEAD")
+    head = rev(rel, "HEAD")
+    if not branch or not head:
+        s["pub"] = {"state": "withheld", "why": "no branch is checked out there"}
+        return
+    rc, out, _ = git(rel, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all")
+    if rc:
+        s["pub"] = {"state": "withheld", "why": "git status failed there"}
+        return
+    head_tree = rev(rel, "HEAD^{tree}")
+    tree, why = (None, None) if not out else worktree(rel)
+    if not out or tree == head_tree:
+        s["pub"] = {"state": "clean", "base": head, "branch": branch}
+        return
+    why = why or snap_check(rel, head_tree, tree)
+    if why:
+        s["pub"] = {"state": "withheld", "why": why}
+        return
+    last = s.get("last") or {}
+    if last.get("host") and last.get("tree") == tree and last.get("base") == head:
+        s["pub"] = {"state": "same", "commit": last["commit"], "base": head, "branch": branch}
+        return                                               # the files are the snapshot taken from there
+    pub = s.get("pub") or {}
+    if not (pub.get("state") == "dirty" and pub.get("tree") == tree and pub.get("base") == head):
+        frm = last.get("commit") if last.get("commit") and rev(rel, last["commit"] + "^{commit}") else None
+        rc, commit, err = git(rel, "commit-tree", tree, "-p", head, *(["-p", frm] if frm else []), "-m",
+                              f"insync: uncommitted work on {ME}", env=dict(os.environ, **SNAP_ID))
+        if rc:
+            s["pub"] = {"state": "withheld", "why": "git commit-tree failed there"}
+            return
+        git(rel, "update-ref", "refs/insync/snapshot", commit)
+        pub = s["pub"] = {"state": "dirty", "commit": commit, "base": head, "branch": branch, "tree": tree,
+                          "from": frm, "at": int(time.time()), "pushed": False}
+        s["last"] = {"commit": commit, "tree": tree, "base": head}
+    if not pub.get("pushed") and need_hub():
+        rc, _, err = git(rel, "push", "--no-verify", "-q", "-f", hub_url(c, rel),
+                         f"{pub['commit']}:refs/hosts/{ME}/snapshot", env=env)
+        pub["pushed"] = rc == 0
+
+
+def snap_manifest(rel):
+    """What the manifest says about the uncommitted work in <rel> (a dirty one only once it is on the hub)."""
+    pub = ((read_json(snap_path(), {}) or {}).get(rel) or {}).get("pub")
+    if not pub or pub.get("state") == "dirty" and not pub.get("pushed"):
+        return None
+    return {k: v for k, v in pub.items() if k != "pushed"}
+
+
+def take_snapshot(c, rel, h, snap, st, need_hub, env, out, mode):
+    """Brings the other machine's uncommitted work in <rel> here when nothing here is in the way: the files here
+    are their commit as it is, or the snapshot their work grew from. Never twice, never over changes made here;
+    otherwise one note says why."""
+    s = st.setdefault(rel, {})
+    lab = label(c, h)
+    taken = s.setdefault("taken", [])
+    state = (snap or {}).get("state")
+    if state == "withheld":
+        out["notes"].append(f"{rel}: uncommitted work on the {lab} not brought: {snap.get('why')}")
+        return
+    last = s.get("last") or {}
+    if state == "clean":
+        # Dropped there: what came from there stays here, said once.
+        if last.get("host") == h and snap.get("base") == last.get("base") == rev(rel, "HEAD") \
+                and last.get("commit") not in s.setdefault("told", []) and worktree(rel)[0] == last.get("tree"):
+            out["tell"].append(f"{rel}: the {lab} dropped the uncommitted changes it had; the copy here keeps them")
+            s["told"] = (s["told"] + [last["commit"]])[-20:]
+        return
+    if state != "dirty" or snap.get("commit") in taken:
+        return
+    want, base = snap["commit"], snap.get("base")
+    why = lambda w: out["notes"].append(f"{rel}: uncommitted work on the {lab} not brought: {w}")
+    if not need_hub():
+        return
+    rc, _, _ = git(rel, "fetch", "--no-tags", "-q", hub_url(c, rel), f"+refs/hosts/{h}/snapshot:refs/insync/{h}/snapshot",
+                   env=env)
+    if rc or rev(rel, f"refs/insync/{h}/snapshot") != want:
+        return                                               # the hub has another one by now: the next tick
+    ts = rev(rel, want + "^{tree}")
+    if snap_no_apply(c, rel):
+        return why(f"its files run live here (to look: git -C ~/{rel} diff HEAD refs/insync/{h}/snapshot)")
+    gd = os.path.join(HOME, rel, ".git")
+    busy = [b for b in BUSY if os.path.exists(os.path.join(gd, b))]
+    if busy:
+        return why(f"a {BUSY[busy[0]]} is in progress here")
+    _, branch, _ = git(rel, "symbolic-ref", "-q", "--short", "HEAD")
+    head = rev(rel, "HEAD")
+    if branch != snap.get("branch"):
+        return why(f"it is on branch {snap.get('branch')} there, {branch or 'no branch'} here")
+    w, w_why = worktree(rel)
+    if not w:
+        return why(f"{w_why} here")
+    forward = base != head and rev(rel, f"{base}^{{commit}}") and \
+        git(rel, "merge-base", "--is-ancestor", head, base)[0] == 0
+    if base != head and not forward:
+        return why("it is on another commit there (commit or pull here first)")
+    frm = snap.get("from")
+    frm_tree = rev(rel, f"{frm}^{{tree}}") if frm else None
+    record = {"commit": want, "tree": ts, "base": base, "host": h}
+
+    def moved_note():
+        out["notes"][:] = [n for n in out["notes"] if not n.startswith(f"{rel}: {branch} is newer there")]
+
+    if w == ts:                                              # the files here are theirs already
+        if forward and mode == "on":
+            if git(rel, "reset", "-q", base)[0]:
+                return why("git reset failed here")
+            moved_note()
+        if mode == "on" or not forward:
+            s["last"], s["taken"] = record, (taken + [want])[-50:]
+        return
+    if not (w == rev(rel, "HEAD^{tree}") and base == head or w == frm_tree):
+        return why("this copy has uncommitted changes of its own")
+    n = len(changed(rel, w, ts) or [])
+    if mode != "on":
+        out["notes"].append(f"{rel}: {n} uncommitted changes on the {lab} would come here (snapshots: report)")
+        return
+    if w != rev(rel, "HEAD^{tree}"):                         # what was here stays reachable
+        keep = git(rel, "commit-tree", w, "-p", head, "-m", "insync: before taking a snapshot",
+                   env=dict(os.environ, **SNAP_ID))[1]
+        if keep:
+            git(rel, "update-ref", "refs/insync/before-take", keep)
+    if forward and git(rel, "reset", "-q", base)[0]:
+        return why("git reset failed here")
+    root = os.path.join(HOME, rel)
+    patch = subprocess.run(["git", "-C", root, "diff", "--no-renames", "--binary", w, ts], capture_output=True)
+    p = subprocess.run(["git", "-C", root, "apply", "--whitespace=nowarn", "-"], input=patch.stdout,
+                       capture_output=True) if patch.returncode == 0 else patch
+    if p.returncode:
+        if forward:
+            git(rel, "reset", "-q", head)
+        err = p.stderr.decode("utf-8", "replace").strip().splitlines()
+        return why(f"git apply refused ({err[0][:120] if err else 'no reason'})")
+    if forward:
+        moved_note()
+    s["last"], s["taken"] = record, (taken + [want])[-50:]
+    if worktree(rel)[0] != ts:
+        out["problems"].append(f"{rel}: the uncommitted changes from the {lab} came here, but not exactly")
+    out["tell"].append(f"{rel}: the uncommitted changes from the {lab} are here now ({n} files, as of "
+                       f"{when(snap.get('at', 0))}; not staged)")
+
+
 def sync_repos(c, say=lambda *_: None):
     """Push, fetch, fast-forward. Returns {"notes", "problems", "tell"} and stores it for the arrival line; "tell"
     are one-off lines for the main chat."""
@@ -908,6 +1211,8 @@ def sync_repos(c, say=lambda *_: None):
     pushed = state.setdefault("pushed", {})
     known = state.setdefault("known", {})
     hub = {"ok": None}
+    mode = snap_mode(c)
+    snaps = read_json(snap_path(), {}) or {}
 
     def need_hub():
         if hub["ok"] is None:
@@ -969,6 +1274,8 @@ def sync_repos(c, say=lambda *_: None):
             known[rel][h] = sorted(have)
             if theirs.get("head") and info.get("head") and theirs["head"] != info["head"]:
                 out["notes"].append(f"{rel}: the {lab} is on branch {theirs['head']}, this machine on {info['head']}")
+            if mode != "off" and not snap_skip(c, rel):
+                take_snapshot(c, rel, h, theirs.get("snap"), snaps, need_hub, env, out, mode)
             line = switch_origin(c, rel, h)
             if line:
                 say(line)
@@ -977,8 +1284,12 @@ def sync_repos(c, say=lambda *_: None):
                 extra = after_move(c, rel)
                 if extra:
                     out["notes"].append(extra)
+        if mode != "off" and hub["ok"] is not False:
+            make_snapshot(c, rel, snaps, need_hub, env)
         if hub["ok"] is False:
             break
+    if mode != "off":
+        write_json(snap_path(), snaps)
     if hub["ok"] is not False:
         sync_private(c, out, need_hub, env, state)
     if hub["ok"] is False:

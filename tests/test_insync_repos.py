@@ -9,7 +9,7 @@ import unittest
 from importlib.machinery import SourceFileLoader
 
 BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", ".local", "bin")
-INSYNC = os.path.join(BIN, "insync")
+INSYNC = os.environ.get("INSYNC_UNDER_TEST") or os.path.join(BIN, "insync")
 GITENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
           "GIT_AUTHOR_EMAIL": "t@example.org", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.org"}
 
@@ -265,6 +265,227 @@ class ReposTest(unittest.TestCase):
         self.assertIn("Only on the laptop", buf.getvalue())
         self.assertIn("1 repos only on the laptop (insync repos)", self.sync("pc")["notes"])
         self.assertIn("Projects/new", buf.getvalue())
+
+
+class SnapshotTest(unittest.TestCase):
+    """Uncommitted work: a snapshot on the hub, taken only where nothing is in the way."""
+    A = "Projects/app"
+
+    def setUp(self):
+        ReposTest.setUp(self)
+        self.conf["repos"]["snapshots"] = "on"
+        self.keep = []
+        for m in (self.lap, self.pc):
+            m.travel_keep = lambda: [os.path.join(self.root, k) for k in self.keep]
+        self.write("lap", self.A, "run.sh", "#!/bin/sh\n")
+        self.write("lap", self.A, "gone.txt", "bye\n")
+        self.g("lap", self.A, "add", "-A")
+        self.g("lap", self.A, "commit", "-qm", "more")
+        self.sync("lap")
+        self.sync("pc")
+
+    def read(self, who, name):
+        with open(os.path.join(self.root, who, self.A, name), "rb") as f:
+            return f.read()
+
+    def state(self, who):
+        """HEAD, the index's tree and the work tree's tree: unchanged on every path that refuses."""
+        m = self.lap if who == "lap" else self.pc
+        return (self.g(who, self.A, "rev-parse", "HEAD"), self.g(who, self.A, "write-tree"), m.index_tree(self.A))
+
+    def edit_lap(self):
+        self.write("lap", self.A, "a.txt", "changed\n")
+        self.write("lap", self.A, "new file.md", "new\n")
+        with open(os.path.join(self.root, "lap", self.A, "bin.dat"), "wb") as f:
+            f.write(bytes(range(256)) * 20)
+        os.chmod(os.path.join(self.root, "lap", self.A, "run.sh"), 0o755)
+        os.remove(os.path.join(self.root, "lap", self.A, "gone.txt"))
+        return self.sync("lap")
+
+    def test_uncommitted_work_comes_over_into_a_clean_copy(self):
+        self.edit_lap()
+        head = self.g("pc", self.A, "rev-parse", "HEAD")
+        res = self.sync("pc")
+        self.assertEqual(self.read("pc", "a.txt"), b"changed\n")
+        self.assertEqual(self.read("pc", "new file.md"), b"new\n")
+        self.assertEqual(self.read("pc", "bin.dat"), bytes(range(256)) * 20)
+        self.assertTrue(os.access(os.path.join(self.root, "pc", self.A, "run.sh"), os.X_OK))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "pc", self.A, "gone.txt")))
+        self.assertEqual(self.g("pc", self.A, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.g("pc", self.A, "diff", "--cached", "--name-only"), "")      # nothing staged
+        self.assertIn('?? "new file.md"', self.g("pc", self.A, "status", "--porcelain"))
+        self.assertEqual(self.pc.index_tree(self.A), self.lap.index_tree(self.A))
+        self.assertTrue(any("uncommitted changes from the laptop are here now" in t for t in res["tell"]), res)
+        self.assertEqual(self.g("lap", self.A, "branch", "--list"), "* main")             # no branch for it
+
+    def test_a_snapshot_is_taken_once_and_a_discard_here_stays(self):
+        self.edit_lap()
+        self.sync("pc")
+        self.g("pc", self.A, "checkout", "-q", "--", ".")
+        self.g("pc", self.A, "clean", "-qfd")
+        res = self.sync("pc")
+        self.assertEqual(self.read("pc", "a.txt"), b"one")
+        self.assertEqual(res["tell"], [])
+
+    def test_work_goes_back_and_forth(self):
+        self.edit_lap()
+        self.sync("pc")
+        self.write("pc", self.A, "a.txt", "from the pc\n")
+        self.sync("pc")
+        self.sync("lap")
+        self.assertEqual(self.read("lap", "a.txt"), b"from the pc\n")
+        self.write("lap", self.A, "b.txt", "lap again\n")
+        self.sync("lap")
+        self.sync("pc")
+        self.assertEqual(self.read("pc", "b.txt"), b"lap again\n")
+        self.assertEqual(self.read("pc", "a.txt"), b"from the pc\n")
+        self.assertEqual(self.pc.index_tree(self.A), self.lap.index_tree(self.A))
+        # Quiet once both have the same files: no further tells either way.
+        self.assertEqual(self.sync("lap")["tell"] + self.sync("pc")["tell"] + self.sync("lap")["tell"], [])
+
+    def test_changes_on_both_are_told_and_nothing_is_touched(self):
+        self.edit_lap()
+        self.write("pc", self.A, "a.txt", "pc's own\n")
+        before = self.state("pc")
+        res = self.sync("pc")
+        self.assertEqual(self.state("pc"), before)
+        self.assertIn("Projects/app: uncommitted work on the laptop not brought: this copy has uncommitted changes "
+                      "of its own", res["notes"])
+
+    def test_after_the_taken_work_is_committed_there_this_copy_moves_clean(self):
+        self.edit_lap()
+        self.sync("pc")
+        self.g("lap", self.A, "add", "-A")
+        self.g("lap", self.A, "commit", "-qm", "all of it")
+        self.sync("lap")
+        res = self.sync("pc")
+        self.assertEqual(self.head("pc", self.A), self.head("lap", self.A))
+        self.assertEqual(self.g("pc", self.A, "status", "--porcelain"), "")
+        self.assertEqual(res["notes"], [])
+
+    def test_after_part_is_committed_there_the_branch_moves_and_the_rest_stays(self):
+        self.edit_lap()
+        self.sync("pc")
+        self.g("lap", self.A, "add", "a.txt")
+        self.g("lap", self.A, "commit", "-qm", "part")
+        self.sync("lap")
+        res = self.sync("pc")
+        self.assertEqual(self.head("pc", self.A), self.head("lap", self.A))
+        self.assertEqual(self.pc.index_tree(self.A), self.lap.index_tree(self.A))
+        self.assertNotIn("a.txt", self.g("pc", self.A, "status", "--porcelain"))
+        self.assertEqual(res["notes"], [], res)
+
+    def test_a_commit_and_new_work_there_arrive_in_one_tick(self):
+        self.commit("lap", self.A, "c.txt", "committed")
+        self.write("lap", self.A, "c.txt", "and changed\n")
+        self.sync("lap")
+        self.sync("pc")
+        self.assertEqual(self.head("pc", self.A), self.head("lap", self.A))
+        self.assertEqual(self.read("pc", "c.txt"), b"and changed\n")
+
+    def test_dropped_there_is_told_once_and_kept_here(self):
+        self.edit_lap()
+        self.sync("pc")
+        self.g("lap", self.A, "checkout", "-q", "--", ".")
+        self.g("lap", self.A, "clean", "-qfd")
+        self.sync("lap")
+        res = self.sync("pc")
+        self.assertEqual(res["tell"], ["Projects/app: the laptop dropped the uncommitted changes it had; the copy "
+                                       "here keeps them"])
+        self.assertEqual(self.read("pc", "a.txt"), b"changed\n")
+        self.assertEqual(self.sync("pc")["tell"], [])
+
+    def assert_withheld(self, why):
+        before = self.state("pc")
+        res = self.sync("pc")
+        self.assertEqual(self.state("pc"), before)
+        self.assertIn(f"Projects/app: uncommitted work on the laptop not brought: {why}", res["notes"])
+        hub = os.path.join(self.root, "hub", self.lap.repo_slug(self.A) + ".git")
+        refs = subprocess.run(["git", "-C", hub, "for-each-ref", "refs/hosts/lap/snapshot"], capture_output=True,
+                              text=True).stdout
+        self.assertEqual(refs, "")
+
+    def test_a_secret_stays_home(self):
+        self.write("lap", self.A, "conf.ini", "[db]\npassword = hunter2hunter2\n")
+        self.sync("lap")
+        self.assert_withheld("a changed file looks like it holds a secret")
+
+    def test_a_secret_name_stays_home(self):
+        self.write("lap", self.A, "recovery-codes.txt", "1234\n")
+        self.sync("lap")
+        self.assert_withheld("a new file's name looks secret")
+
+    def test_a_big_untracked_file_keeps_it_home(self):
+        with open(os.path.join(self.root, "lap", self.A, "big.iso"), "wb") as f:
+            f.truncate(51 << 20)
+        self.sync("lap")
+        self.assert_withheld("an untracked file is over 50 MB")
+
+    def test_lfs_files_stay_home(self):
+        self.write("lap", self.A, ".gitattributes", "*.psd filter=lfs diff=lfs merge=lfs -text\n")
+        self.g("lap", self.A, "add", ".gitattributes")
+        self.g("lap", self.A, "commit", "-qm", "lfs")
+        self.sync("lap")
+        self.sync("pc")
+        self.write("lap", self.A, "art.psd", "layers")
+        self.sync("lap")
+        self.assert_withheld("Git LFS or filtered files changed")
+
+    def test_a_rebase_there_keeps_it_home(self):
+        self.write("lap", self.A, "a.txt", "mid-rebase\n")
+        os.makedirs(os.path.join(self.root, "lap", self.A, ".git", "rebase-merge"))
+        self.sync("lap")
+        self.assert_withheld("a rebase is in progress there")
+
+    def test_a_security_thread_folder_is_kept_and_quiet(self):
+        self.keep = ["lap/Projects"]
+        self.edit_lap()
+        before = self.state("pc")
+        res = self.sync("pc")
+        self.assertEqual(self.state("pc"), before)
+        self.assertEqual(res["notes"], [])
+        self.assertFalse(os.path.exists(os.path.join(self.root, "hub", self.lap.repo_slug(self.A) + ".git", "refs",
+                                                     "hosts", "lap", "snapshot")))
+
+    def test_report_mode_changes_nothing(self):
+        self.conf["repos"]["snapshots"] = "report"
+        self.edit_lap()
+        before = self.state("pc")
+        res = self.sync("pc")
+        self.assertEqual(self.state("pc"), before)
+        self.assertIn("Projects/app: 5 uncommitted changes on the laptop would come here (snapshots: report)",
+                      res["notes"])
+
+    def test_a_repo_that_runs_live_is_never_written(self):
+        self.conf["repos"]["relink"] = [self.A]
+        self.edit_lap()
+        before = self.state("pc")
+        res = self.sync("pc")
+        self.assertEqual(self.state("pc"), before)
+        self.assertTrue(any("its files run live here" in n for n in res["notes"]), res)
+
+    def test_an_ignored_file_in_the_way_stops_it_whole(self):
+        self.write("lap", self.A, ".gitignore", "*.log\n")
+        self.g("lap", self.A, "add", ".gitignore")
+        self.g("lap", self.A, "commit", "-qm", "ignore")
+        self.sync("lap")
+        self.sync("pc")
+        self.write("pc", self.A, "run.log", "pc log\n")
+        self.g("lap", self.A, "rm", "-q", "--cached", ".gitignore")
+        os.remove(os.path.join(self.root, "lap", self.A, ".gitignore"))
+        self.write("lap", self.A, "run.log", "lap log\n")
+        self.write("lap", self.A, "a.txt", "two\n")
+        self.sync("lap")
+        before = self.state("pc")
+        res = self.sync("pc")
+        self.assertEqual(self.read("pc", "run.log"), b"pc log\n")
+        self.assertEqual(self.read("pc", "a.txt"), b"one")
+        self.assertEqual(self.state("pc")[:2], before[:2])
+        self.assertTrue(any("git apply refused" in n for n in res["notes"]), res)
+
+
+for _n in ("tearDown", "g", "write", "commit", "repo", "clone_to_pc", "sync", "head"):
+    setattr(SnapshotTest, _n, getattr(ReposTest, _n))
 
 
 class PrivateTest(unittest.TestCase):
