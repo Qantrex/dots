@@ -24,6 +24,7 @@ there is changed except its device list.
 """
 import fcntl
 import fnmatch
+import glob
 import hashlib
 import json
 import os
@@ -49,6 +50,9 @@ SETTLE = int(os.environ.get("INSYNC_SETTLE", "180"))   # seconds an arrival wait
 VERSIONS_DAYS = 30
 JUNK = ["(?d).DS_Store", "(?d)Thumbs.db", "(?d)__pycache__", "(?d)node_modules", "(?d).venv", "(?d).cache"]
 INSYNC_FOLDER = "insync"       # the folder that carries config.json and the manifests
+AGENTIC = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "agentic")
+CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
+TALKS_DAYS = 7                 # transcripts of threads touched this recently travel (older: fetched on a takeover)
 
 
 def die(msg, code=1):
@@ -206,11 +210,50 @@ def harden_xml(path, addr):
 # ---------------------------------------------------------------- folders and ignores
 
 def folder_list(c):
-    """Every Syncthing folder insync keeps: the shared insync folder and the work folders."""
+    """Every Syncthing folder insync keeps: the shared insync folder, the work folders, and per machine its
+    threads (state files) and their transcripts: sent from that machine only, a read-only copy on the others
+    under ~/.local/share/agentic/peers/<host>/ (`thread resume` takes a thread over from there)."""
     fl = [{"id": INSYNC_FOLDER, "label": "insync", "abs": CONF_DIR, "ignore": [], "raw": ["*.tmp"], "work": False}]
     for f in c["folders"]:
         fl.append({**f, "abs": os.path.join(HOME, f["path"]), "work": True})
+    for h in machines(c):
+        home = h == ME
+        peer = os.path.join(AGENTIC, "peers", h)
+        fl.append({"id": f"threads-{h}", "label": f"threads of {label(c, h)}", "work": False, "talks": False,
+                   "abs": os.path.join(AGENTIC, "threads") if home else os.path.join(peer, "threads"),
+                   "type": "sendonly" if home else "receiveonly", "ignore": [],
+                   "raw": ["/.run", "*.tmp"] if home else []})
+        fl.append({"id": f"talks-{h}", "label": f"transcripts of {label(c, h)}", "work": False, "talks": home,
+                   "abs": CLAUDE_PROJECTS if home else os.path.join(peer, "projects"),
+                   "type": "sendonly" if home else "receiveonly", "ignore": [], "raw": []})
     return fl
+
+
+def talk_includes(now=None):
+    """The transcripts that travel: those of the threads here touched in the last TALKS_DAYS days (not archived or
+    moved away), and the newest main chat. Everything else in ~/.claude/projects stays here."""
+    now = now or time.time()
+    keep = []
+    for f in sorted(glob.glob(os.path.join(AGENTIC, "threads", "*.md"))):
+        try:
+            if now - os.path.getmtime(f) > TALKS_DAYS * 86400:
+                continue
+            head = open(f, encoding="utf-8").read(2000)
+        except OSError:
+            continue
+        if re.search(r"^status: (archived|moved)$", head, re.M):
+            continue
+        m = re.search(r"^session: ([0-9a-f-]{36})$", head, re.M)
+        if m:
+            keep += glob.glob(os.path.join(CLAUDE_PROJECTS, "*", m.group(1) + ".jsonl"))
+    mains = glob.glob(os.path.join(CLAUDE_PROJECTS, "*-agentic-main", "*.jsonl"))
+    if mains:
+        keep.append(max(mains, key=os.path.getmtime))
+    pats = []
+    for p in sorted(set(keep)):
+        rel = os.path.relpath(p, CLAUDE_PROJECTS)
+        pats += [f"!/{esc(rel)}", f"!/{esc(rel[:-6])}"]       # the transcript and its folder (tool results)
+    return pats + ["*"]
 
 
 def esc(rel):
@@ -239,6 +282,8 @@ def ignore_patterns(f):
     pats = [f"/{esc(p)}" for p in sorted(skip)] + list(f.get("raw", []))
     if f["work"]:
         pats += JUNK + [f"/{esc(r)}" for r in find_repos(f["abs"], skip)]
+    if f.get("talks"):
+        pats += talk_includes()
     return pats
 
 
@@ -566,7 +611,7 @@ def ensure_device(c, h, api, auto_accept=False):
 def ensure_folder(c, f, devs):
     versioning = ({"type": "trashcan", "params": {"cleanoutDays": str(VERSIONS_DAYS)}} if f["work"]
                   else {"type": "", "params": {}})
-    want = {"id": f["id"], "label": f.get("label", f["id"]), "path": f["abs"], "type": "sendreceive",
+    want = {"id": f["id"], "label": f.get("label", f["id"]), "path": f["abs"], "type": f.get("type", "sendreceive"),
             "devices": [{"deviceID": d} for d in devs], "fsWatcherEnabled": True, "rescanIntervalS": 3600,
             "versioning": versioning, "maxConflicts": 10}
     have = {x["id"]: x for x in rest("GET", "/rest/config/folders")}
@@ -582,6 +627,8 @@ def ensure_folder(c, f, devs):
         die(f"folder {f['id']} points at {cur.get('path')}, the config says {f['abs']}; fix one by hand")
     if (cur.get("versioning") or {}).get("type") != versioning["type"]:
         patch["versioning"] = versioning
+    if cur.get("type") != want["type"]:
+        patch["type"] = want["type"]
     if patch:
         rest("PATCH", f"/rest/config/folders/{f['id']}", patch)
         return "updated"
@@ -685,7 +732,9 @@ def link_new(c):
                     c["hosts"][h]["id"] = did
             save_conf(c)
     known = {d["deviceID"] for d in rest("GET", "/rest/config/devices")}
-    if any(v.get("id") and v["id"] not in known for h, v in c["hosts"].items() if h != ME):
+    have = {f["id"] for f in rest("GET", "/rest/config/folders")}
+    if (any(v.get("id") and v["id"] not in known for h, v in c["hosts"].items() if h != ME)
+            or any(f["id"] not in have for f in folder_list(c))):      # or a folder that a newer insync added
         link_all(c)
 
 

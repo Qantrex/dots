@@ -27,6 +27,8 @@ def load(home):
                        "INSYNC_ST_HOME": os.path.join(home, "st")})
     m = _load(INSYNC)
     m.HOME = home
+    m.AGENTIC = os.path.join(home, "agentic")
+    m.CLAUDE_PROJECTS = os.path.join(home, ".claude", "projects")
     return m
 
 
@@ -132,6 +134,24 @@ class InsyncTest(unittest.TestCase):
         res = self.m.evaluate(c, mine)
         self.assertTrue(res["ok"], res["line"])
         self.assertIn("1 conflict copies to sort out", res["line"])
+
+    def test_thread_folders_go_one_way_and_only_recent_transcripts_travel(self):
+        fl = {f["id"]: f for f in self.m.folder_list(self.m.load_conf())}
+        self.assertEqual((fl["threads-lap"]["type"], fl["threads-pc"]["type"]), ("sendonly", "receiveonly"))
+        self.assertEqual(fl["threads-pc"]["abs"], os.path.join(self.home, "agentic", "peers", "pc", "threads"))
+        self.assertEqual(fl["talks-lap"]["abs"], os.path.join(self.home, ".claude", "projects"))
+        self.assertNotIn("threads-hub", fl)
+        sid, old, gone = ("0b1c2d3e-0000-4000-8000-00000000000%s" % c for c in "abc")
+        for name, session, status in (("demo", sid, "running"), ("old", old, "stopped"), ("gone", gone, "moved")):
+            touch(os.path.join(self.home, "agentic", "threads", name + ".md"),
+                  f"---\nname: {name}\nstatus: {status}\nsession: {session}\n---\n")
+            touch(os.path.join(self.home, ".claude", "projects", "-work", session + ".jsonl"), "{}")
+        os.utime(os.path.join(self.home, "agentic", "threads", "old.md"), (1_000_000, 1_000_000))
+        touch(os.path.join(self.home, ".claude", "projects", "-x-agentic-main", "m1.jsonl"), "{}")
+        pats = self.m.ignore_patterns(fl["talks-lap"])
+        self.assertEqual(pats, [f"!/-work/{sid}.jsonl", f"!/-work/{sid}", "!/-x-agentic-main/m1.jsonl",
+                                "!/-x-agentic-main/m1", "*"])
+        self.assertEqual(self.m.ignore_patterns(fl["talks-pc"]), [])          # the copy here takes what comes
 
     def test_no_peer_state_and_no_syncthing(self):
         c = self.m.load_conf()
