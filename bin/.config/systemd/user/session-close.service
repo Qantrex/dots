@@ -1,0 +1,8 @@
+[Unit]
+Description=Close the desktop services before a shutdown ends the Hyprland session (session-close)
+# Not PartOf graphical-session.target: it stops that target itself, and keeps its lock across a cancelled shutdown.
+
+[Service]
+ExecStart=%h/.local/bin/session-close watch
+Restart=on-failure
+RestartSec=10

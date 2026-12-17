@@ -19,6 +19,9 @@ hl.on("hyprland.start", function()
 
     -- Authentication agent, for anything asking for polkit privileges.
     hl.exec_cmd("systemctl --user start hyprpolkitagent")
+    -- Before a shutdown, stop the graphical session's services (the agent above, the portals) while this
+    -- compositor still runs, so they exit cleanly instead of segfaulting when it goes (`session-close`).
+    hl.exec_cmd("systemctl --user start session-close.service")
     hl.exec_cmd("hyprctl output create headless AGENT")   -- the agents' browser screen (monitors.lua)
 
     -- Hardware lighting off (desktop only; one-shot, nothing keeps running).

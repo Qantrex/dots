@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""session-close: before a shutdown or reboot, stop the desktop's user services while Hyprland still runs.
+
+Without it, logind ends the Hyprland session first and the services that are Wayland clients (hyprpolkitagent,
+xdg-desktop-portal-gtk and -hyprland) lose their display and segfault, at every shutdown of both machines until
+2026-12-17, each crash a "user unit ... failed" line in the main chat's inbox.
+
+  session-close watch   hold a logind delay lock for shutdown. On PrepareForShutdown, stop graphical-session.target
+                        (the polkit agent, the portals, vault-sync, q1-light, gvfs ...), then release the lock so the
+                        shutdown goes on. A cancelled shutdown starts the stopped units again and takes a new lock.
+  session-close close   only the stop, to try it by hand (Hyprland's own `hyprland-session.target` goes with it).
+
+Runs as session-close.service, started by Hyprland's autostart. Lock and stop only work for shutdowns that go
+through logind (`systemctl poweroff/reboot`, the power menu, the power key), not `systemctl --force`.
+logind waits at most InhibitDelayMaxSec (5 s) for the lock, so the stop is cut off after 4 s.
+"""
+import os
+import subprocess
+import sys
+
+TARGET = "graphical-session.target"
+SESSION = "hyprland-session.target"
+STOP_TIMEOUT = 4
+
+
+def log(msg):
+    print(f"session-close: {msg}", flush=True)
+
+
+def systemctl(*args, timeout=None):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def active_members():
+    """The units that are part of the graphical session and running now (to start again on a cancel)."""
+    units = systemctl("show", "-p", "ConsistsOf", "--value", TARGET).stdout.split()
+    if not units:
+        return []
+    states = systemctl("is-active", *units).stdout.split()
+    return [u for u, s in zip(units, states) if s == "active"]
+
+
+def close():
+    """Stop the graphical session's units; returns the ones that were running."""
+    running = active_members()
+    try:
+        r = systemctl("stop", TARGET, timeout=STOP_TIMEOUT)
+        log(f"stopped {TARGET} ({len(running)} units)" + (f": {r.stderr.strip()}" if r.returncode else ""))
+    except subprocess.TimeoutExpired:
+        log(f"stopping {TARGET} took over {STOP_TIMEOUT} s, letting the shutdown go on")
+    return running
+
+
+def watch():
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    addr = os.environ.get("SESSION_CLOSE_BUS")       # tests: a private bus with a fake logind
+    bus = (Gio.DBusConnection.new_for_address_sync(
+        addr, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None,
+        None) if addr else Gio.bus_get_sync(Gio.BusType.SYSTEM, None))
+    state = {"fd": None, "stopped": None}
+
+    def take_lock():
+        res, fds = bus.call_with_unix_fd_list_sync(
+            "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
+            GLib.Variant("(ssss)", ("shutdown", "session-close",
+                                    "Closing the desktop services before Hyprland exits", "delay")),
+            GLib.VariantType("(h)"), Gio.DBusCallFlags.NONE, -1, None, None)
+        state["fd"] = fds.get(res.unpack()[0])
+        for fd in fds.steal_fds():                    # get() returned a copy: close the list's own
+            os.close(fd)
+
+    def release():
+        if state["fd"] is not None:
+            os.close(state["fd"])
+            state["fd"] = None
+
+    def on_signal(_conn, _sender, _path, _iface, _member, params):
+        if params.unpack()[0]:
+            state["stopped"] = close()
+            release()
+        else:
+            log("shutdown cancelled")
+            if state["stopped"] is not None:
+                systemctl("start", SESSION, *state["stopped"])
+                log(f"started {SESSION} and {len(state['stopped'])} units again")
+                state["stopped"] = None
+            if state["fd"] is None:
+                take_lock()
+
+    bus.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForShutdown",
+                         "/org/freedesktop/login1", None, Gio.DBusSignalFlags.NONE, on_signal)
+    take_lock()
+    log("holding a delay lock for shutdown")
+    GLib.MainLoop().run()
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "watch":
+        watch()
+    elif cmd == "close":
+        close()
+    else:
+        sys.exit(__doc__.split("\n\n")[2] if cmd in ("", "-h", "--help") else f"session-close: unknown command {cmd}")
+
+
+if __name__ == "__main__":
+    main()
