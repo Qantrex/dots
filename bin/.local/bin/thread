@@ -141,9 +141,15 @@
   thread ask [<name>] [file]                 questions for the owner as JSON (stdin or file), in the shape
                                              AskUserQuestion takes: {"questions": [{question, header, options:
                                              [{label, description, preview?}], multiSelect?}]}, at most 4;
-                                             a [questions] inbox line tells the main chat right away. Only
-                                             while the owner is away: at the laptop a thread asks with
-                                             AskUserQuestion in its own window
+                                             a [questions] inbox line tells the main chat right away. Threads
+                                             don't call it: their AskUserQuestion goes to the main chat this
+                                             way by itself unless the owner works with them in their window
+                                             (`thread ask-here`). Refused while the owner works with the
+                                             thread there (ask in the window then), unless --main
+  thread ask-here [<name>]                   where a thread's question goes now: exit 0 = a dialog in its own
+                                             window (the owner is not away and typed to it last, less than
+                                             15 min ago, or its window is in front); exit 1 and why = a round
+                                             through the main chat
   thread owner-away [--json]                 why the owner is away from this machine (night mode is on, the
                                              screen is locked, `thread away on`), exit 0; here: nothing, exit 1.
                                              --json: {"away": "<why or empty>"}, exit 0
@@ -158,9 +164,13 @@
                                              When that fails, or nobody answers there in 20 min and the owner
                                              left that machine too, the round is told here as before
   thread handover <name>                     closes the AskUserQuestion dialog a thread has open in its window
-                                             (Esc) and has it send the same questions with `thread ask`, so
-                                             the main chat asks them (the owner away or on the phone).
-                                             `thread watch` does it by itself once the owner is away
+                                             (Esc) and has it ask the same questions again, which code sends
+                                             to the main chat, so it asks them (the owner away or on the phone).
+                                             `thread watch` does it by itself once the owner is away.
+                                             `thread list` and `thread progress` say where questions wait:
+                                             "asks you in its window" (a dialog) or "[questions] ... round
+                                             <id> waiting for the main chat here | sent to the main chat on
+                                             <host>" (a round; it comes back here once the owner is here again)
   thread questions <name> [--json]           the open question round: {"thread", "round", "questions"}
                                              (questions empty when none is open)
   thread answer <name> [--resend]            answers from stdin: {"round"?, "answers": {"<question>": "<label>"
@@ -1363,6 +1373,7 @@ def list_row(t, ag, wins, clock=None):
             row.pop(k, None)
         row.update(step=None, total=None, next="", signal=None)
         return row
+    row["asking"] = asking_text(t["name"])
     if t.get("origin") != "bare":
         clock = clock or step_clock()
         stepped = clock[0].get(t["name"], (None, None))[0]
@@ -1398,6 +1409,9 @@ def cmd_list(args):
               + (f"   {how}" if how else ""))
         if note:
             print(f"{'':33} {note}")
+        q = "" if vs or silent(t) or st == "stopped" else asking_text(t["name"])
+        if q:
+            print(f"{'':33} {q}")
 
 
 def ago(t):
@@ -1646,7 +1660,7 @@ def cmd_progress(args):
             f"{n} {s}" + (f" for {ago(since)}" if since else "") + (f" ({h})" if (h := hung_note(t)) else "")
             + (f", {how}" if (how := step_text(t, s, clock, since)[0]) and t.get("origin") != "bare" else "")
             + (f" ({note})" if (note := step_text(t, s, clock, since)[1]) and t.get("origin") != "bare" else "")
-            + (f", last: {d[:80]}" if d else "")
+            + (f", {q}" if (q := asking_text(n)) else f", last: {d[:80]}" if d else "")
             for at, n, s, since, d, m, t in rows))
         for l in others:
             print("Other machine " + l)
@@ -2615,13 +2629,16 @@ def check_questions(data):
     return [dict(q, multiSelect=bool(q.get("multiSelect"))) for q in qs]
 
 
-ASK_USAGE = "thread ask [<name>] [file]   (JSON on stdin or in the file; inside a thread the name is known)"
+ASK_USAGE = ("thread ask [--main] [<name>] [file]   (JSON on stdin or in the file; inside a thread the name is "
+             "known)")
 
 
 def cmd_ask(args):
     if any(a in ("-h", "--help", "help") for a in args):
         print(ASK_USAGE)
         return
+    main = "--main" in args
+    args = [a for a in args if a != "--main"]
     unknown = [a for a in args if a.startswith("-")]
     if unknown:
         sys.exit(f"thread ask: unknown option {unknown[0]}\n{ASK_USAGE}")
@@ -2631,6 +2648,9 @@ def cmd_ask(args):
     if silent(read(name)[0]):
         sys.exit(f"thread ask: '{name}' is a silent thread, nothing reaches the main chat. Ask the owner yourself "
                  "with AskUserQuestion.")
+    if not main and not ask_here(name):
+        sys.exit(f"thread ask: the owner is working with '{name}' in its window right now; ask with AskUserQuestion "
+                 "there (`thread ask --main` sends it to the main chat anyway).")
     raw = open(rest[0], encoding="utf-8").read() if rest else sys.stdin.read()
     try:
         data = json.loads(raw)
@@ -2665,11 +2685,17 @@ def cmd_ask(args):
         print(note + " Expect no answer before then; work on what doesn't depend on it.")
 
 
-# Threads ask the owner in their own window (owner, 2026-12-08: "it should ask directly in its own windows").
-# The ask guard lets AskUserQuestion through while the owner is at the laptop, notifies them and leaves a marker
-# in ASKING; answering removes it (session-track.sh busy). Away, the guard refuses the dialog and the thread uses
-# `thread ask`, which reaches the main chat and from there the phone (Remote Control). A dialog still open when
-# the owner leaves is handed over the same way by `thread watch`.
+# Where a thread asks the owner (2026-12-17: both places make sense, so code picks one per question). A thread
+# always calls AskUserQuestion; the ask guard (thread-ask-guard.sh) asks
+# `thread ask-here`. While the owner works with the thread in its window (typed to it last, less than OWNER_TALK
+# ago, or its window is in front, and not away) the dialog shows there, as since 2026-12-08: that was 78 of 111
+# dialogs, answered in a median 1.3 min. Otherwise the guard sends the same questions with `thread ask --main` and
+# refuses the dialog: a cold dialog in a window the owner isn't looking at waited for a notification and a window
+# switch, and one left open when the screen locked was closed and re-sent by `thread watch`, so the owner looked in
+# the window, the main chat here and the main chat on the other machine (2026-12-17). A round
+# reaches the owner wherever they are: the main chat here, the other machine's main chat, the phone.
+# The guard leaves a marker in ASKING for an allowed dialog; answering removes it (session-track.sh busy). A dialog
+# still open when the owner leaves is handed over by `thread watch`.
 ASKING = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic", "asking")
 LOCK_PROCS = tuple(os.environ.get("THREAD_LOCK_PROCS", "hyprlock").split(","))
 QS_LOCK = re.compile(os.environ.get("THREAD_QS_LOCK") or r"^qs -p \S*/quickshell/lock$")
@@ -3092,8 +3118,11 @@ def away_check():
 
 
 def forwarded_check(now):
-    """`thread watch`: a round sent to the other machine and still open after FORWARD_BACK is told here too
-    once the owner is no longer there (gone, off, unreachable), so it is never left with nobody to ask."""
+    """`thread watch`: a round sent to the other machine and still open is told here too once the owner is back
+    here (2026-12-17: they came back to the laptop and nothing here showed the round), or after FORWARD_BACK once
+    they are no longer there (gone, off, unreachable), so it is never left with nobody to ask. Both main chats may
+    then ask it; the second answer is refused (exit 4)."""
+    here = None
     for f in glob.glob(os.path.join(DIR, "*.questions.json")):
         name = os.path.basename(f)[:-len(".questions.json")]
         r = open_round(name)
@@ -3103,7 +3132,9 @@ def forwarded_check(now):
             asked = datetime.fromisoformat(r.get("asked", "")).timestamp()
         except ValueError:
             continue
-        if now - asked < FORWARD_BACK or owner_at(r["forwarded"]):
+        if here is None:
+            here = not owner_away()
+        if not here and (now - asked < FORWARD_BACK or owner_at(r["forwarded"])):
             continue
         if announce_round(name, r):
             r["returned"] = datetime.now().isoformat(timespec="seconds")
@@ -3113,7 +3144,7 @@ def forwarded_check(now):
 
 
 def handover(name, why):
-    """Close the dialog `name` has open (Esc) and ask it to send the same questions with `thread ask`. True
+    """Close the dialog `name` has open (Esc) and have it ask the same questions again (they go to the main chat). True
     when the message went in."""
     try:
         os.remove(os.path.join(ASKING, name))
@@ -3130,9 +3161,9 @@ def handover(name, why):
             time.sleep(0.25)
     text = ((f"The owner is away ({why}) and did not answer your questions in this window" if why else
              "The owner answers through the main chat now (on the phone, for example)")
-            + ", so the dialog was closed. Send the same questions with `thread ask` now (the same JSON shape); "
-            "the main chat asks the owner, also on the phone, and the answers arrive as a message starting with "
-            "\"Answers from the owner:\". Carry on with whatever does not depend on them.")
+            + ", so the dialog was closed. Ask the same questions again with AskUserQuestion now: code sends them "
+            "to the main chat, which asks the owner (also on the phone), and the answers arrive as a message "
+            "starting with \"Answers from the owner:\". Carry on with whatever does not depend on them.")
     return send_to(pane, text, name) == 0
 
 
@@ -3565,6 +3596,65 @@ def cmd_talking(args):
     if "--hold" in args[1:]:
         i = args.index("--hold")
         hold(name, args[i + 1] if i + 1 < len(args) else "needs")
+
+
+MAIN_PROJECTS = os.path.join(HOME, ".claude/projects", "-" + os.path.join(DATA, "main")[1:]
+                             .replace("/", "-").replace(".", "-"))
+
+
+def main_prompt_at():
+    """Unix time of the owner's newest typed prompt in the main chat, else 0."""
+    try:
+        newest = max(glob.glob(os.path.join(MAIN_PROJECTS, "*.jsonl")), key=os.path.getmtime)
+    except (ValueError, OSError):
+        return 0
+    return owner_prompt_at("main", newest)
+
+
+def ask_here(name):
+    """Where a question of `name` goes now: "" = a dialog in its own window, because the owner works with it
+    there (not away, and its window is in front, or they typed to it less than OWNER_TALK ago and not to the main
+    chat since); else why it goes to the main chat as a round."""
+    why = owner_away()
+    if why:
+        return why
+    w = windows().get(name)
+    if w and pane_focused(w[2]):
+        return ""
+    fm = read(name)[0] or {}
+    tpath = transcript_of(fm.get("session", "")) if fm.get("session") else None
+    at = owner_prompt_at(name, tpath) if tpath else 0
+    if at and time.time() - at < OWNER_TALK and at >= main_prompt_at():
+        return ""
+    return "the owner is not working with you in your window"
+
+
+def cmd_ask_here(args):
+    name, _ = own_name(args, 0)
+    if not name or read(name)[0] is None:
+        sys.exit("thread ask-here [<name>]")
+    why = ask_here(name)
+    if why:
+        print(why)
+    sys.exit(1 if why else 0)
+
+
+def asking_text(name):
+    """Where the questions of `name` wait for the owner, in the words of the [questions] line, else ""."""
+    try:
+        a = json.load(open(os.path.join(ASKING, name), encoding="utf-8"))
+        return f"asks you in its window: {a.get('headers') or 'questions'} (an open dialog there; `dock show {name}`)"
+    except (OSError, ValueError, AttributeError):
+        pass
+    r = open_round(name)
+    if not r:
+        return ""
+    qs = r["questions"]
+    where = (f"sent to the main chat on {r['forwarded']}" if r.get("forwarded") and not r.get("returned")
+             else "waiting for the main chat here")
+    return (f"[questions] {len(qs)} question{'s' if len(qs) > 1 else ''} "
+            f"({', '.join(q.get('header', '') for q in qs)}), round {r['round']}, {where}: "
+            f"`thread questions {name} --json`")
 
 
 def stop_label(name, fm):
@@ -6359,6 +6449,8 @@ def main():
         cmd_handover(rest)
     elif cmd == "ask":
         cmd_ask(rest)
+    elif cmd == "ask-here":
+        cmd_ask_here(rest)
     elif cmd == "questions":
         cmd_questions(rest)
     elif cmd == "answer":

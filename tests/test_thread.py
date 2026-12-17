@@ -1459,6 +1459,94 @@ class AskInWindowTest(WatchBase):
         self.assertNotEqual(r.returncode, 0)
 
 
+class AskWhereTest(WatchBase):
+    """Where a thread's question shows (2026-12-17): a dialog in its window while the owner works with it there,
+    else a round through the main chat; `thread list` and `thread progress` say which, in plain words."""
+
+    def setUp(self):
+        super().setUp()
+        self.e.env["THREAD_AWAY"] = ""
+        self.now = time.time() - T0
+        self.threads([("demo", "1/3 asking", "waiting")])                   # window %0
+
+    def talk(self, ago, session="s-demo"):
+        typed = dict(prompt(self.now - ago, "and now?"), origin={"kind": "human"}, promptSource="typed")
+        return [typed, answer(self.now - ago + 10)]
+
+    def main_chat(self, ago):
+        d = os.path.join(self.e.dir, ".claude", "projects",
+                         "-" + os.path.join(self.e.dir, "data", "agentic", "main")[1:].replace("/", "-").replace(".", "-"))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "m.jsonl"), "w") as f:
+            f.writelines(json.dumps(e) + "\n" for e in self.talk(ago))
+
+    def where(self, **env):
+        r = subprocess.run([sys.executable, THREAD, "ask-here", "demo"], capture_output=True, text=True,
+                           env={**self.e.env, **env})
+        return r.returncode, r.stdout.strip()
+
+    def test_a_dialog_only_while_the_owner_works_with_the_thread(self):
+        self.assertEqual(self.where(), (1, "the owner is not working with you in your window"))
+        self.e.transcript("s-demo", self.talk(120))                         # they typed to it 2 min ago
+        self.assertEqual(self.where(), (0, ""))
+        self.assertEqual(self.where(THREAD_AWAY="the screen is locked"), (1, "the screen is locked"))
+        self.main_chat(60)                                                  # then to the main chat
+        self.assertEqual(self.where()[0], 1)
+        self.main_chat(600)                                                 # the main chat before the thread
+        self.assertEqual(self.where()[0], 0)
+        self.e.transcript("s-demo", self.talk(16 * 60))                     # too long ago
+        self.assertEqual(self.where()[0], 1)
+
+    def test_its_window_in_front_is_working_with_it(self):
+        foot = os.path.join(self.e.dir, "foot")
+        shutil.copy(shutil.which("sleep"), foot)
+        proc = subprocess.Popen([foot, "60"])
+        self.addCleanup(proc.kill)
+        with open(os.path.join(self.bin, "hyprctl"), "w") as f:
+            f.write(f'#!/bin/sh\necho \'{{"pid": {proc.pid}}}\'\n')
+        os.chmod(os.path.join(self.bin, "hyprctl"), 0o755)
+        with open(self.wins + ".clients", "w") as f:
+            f.write(f"{proc.pid}:%0\n")
+        self.assertEqual(self.where(), (0, ""))
+        os.remove(self.wins + ".clients")
+        self.assertEqual(self.where()[0], 1)
+
+    def test_thread_ask_is_refused_while_the_owner_works_with_it_unless_main(self):
+        self.e.transcript("s-demo", self.talk(60))
+        r = subprocess.run([sys.executable, THREAD, "ask", "demo"], input=json.dumps(ROUND), capture_output=True,
+                           text=True, env=self.e.env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ask with AskUserQuestion there", r.stderr)
+        r = subprocess.run([sys.executable, THREAD, "ask", "--main", "demo"], input=json.dumps(ROUND),
+                           capture_output=True, text=True, env=self.e.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_list_and_progress_say_where_the_questions_wait(self):
+        asking = os.path.join(self.e.dir, "state", "agentic", "asking")
+        os.makedirs(asking)
+        with open(os.path.join(asking, "demo"), "w") as f:
+            json.dump({"at": 0, "headers": "Start, Budget", "pane": "%0"}, f)
+        text = "asks you in its window: Start, Budget (an open dialog there; `dock show demo`)"
+        self.assertIn(text, self.e.run("progress", "--brief"))
+        self.assertIn(text, self.e.run("list"))
+        os.remove(os.path.join(asking, "demo"))
+        subprocess.run([sys.executable, THREAD, "ask", "--main", "demo"], input=json.dumps(ROUND),
+                       capture_output=True, text=True, env=self.e.env)
+        rnd = json.load(open(os.path.join(self.e.threads, "demo.questions.json")))
+        text = (f"[questions] 2 questions (Start, Budget), round {rnd['round']}, waiting for the main chat here: "
+                "`thread questions demo --json`")
+        brief = self.e.run("progress", "--brief")
+        self.assertIn("demo needs you", brief)
+        self.assertIn(text, brief)
+        self.assertNotIn("last:", brief)
+        self.assertIn(text, self.e.run("list"))
+        self.assertEqual(json.loads(self.e.run("list", "--json"))[0]["asking"], text)
+        rnd["forwarded"] = "otherhost"
+        with open(os.path.join(self.e.threads, "demo.questions.json"), "w") as f:
+            json.dump(rnd, f)
+        self.assertIn(f"round {rnd['round']}, sent to the main chat on otherhost", self.e.run("progress", "--brief"))
+
+
 class AskTest(unittest.TestCase):
     """`thread ask` tells the main chat itself, so a thread that keeps working after asking is heard."""
 
@@ -1477,8 +1565,8 @@ class AskTest(unittest.TestCase):
             f.write(f'#!/bin/sh\nprintf "%s\\t" "$@" >> "{self.calls}"; echo >> "{self.calls}"; exit {code}\n')
         os.chmod(os.path.join(self.bin, "inbox"), 0o755)
 
-    def ask(self):
-        r = subprocess.run([sys.executable, THREAD, "ask", "demo"], input=json.dumps(ROUND), capture_output=True,
+    def ask(self, *opts):
+        r = subprocess.run([sys.executable, THREAD, "ask", *opts, "demo"], input=json.dumps(ROUND), capture_output=True,
                            text=True, env=self.e.env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout, json.load(open(os.path.join(self.e.threads, "demo.questions.json")))
@@ -1492,7 +1580,7 @@ class AskTest(unittest.TestCase):
     def test_help_prints_usage_and_an_unknown_option_is_refused(self):
         r = subprocess.run([sys.executable, THREAD, "ask", "--help"], capture_output=True, text=True, env=self.e.env)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("thread ask [<name>]", r.stdout)
+        self.assertIn("thread ask [--main] [<name>]", r.stdout)
         r = subprocess.run([sys.executable, THREAD, "ask", "demo", "--json"], capture_output=True, text=True,
                            env=self.e.env, input="{}")
         self.assertNotEqual(r.returncode, 0)
@@ -1520,7 +1608,7 @@ class AskTest(unittest.TestCase):
                                                  "origin": {"kind": "human"},
                                                  "message": {"role": "user", "content": "the owner said: A"}}])
         time.sleep(1.1)                                                 # round ids are per second
-        _, second = self.ask()
+        _, second = self.ask("--main")                                  # the owner typed to it: the guard's way
         self.assertNotEqual(second["round"], first["round"])
 
     def test_without_an_inbox_or_when_it_fails_the_stop_still_sends_it(self):
@@ -1683,6 +1771,22 @@ class TwoMachineAskTest(TwoMachineBase):
         self.run_on("pc", "watch")                            # unlocked again: the owner is back
         self.run_on("pc", "owner-away", code=1)
         self.assertIn("was not on", self.run_on("pc", "away", "off"))
+
+    def test_a_forwarded_round_comes_back_as_soon_as_the_owner_is_here_again(self):
+        # 2026-12-17: the owner came back to this machine and nothing here showed the round sent to the other one.
+        self.away("pc", "the screen is locked")
+        self.away("lap", "")
+        self.run_on("pc", "ask", "demo", stdin=json.dumps(ROUND))
+        rnd = self.round()
+        self.assertIn(f"round {rnd['round']}, sent to the main chat on lap", self.run_on("pc", "list"))
+        self.away("pc", "")                                   # unlocked here, a minute later
+        self.run_on("pc", "watch")
+        self.run_on("pc", "watch")                            # told here once
+        self.assertEqual(self.questions_lines("pc"), [f"'demo': 2 questions (Start, Budget), round {rnd['round']}"])
+        self.assertIn(f"round {rnd['round']}, waiting for the main chat here", self.run_on("pc", "list"))
+        ans = {"round": rnd["round"], "answers": {"Which start?": "A", "How much?": "Low"}}
+        self.run_on("pc", "answer", "demo", stdin=json.dumps(ans), code=3)
+        self.run_on("lap", "answer", "pc:demo", stdin=json.dumps(ans), code=4)   # the other main chat: too late
 
     def test_a_forwarded_round_nobody_answers_comes_back_once_the_owner_left_there(self):
         self.away("pc", "the screen is locked")
