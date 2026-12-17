@@ -2437,6 +2437,10 @@ def tell_needs(name, fm, text):
     told now."""
     if text == told(name):
         return False
+    tpath = transcript_of(fm.get("session", "")) if fm.get("session") and not silent(fm) else None
+    if tpath and owner_talking(name, tpath):
+        hold(name, "needs")         # the owner talks to it in its window and reads it there (2026-12-17)
+        return False
     if silent(fm):
         cmd = [os.path.join(HOME, ".local/bin/desk"), "notify", f"{name}: needs you"]
     else:
@@ -3474,11 +3478,10 @@ def pane_focused(pane):
         return False
     try:
         focused = str(json.loads(sh(["hyprctl", "activewindow", "-j"]) or "{}").get("pid") or "")
-    except ValueError:
+        clients = sh(["tmux", "list-clients", "-F", "#{client_pid}:#{pane_id}"]).split() if focused else []
+    except (OSError, ValueError, AttributeError):
         return False
-    if not focused:
-        return False
-    for line in sh(["tmux", "list-clients", "-F", "#{client_pid}:#{pane_id}"]).split():
+    for line in clients:
         cpid, _, cpane = line.partition(":")
         if cpane == pane and foot_of(cpid) == focused:
             return True
@@ -3511,13 +3514,26 @@ def release_held(wins, now=None):
                               + ", ".join(q.get("header", "") for q in rnd["questions"]) + ")")
         log_event(name, "released", fm, held=len(h.get("levels") or []), open=bool(open_items),
                   why=away or "left its window")
+        inbox = os.path.join(HOME, ".local/bin/inbox")
         if not open_items:
+            if "done" in (h.get("levels") or []):     # a job finished meanwhile: queued, no wake (they read it)
+                try:
+                    detail = json.load(open(os.path.join(PROGRESS, name + ".json"))).get("detail") or ""
+                except (OSError, ValueError):
+                    detail = ""
+                subprocess.run([inbox, "add", "done", "thread",
+                                f"'{name}': finished while the owner was in its window: {detail}"[:400]],
+                               stdin=subprocess.DEVNULL, capture_output=True)
             continue
         since = datetime.fromtimestamp(h.get("since") or now).strftime("%H:%M")
         text = (f"'{name}': the owner left its window ({away or f'no prompt typed there for {OWNER_TALK // 60} min'}); "
                 f"still open for them: {'; '.join(open_items)} (lines held since {since})")
-        subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "needs", "thread", text[:400]],
+        subprocess.run([inbox, "add", "--wake", "needs", "thread", text[:400]],
                        stdin=subprocess.DEVNULL, capture_output=True)
+        if fm.get("needs"):                 # told: the next stop with the same needs says "unchanged"
+            os.makedirs(RUN, exist_ok=True)
+            with open(told_path(name), "w", encoding="utf-8") as f:
+                f.write(fm["needs"])
 
 
 def cmd_hold(args):

@@ -336,6 +336,7 @@ class WatchBase(unittest.TestCase):
                                             f'cat {self.wins}.asking 2>/dev/null; [ "$1" = set-option ] && '
                                             f'echo "$*" >> {self.wins}.set; exit 0;; esac\n'
                                             f'[ "$1" = list-windows ] && cat {self.wins}\n'
+                                            f'[ "$1" = list-clients ] && cat {self.wins}.clients 2>/dev/null\n'
                                             f'[ "$1" = capture-pane ] && screen={self.e.dir}/screen-"${{4#%}}" && '
                                             'if [ -f "$screen" ]; then cat "$screen"; else echo "nothing happens"; fi\n'
                                             'exit 0',
@@ -415,9 +416,50 @@ class HeldTest(WatchBase):
         self.e.run("watch")
         self.assertEqual(len(self.lines()), 1)                              # once
 
-    def test_a_lock_releases_at_once_and_nothing_open_sends_nothing(self):
+    def test_a_needs_set_mid_turn_is_held_and_a_released_needs_counts_as_told(self):
+        self.talk(60)
+        self.e.env["AGENTIC_THREAD"] = "demo"                              # the thread's own call
+        self.e.run("needs", "demo", "sign the form")
+        del self.e.env["AGENTIC_THREAD"]
+        self.assertEqual(self.lines(), [])                                  # `thread needs` woke nobody
+        self.assertTrue(os.path.exists(os.path.join(self.e.dir, "state", "agentic", "held", "demo.json")))
+        self.talk(16 * 60)
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)
+        tp = os.path.join(self.e.projects, "s-demo.jsonl")
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "needs\tsign the form\tnotified\n")
+
+    def test_its_window_in_front_keeps_the_lines_held(self):
+        foot = os.path.join(self.e.dir, "foot")
+        shutil.copy(shutil.which("sleep"), foot)
+        proc = subprocess.Popen([foot, "60"])
+        self.addCleanup(proc.kill)
+        self.threads([("demo", "2/3 waiting", "idle")])                    # window %0
+        with open(os.path.join(self.bin, "hyprctl"), "w") as f:
+            f.write(f'#!/bin/sh\necho \'{{"pid": {proc.pid}}}\'\n')
+        os.chmod(os.path.join(self.bin, "hyprctl"), 0o755)
+        with open(self.wins + ".clients", "w") as f:
+            f.write(f"{proc.pid}:%0\n")
+        self.e.run("needs", "demo", "sign the form")
+        self.talk(16 * 60)                                                  # no prompt for a while, but in front
+        self.e.run("hold", "demo", "needs")
+        self.e.run("watch")
+        self.assertEqual(self.lines(), [])
+        os.remove(self.wins + ".clients")                                   # another window now
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_a_job_finished_while_held_is_queued_without_a_wake(self):
         self.talk(60)
         self.e.run("hold", "demo", "done")
+        self.talk(16 * 60)
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)
+        self.assertTrue(self.lines()[0].startswith("add done thread 'demo': finished while the owner was in its"))
+
+    def test_a_lock_releases_at_once_and_nothing_open_sends_nothing(self):
+        self.talk(60)
+        self.e.run("hold", "demo", "paused 2/3")
         self.e.env["THREAD_AWAY"] = "the screen is locked"
         self.e.run("watch")
         self.assertEqual(self.lines(), [])                                  # read in its window, nothing open
