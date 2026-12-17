@@ -18,6 +18,7 @@ hl.bind(mod .. " + CTRL + E", hl.dsp.exec_cmd(apps.fileManager), { description =
 hl.bind(mod .. " + A", hl.dsp.exec_cmd(apps.menu),        { description = "App launcher" })
 hl.bind(mod .. " + R", hl.dsp.exec_cmd(apps.menu),        { description = "App launcher" })
 hl.bind(mod .. " + C", hl.dsp.exec_cmd(apps.clipboard),   { description = "Clipboard history" })
+hl.bind(mod .. " + SHIFT + C", hl.dsp.exec_cmd("clip-private"), { description = "Clipboard history pause (for passwords)" })
 hl.bind(mod .. " + L", hl.dsp.exec_cmd(apps.lock),        { description = "Lock screen" })
 hl.bind(mod .. " + H", hl.dsp.exec_cmd(apps.mailHelp),    { description = "Toggle aerc cheatsheet" })
 hl.bind(mod .. " + D", hl.dsp.exec_cmd(apps.ask),         { description = "Quick ask (Claude)" })

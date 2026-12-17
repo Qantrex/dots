@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""hist-scrub: remove shell history entries that look like they hold a password, token or key.
+
+  hist-scrub          dry run: counts per reason and file, nothing printed from the entries
+  hist-scrub --apply  remove them (each file rewritten in place, mode kept)
+
+Files: ~/.zsh_history (extended format, multi-line entries kept together), ~/.bash_history, ~/.python_history.
+Heuristics, so it can miss things and can remove a harmless line. Open shells keep their own history in memory
+and may write it back when they exit: run it again after closing them (or after a reboot).
+"""
+import os, re, shutil, sys
+
+HOME = os.path.expanduser("~")
+FILES = [".zsh_history", ".bash_history", ".python_history"]
+
+RULES = [
+    ("password option or word", re.compile(rb"(?i)(--?pass(word)?[ =]\S|\bpass(word|wd)?\s*[:=]\s*\S|\bpwd\s*=\s*\S|mysql\b.*\s-p\S)")),
+    ("token, key or secret assignment", re.compile(rb"(?i)\b\w*(token|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|passphrase)\w*\s*[:=]\s*['\"]?[^\s'\"$]{6,}")),
+    ("auth header or user:pass", re.compile(rb"(?i)(authorization:|bearer\s+[a-z0-9._-]{10,}|curl\b.*\s-u\s*\S+:\S+|https?://[^/\s:@]+:[^/\s@]+@)")),
+    ("known token format", re.compile(rb"(sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY)")),
+    ("secret piped to a tool", re.compile(rb"(?i)(echo|printf)\s+['\"]?[^\s|'\"]{8,}['\"]?\s*\|\s*(sudo\s+-S|wl-copy|xclip|secret-tool|passwd|chpasswd|docker\s+login|gh\s+auth|rbw\s+(add|edit))")),
+    ("sshpass / htpasswd -b", re.compile(rb"(sshpass\s+-p|htpasswd\s+-\w*b)")),
+]
+
+_cmds = None
+
+
+def commands():
+    global _cmds
+    if _cmds is None:
+        _cmds = set()
+        for d in os.environ.get("PATH", "").split(":"):
+            try:
+                _cmds.update(os.listdir(d))
+            except OSError:
+                pass
+    return _cmds
+
+
+def pasted_secret(cmd):
+    """a single word that is no command and looks like a password typed at the prompt by mistake"""
+    w = cmd.strip()
+    if not w or b" " in w or b"/" in w or len(w) < 8 or len(w) > 128:
+        return False
+    try:
+        s = w.decode()
+    except UnicodeDecodeError:
+        return False
+    if s in commands() or s.startswith(("./", "~", "-", "$", "!", "#")) or "=" in s:
+        return False
+    classes = sum(bool(re.search(p, s)) for p in (r"[a-z]", r"[A-Z]", r"[0-9]", r"[^A-Za-z0-9]"))
+    return classes >= 3
+
+
+def reason(cmd):
+    for name, rx in RULES:
+        if rx.search(cmd):
+            return name
+    if pasted_secret(cmd):
+        return "lone word that looks like a password"
+    return None
+
+
+def zsh_entries(data):
+    """split zsh extended history into entries (a line ending in a backslash continues the entry)"""
+    out, cur = [], []
+    for line in data.split(b"\n"):
+        cur.append(line)
+        if not line.endswith(b"\\"):
+            out.append(b"\n".join(cur))
+            cur = []
+    if cur:
+        out.append(b"\n".join(cur))
+    return out
+
+
+def command_of(entry):
+    m = re.match(rb"^: \d+:\d+;", entry)
+    return entry[m.end():] if m else entry
+
+
+def main():
+    apply = "--apply" in sys.argv[1:]
+    total = 0
+    for name in FILES:
+        p = os.path.join(HOME, name)
+        if not os.path.isfile(p):
+            continue
+        data = open(p, "rb").read()
+        entries = zsh_entries(data) if name == ".zsh_history" else data.split(b"\n")
+        keep, counts = [], {}
+        for e in entries:
+            r = reason(command_of(e)) if e else None
+            if r:
+                counts[r] = counts.get(r, 0) + 1
+            else:
+                keep.append(e)
+        n = sum(counts.values())
+        total += n
+        print(f"{name}: {n} of {len(entries)} entries" + "".join(f"\n  {v:4d}  {k}" for k, v in sorted(counts.items())))
+        if apply and n:
+            mode = os.stat(p).st_mode & 0o777
+            tmp = p + ".scrub-tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(b"\n".join(keep))
+            os.chmod(tmp, mode)
+            os.replace(tmp, p)
+    print(("removed " if apply else "would remove ") + f"{total} entries" + ("" if apply else " (run with --apply)"))
+
+
+if __name__ == "__main__":
+    main()

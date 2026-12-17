@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# clip-private: pause the text clipboard history (cliphist) while copying passwords.
+#   clip-private [toggle|on|off|status]   on = private (history paused), off = history records again
+# The watcher is the one started in hypr autostart.lua: wl-paste --type text --watch cliphist store
+set -u
+PAT='wl-paste --type text +--watch cliphist store'
+running() { pgrep -u "$USER" -f "$PAT" >/dev/null; }
+say() { notify-send -a clipboard "Clipboard" "$1" 2>/dev/null; echo "$1"; }
+on()  { pkill -u "$USER" -f "$PAT"; wl-copy --clear; say "private: history paused"; }
+off() { running || setsid -f wl-paste --type text --watch cliphist store >/dev/null 2>&1; wl-copy --clear; say "history records again"; }
+case "${1:-toggle}" in
+  on) on ;;
+  off) off ;;
+  status) running && echo "history records" || echo "private: history paused" ;;
+  toggle) if running; then on; else off; fi ;;
+  *) echo "usage: clip-private [toggle|on|off|status]" >&2; exit 2 ;;
+esac
