@@ -197,8 +197,10 @@ class LogTest(unittest.TestCase):
         tp = self.e.transcript("s-demo", [prompt(0), send, answer(6), meta, answer(12)])
         self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[2], "sent\n")
 
-    def test_a_turn_the_owner_typed_minutes_ago_ends_without_a_line_for_the_main_chat(self):
+    def test_while_the_owner_talks_to_a_thread_no_stop_tells_the_main_chat(self):
         # 2026-12-15: a tutoring thread sent [done] on every answer while the owner typed in its window.
+        # 2026-12-17: a security thread sent [needs] and "still open" lines the owner had just read there.
+        self.e.env["THREAD_AWAY"] = ""                                      # not away, whatever this screen shows
         now = time.time() - T0
         typed = lambda sec, text="why 0,84": dict(prompt(sec, text), origin={"kind": "human"}, promptSource="typed")
         sent = lambda tp: self.e.run("signal", "demo", "--transcript", tp).split("\t")[2].strip()
@@ -207,18 +209,25 @@ class LogTest(unittest.TestCase):
         self.assertEqual(sent(tp), "owner")
         self.e.run("step", "demo", "1/3", "building")                       # a pause too
         self.assertEqual(sent(tp), "owner")
-        tp = self.e.transcript("s-demo", [typed(now - 900), answer(now - 100)])    # typed 15 min ago: gone
+        self.e.run("needs", "demo", "log in to the site")                   # and a needs
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[0], "needs")
+        self.assertEqual(sent(tp), "owner")
+        # The owner typed 10 min ago, the main chat relayed something since: still talking.
+        tp = self.e.transcript("s-demo", [typed(now - 600), answer(now - 590),
+                                          typed(now - 60, "Owner, word for word: go on"), answer(now - 50)])
+        self.assertEqual(sent(tp), "owner")
+        tp = self.e.transcript("s-demo", [typed(now - 960), answer(now - 100)])    # typed 16 min ago: gone
         self.assertEqual(sent(tp), "")
         tp = self.e.transcript("s-demo", [typed(now - 120, "Owner, word for word: go on"), answer(now - 100)])
-        self.assertEqual(sent(tp), "")                                      # the main chat's relay
+        self.assertEqual(sent(tp), "")                                      # only the main chat's relay
         tp = self.e.transcript("s-demo", [prompt(now - 120), answer(now - 100)])
         self.assertEqual(sent(tp), "")                                      # not marked as typed by a person
-        self.e.run("needs", "demo", "log in to the site")
-        tp = self.e.transcript("s-demo", [typed(now - 60), answer(now - 50)])
-        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[0], "needs")
-        self.assertNotEqual(sent(tp), "owner")                              # a needs always goes out
+        tp = self.e.transcript("s-demo", [typed(now - 120), answer(now - 100)])
+        self.e.env["THREAD_AWAY"] = "the screen is locked"                  # locked: they left
+        self.assertEqual(sent(tp), "")
 
     def test_a_prompt_code_typed_is_not_the_owners(self):
+        self.e.env["THREAD_AWAY"] = ""
         now = time.time() - T0
         typed = dict(prompt(now - 60, "go on with step 2"), origin={"kind": "human"}, promptSource="typed")
         tp = self.e.transcript("s-demo", [typed, answer(now - 50)])
@@ -367,6 +376,56 @@ class WatchBase(unittest.TestCase):
                 return sorted(l.split("'")[1] for l in fh)
         except OSError:
             return []
+
+
+class HeldTest(WatchBase):
+    """Lines held while the owner talked to a thread: one line of what is still open once they left."""
+
+    def setUp(self):
+        super().setUp()
+        self.e.env["THREAD_AWAY"] = ""
+        self.now = time.time() - T0
+        self.e.state("demo", "s-demo", progress="2/3 waiting")
+
+    def talk(self, ago):
+        typed = dict(prompt(self.now - ago, "and now?"), origin={"kind": "human"}, promptSource="typed")
+        self.e.transcript("s-demo", [typed, answer(self.now - ago + 10)])
+
+    def lines(self):
+        try:
+            return open(self.added).read().splitlines()
+        except OSError:
+            return []
+
+    def test_a_held_needs_goes_out_once_after_the_owner_left(self):
+        self.e.run("needs", "demo", "replace the recovery code")
+        self.talk(120)
+        self.assertEqual(subprocess.run([sys.executable, THREAD, "talking", "demo", "--hold", "needs"],
+                                        env=self.e.env).returncode, 0)
+        self.e.run("hold", "demo", "needs")
+        self.e.run("watch")
+        self.assertEqual(self.lines(), [])                                  # still talking: nothing
+        self.talk(16 * 60)                                                  # 16 min without a prompt: left
+        self.assertEqual(subprocess.run([sys.executable, THREAD, "talking", "demo"], env=self.e.env).returncode, 1)
+        self.e.run("watch")
+        out = self.lines()
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].startswith("add --wake needs thread 'demo': the owner left its window"), out[0])
+        self.assertIn("still open for them: needs: replace the recovery code", out[0])
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)                              # once
+
+    def test_a_lock_releases_at_once_and_nothing_open_sends_nothing(self):
+        self.talk(60)
+        self.e.run("hold", "demo", "done")
+        self.e.env["THREAD_AWAY"] = "the screen is locked"
+        self.e.run("watch")
+        self.assertEqual(self.lines(), [])                                  # read in its window, nothing open
+        self.assertFalse(os.path.exists(os.path.join(self.e.dir, "state", "agentic", "held", "demo.json")))
+        self.e.run("needs", "demo", "sign the form")
+        self.e.run("hold", "demo", "needs")
+        self.e.run("watch")
+        self.assertIn("(the screen is locked); still open for them: needs: sign the form", self.lines()[0])
 
 
 class StepDisplayTest(WatchBase):

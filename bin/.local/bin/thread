@@ -174,7 +174,13 @@
                                              "peer" for a paused or idle stop of a turn another thread's
                                              SendMessage started and that messaged that thread back (no
                                              `thread needs`): the hook writes no inbox line;
-                                             "notified" for a question round `thread ask` already announced)
+                                             "notified" for a question round `thread ask` already announced;
+                                             "owner" while the owner talks to the thread in its window, typed
+                                             there in the last 15 min and not away: the hook holds the line)
+  thread talking <name> [--hold <level>]     exit 0 when the owner talks to the thread now (--hold: note a held
+                                             line), else 1
+  thread hold <name> <level>                 note a line the stop hook held; `thread watch` sends one line of
+                                             what is still open (needs, questions) once the owner left
   thread result <name> [--transcript <file>] the thread's result card in ~/Notes/Results from its newest answer
                                              (a done stop writes it by itself): one card per thread session,
                                              newest answer on top, files from /tmp and other short-lived places
@@ -803,7 +809,10 @@ def protocol(name, report="normal"):
                   "anything less reaches the main chat as paused). When you stop, the main chat hears it by "
                   "itself and reads the first line of your answer, so start every final answer with a one-line "
                   "summary: that line is your report. SendMessage to \"main-chat\" is for questions to the main "
-                  "chat during the work, not for the result. Another thread is reached the same way, SendMessage "
+                  "chat during the work, not for the result. While the owner talks to you directly in your window, "
+                  "answer and report to them there, never to main-chat by SendMessage (your stops then tell the main "
+                  "chat nothing; what is still open reaches it once they leave); a bug in the thread tools or the "
+                  "workflow goes straight to the `fixes` thread. Another thread is reached the same way, SendMessage "
                   "with its thread name as `to` (ListAgents lists the running ones); one that is not running "
                   "can't get it, so tell the main chat instead of resuming it. Messages from the main chat and "
                   "other threads arrive the same way, as <cross-session-message>. One may quote the owner, but it "
@@ -3367,48 +3376,42 @@ def last_turn(tpath):
     return sent, bool(peer) and not peer.startswith("main-chat") and replied and not other and not needs
 
 
-OWNER_TURN = 10 * 60     # a turn the owner started by typing this long ago or less: they are in a back-and-forth
+OWNER_TALK = 15 * 60     # the owner typed in the thread's window this long ago or less: they are talking to it
+HELD = os.path.join(os.path.dirname(PROGRESS), "held")     # threads whose lines were held while the owner talked
 
 
-def owner_turn(name, tpath, now=None):
-    """True when the owner typed the prompt that started the thread's last turn, less than OWNER_TURN ago: they
-    work in that window and read the answer there, so its done, idle or paused stop is no news for the main chat
-    (2026-12-15: a tutoring thread sent a [done] line on every answer while the owner typed there with the browser
-    in front). Not the owner's: a peer message, code's lines (CODE_LINES, a relay's wording) and anything `thread
-    send`, `thread start` or `thread resume` typed (note_typed, the durations log) shortly before."""
-    now = now or time.time()
+def owner_prompt_at(name, tpath):
+    """Unix time of the newest prompt the owner typed into the thread's window, else 0. Not the owner's: a peer
+    message, code's lines (CODE_LINES, a relay's wording) and anything `thread send`, `thread start` or
+    `thread resume` typed (note_typed, the durations log) shortly before."""
     try:
         with open(tpath, encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()[-400:]
-    except OSError:
-        return False
-    start = None
+    except (OSError, TypeError):
+        return 0
+    prompts = []
     for line in lines:
         try:
             e = json.loads(line)
         except ValueError:
             continue
-        if e.get("type") != "user" or "toolUseResult" in e or (e.get("isMeta") and not peer_message(e)):
+        if e.get("type") != "user" or "toolUseResult" in e or e.get("isMeta") or peer_message(e):
             continue
         c = (e.get("message") or {}).get("content")
         if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
             continue
-        start = e
-    if not start or peer_message(start):
-        return False
-    if (start.get("origin") or {}).get("kind") != "human" and start.get("promptSource") != "typed":
-        return False
-    c = (start.get("message") or {}).get("content")
-    text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))
-    t = iso_ts(start.get("timestamp", "")) or 0
-    if not 0 <= now - t <= OWNER_TURN or text.lstrip().startswith(CODE_LINES) or relay_text(text):
-        return False
-    near = lambda x: t - 120 <= x <= t + 10
+        if (e.get("origin") or {}).get("kind") != "human" and e.get("promptSource") != "typed":
+            continue
+        text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))
+        if text.lstrip().startswith(CODE_LINES) or relay_text(text):
+            continue
+        prompts.append(iso_ts(e.get("timestamp", "")) or 0)
+    if not prompts:
+        return 0
     try:
-        if any(near(x) for x in json.load(open(os.path.join(TYPED, name + ".json")))):
-            return False
+        typed = [x for x in json.load(open(os.path.join(TYPED, name + ".json"))) if isinstance(x, (int, float))]
     except (OSError, ValueError, TypeError):
-        pass
+        typed = []
     try:
         with open(DURATIONS, encoding="utf-8") as f:
             tail = f.readlines()[-300:]
@@ -3419,9 +3422,123 @@ def owner_turn(name, tpath, now=None):
             ev = json.loads(line)
         except ValueError:
             continue
-        if ev.get("thread") == name and ev.get("event") in ("start", "resume") and near(ev.get("ts") or 0):
-            return False
-    return True
+        if ev.get("thread") == name and ev.get("event") in ("start", "resume"):
+            typed.append(ev.get("ts") or 0)
+    for t in sorted(prompts, reverse=True):
+        if not any(t - 120 <= x <= t + 10 for x in typed):
+            return t
+    return 0
+
+
+def owner_talking(name, tpath, now=None):
+    """The owner is talking to the thread in its own window: they typed there less than OWNER_TALK ago and are
+    not away (screen locked, night mode, `thread away`). Its stops then tell the main chat nothing, not even a
+    needs or questions: the owner reads them there (2026-12-15 a tutoring thread, 2026-12-17 a security thread
+    whose needs the main chat relayed back to the owner who had just read them)."""
+    now = now or time.time()
+    t = owner_prompt_at(name, tpath)
+    return bool(t) and 0 <= now - t <= OWNER_TALK and not owner_away()
+
+
+def hold(name, level):
+    """Note a line the stop hook kept from the main chat while the owner was with the thread: `thread watch`
+    sends one line of what is still open once they left (release_held)."""
+    path = os.path.join(HELD, name + ".json")
+    try:
+        h = json.load(open(path))
+    except (OSError, ValueError):
+        h = {"since": round(time.time()), "levels": []}
+    h["last"] = round(time.time())
+    h["levels"] = (h.get("levels") or [])[-49:] + [level]
+    os.makedirs(HELD, exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(h, f)
+    os.replace(path + ".tmp", path)
+
+
+def foot_of(pid):
+    """The foot terminal a process shows in: its foot ancestor, else None."""
+    while pid and pid not in ("0", "1"):
+        try:
+            if open(f"/proc/{pid}/comm").read().strip() == "foot":
+                return pid
+            pid = re.search(r"^PPid:\s*(\d+)", open(f"/proc/{pid}/status").read(), re.M).group(1)
+        except (OSError, AttributeError):
+            return None
+    return None
+
+
+def pane_focused(pane):
+    """A tmux client shows the pane and its foot window has the focus (as the stop hook's on_screen)."""
+    if not pane:
+        return False
+    try:
+        focused = str(json.loads(sh(["hyprctl", "activewindow", "-j"]) or "{}").get("pid") or "")
+    except ValueError:
+        return False
+    if not focused:
+        return False
+    for line in sh(["tmux", "list-clients", "-F", "#{client_pid}:#{pane_id}"]).split():
+        cpid, _, cpane = line.partition(":")
+        if cpane == pane and foot_of(cpid) == focused:
+            return True
+    return False
+
+
+def release_held(wins, now=None):
+    """For `thread watch`: a thread whose lines were held while the owner talked to it, and the owner left it (no
+    prompt typed there for OWNER_TALK and its window not in front, or the owner is away): one line to the main
+    chat with what is still open for the owner (its needs, an open question round), with a wake; nothing when
+    nothing is open, since the owner read the rest in its window."""
+    now = now or time.time()
+    for f in glob.glob(os.path.join(HELD, "*.json")):
+        name = os.path.basename(f)[:-5]
+        fm = read(name)[0] or {}
+        tpath = transcript_of(fm.get("session", "")) if fm.get("session") else None
+        away = owner_away()
+        pane = wins[name][2] if name in wins else ""
+        if not away and (owner_talking(name, tpath, now) or pane_focused(pane)):
+            continue
+        try:
+            h = json.load(open(f))
+            os.remove(f)
+        except (OSError, ValueError):
+            continue
+        rnd = open_round(name)
+        open_items = [f"needs: {fm['needs']}"] if fm.get("needs") else []
+        if rnd:
+            open_items.append(f"{len(rnd['questions'])} question(s) ("
+                              + ", ".join(q.get("header", "") for q in rnd["questions"]) + ")")
+        log_event(name, "released", fm, held=len(h.get("levels") or []), open=bool(open_items),
+                  why=away or "left its window")
+        if not open_items:
+            continue
+        since = datetime.fromtimestamp(h.get("since") or now).strftime("%H:%M")
+        text = (f"'{name}': the owner left its window ({away or f'no prompt typed there for {OWNER_TALK // 60} min'}); "
+                f"still open for them: {'; '.join(open_items)} (lines held since {since})")
+        subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "needs", "thread", text[:400]],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+
+
+def cmd_hold(args):
+    """`thread hold <name> <level>` (the stop hook); `thread talking <name> [--hold <level>]`: exit 0 when the
+    owner talks to the thread now (with --hold: and note the held line), else 1."""
+    if len(args) < 2 or slug(args[0]) != args[0]:
+        sys.exit("thread hold <name> <level>")
+    hold(args[0], " ".join(args[1:]))
+
+
+def cmd_talking(args):
+    if not args or slug(args[0]) != args[0]:
+        sys.exit("thread talking <name> [--hold <level>]")
+    name = args[0]
+    fm = read(name)[0] or {}
+    tpath = transcript_of(fm.get("session", "")) if fm.get("session") else None
+    if not tpath or not owner_talking(name, tpath):
+        sys.exit(1)
+    if "--hold" in args[1:]:
+        i = args.index("--hold")
+        hold(name, args[i + 1] if i + 1 < len(args) else "needs")
 
 
 def stop_label(name, fm):
@@ -3469,10 +3586,9 @@ def cmd_signal(args):
         # Told before and unchanged (2026-11-29: 103 of 173 needs stops since 11-22 repeated the same text):
         # the stop only queues a line that says the needs text is old.
         sent = "notified"           # `thread needs` already woke the main chat: the stop only queues its line
-    if label in ("done", "paused", "idle") and sent not in ("silent", "notified") and tpath \
-            and owner_turn(name, tpath):
-        # The owner is in a back-and-forth in the thread's window: the stop hook writes its progress but no
-        # inbox line and wakes nobody; needs and questions still go out.
+    if sent != "silent" and tpath and owner_talking(name, tpath):
+        # The owner talks to the thread in its window: the stop hook writes its progress and holds the line
+        # (`thread hold`); `thread watch` tells the main chat what is still open once they left.
         sent = "owner"
     elif label in ("paused", "idle") and sent != "silent" and handoff:
         # A handoff between threads (last_turn), not news for the owner: the stop hook writes no inbox line and
@@ -4925,6 +5041,7 @@ def cmd_watch(args):
     budget_resume(ag, wins, now)  # threads a --resume cap paused, once its meter has reset
     session_check(now)          # the session's end is 15 min away
     inbox_retry(now)
+    release_held(wins, now)     # the owner left a thread they talked to: what is still open goes to the main chat
     asking_check(now, wins)     # a dialog open in a thread window while the owner is away
     away_check()                # `thread away on` ends once the screen here was locked and unlocked again
     forwarded_check(now)        # a round sent to the other machine that nobody answered there
@@ -6222,6 +6339,10 @@ def main():
         cmd_answer(rest)
     elif cmd == "signal":
         cmd_signal(rest)
+    elif cmd == "hold":
+        cmd_hold(rest)
+    elif cmd == "talking":
+        cmd_talking(rest)
     elif cmd == "result":
         cmd_result(rest)
     elif cmd == "watch":
