@@ -796,7 +796,7 @@ has *master password re-prompt* on, so `rbw` asks for the master password on
 every unlock, even while it is otherwise unlocked. The key goes straight from
 `rbw` into gocryptfs and is never shown or copied.
 
-Unlock with `SUPER+SHIFT+V` (opens the default file manager), the Vault tile in the control
+Unlock with `SUPER+SHIFT+V` (see below), the Vault tile in the control
 centre, or `vault`. While it is open an open-lock icon sits in the bar: a click
 opens `~/Vault`, a right-click (or `vault lock`, or the tile) closes it.
 
