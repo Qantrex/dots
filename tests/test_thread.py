@@ -2265,6 +2265,66 @@ class ResultCardTest(unittest.TestCase):
         self.assertIn(f"(file://{os.path.abspath(THREAD)})", c)           # durable, outside the vault: linked
         self.assertEqual(self.results("count").strip(), "1")
 
+    def done_card(self, name, *paths, goal="demo"):
+        self.e.state(name, "s-" + name, progress="3/3 done")
+        if goal != "demo":
+            st = os.path.join(self.e.threads, name + ".md")
+            text = open(st).read().replace("## Goal\ndemo", "## Goal\n" + goal)
+            with open(st, "w") as f:
+                f.write(text)
+        text = "**Done:** see the files.\n" + "\n".join(f"`{p}`" for p in paths)
+        tp = self.e.transcript("s-" + name, [prompt(0), answer(60, text)])
+        self.e.run("signal", name, "--transcript", tp)
+        return self.card(name)
+
+    def copied(self):
+        d = os.path.join(self.results_dir, "files")
+        return sorted(f for _, _, fs in os.walk(d) for f in fs) if os.path.isdir(d) else []
+
+    def put(self, folder, name, mode=0o644):
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name)
+        with open(path, "w") as f:
+            f.write("x")
+        os.chmod(path, mode)
+        return path
+
+    def test_a_recovery_phrase_from_downloads_is_never_copied_into_the_vault(self):
+        # 2026-12-17: a security thread named a secret file in Downloads; the card copied it into the
+        # synced vault. Both rules stop it now: the name looks secret, and the thread is about security.
+        pdf = self.put(os.path.join(self.e.dir, "Downloads"), "mail-recovery-phrase.pdf")
+        c = self.done_card("account-security", pdf)
+        self.assertEqual(self.copied(), [])
+        self.assertIn("not copied (looks sensitive): `mail-recovery-phrase.pdf`", c)
+        c = self.done_card("demo", pdf)                                     # any thread
+        self.assertEqual(self.copied(), [])
+        self.assertIn("not copied (looks sensitive): `mail-recovery-phrase.pdf`", c)
+
+    def test_secret_looking_names_and_owner_only_files_stay_out(self):
+        names = ["api-token.txt", "Backup-Codes.txt", "server.pem", "db.kdbx", ".env", "notes.gpg", "my-2FA.png",
+                 "vault-export.json", "seed.txt", "passwords.csv", "credentials.json", "cert.p12", "id.key"]
+        paths = [self.put(self.scratch, n) for n in names]
+        paths.append(self.put(self.scratch, "plain.txt", 0o600))           # only its owner may read it
+        paths.append(self.put(os.path.join(self.e.dir, ".config", "tool"), "settings.json"))
+        paths.append(self.put(os.path.join(self.e.dir, ".local", "share", "bw-rescue"), "dump.json"))
+        c = self.done_card("demo", *paths)
+        self.assertEqual(self.copied(), [])
+        for p in paths:
+            self.assertIn(f"not copied (looks sensitive): `{os.path.basename(p)}`", c)
+
+    def test_downloads_files_are_linked_by_path_not_copied(self):
+        pic = self.put(os.path.join(self.e.dir, "Downloads"), "photo.jpg")
+        c = self.done_card("demo", pic, self.pdf)
+        self.assertEqual(self.copied(), ["report.pdf"])                     # the scratch file still is copied
+        self.assertIn(f"(file://{pic}) `~/Downloads/photo.jpg` (not copied: Downloads files stay there)", c)
+
+    def test_a_security_thread_copies_nothing(self):
+        for name, goal in [("security-review", "demo"), ("account-recovery", "demo"), ("helper", "Check the incident")]:
+            c = self.done_card(name, self.pdf, goal=goal)
+            self.assertEqual(self.copied(), [], name)
+            self.assertIn(f"(file://{self.pdf})", c)
+            self.assertIn("(not copied: security thread)", c)
+
     def test_what_the_thread_showed_the_owner_is_on_its_card(self):
         env = dict(self.e.env, PATH=self.scratch + ":" + os.environ["PATH"])
         open(os.path.join(self.scratch, "notify-send"), "w").write("#!/bin/sh\n")

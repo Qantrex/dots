@@ -178,7 +178,8 @@
   thread result <name> [--transcript <file>] the thread's result card in ~/Notes/Results from its newest answer
                                              (a done stop writes it by itself): one card per thread session,
                                              newest answer on top, files from /tmp and other short-lived places
-                                             copied to Results/files/<card>/
+                                             copied to Results/files/<card>/ (never Downloads, secret-looking
+                                             or owner-only files, or any file of a security thread)
   thread watch                               for the agentic-watch timer (every 5 min): a thread still in its
                                              turn (working, not idle at its prompt) whose pane (with its token
                                              count), transcript and subagents stay unchanged 10 min, 3 min
@@ -3634,6 +3635,39 @@ def vault_link(real):
     return f"[[{rel}|{os.path.basename(rel)}]]" if "/" in rel else f"[[{rel}]]"
 
 
+DOWNLOADS = os.path.join(HOME, "Downloads") + "/"
+SECRET_DIRS = tuple(os.path.join(HOME, d) + "/" for d in (".local/share/bw-rescue", ".config", ".ssh", ".gnupg"))
+SECRET_NAME = re.compile(r"recovery|export|secret|key|token|passw|backup-code|2fa|totp|seed|vault|rescue|credential"
+                         r"|\.(pem|kdbx|gpg|asc|p12|pfx)$|\.env\b", re.I)
+SECURITY_WORK = re.compile(r"secur|cyber|incident|recover|compromis|exploit|pentest|password|credential", re.I)
+
+
+def looks_sensitive(path):
+    """A file the result card never copies into the synced vault (2026-12-17: a secret file from Downloads
+    was copied into Results/files and synced): a secret-looking name, a file only its owner may
+    read, or anything in the folders where keys and exports live."""
+    real = os.path.realpath(path)
+    if any(p.startswith(d) for p in (path, real) for d in SECRET_DIRS):
+        return True
+    if SECRET_NAME.search(os.path.basename(path)) or SECRET_NAME.search(os.path.basename(real)):
+        return True
+    try:
+        return not os.stat(real).st_mode & 0o044          # no group or world read bit: private on purpose
+    except OSError:
+        return True
+
+
+def security_thread(name, fm, body=""):
+    """A thread about security, account recovery or an incident: its card links files and copies none."""
+    goal = re.search(r"^## Goal\n(.*?)(?=^## |\Z)", body or "", re.S | re.M)
+    return bool(SECURITY_WORK.search(name or "") or SECURITY_WORK.search(fm.get("folder") or "")
+                or (goal and SECURITY_WORK.search(goal.group(1))))
+
+
+def path_link(real):
+    return f"[{os.path.basename(real)}](file://{real.replace(' ', '%20')}) `{real.replace(HOME, '~', 1)}`"
+
+
 def copy_into(src, folder):
     """Copy a file into folder (made on demand); a different file with the same name gets -2, -3, ..."""
     os.makedirs(folder, exist_ok=True)
@@ -3647,10 +3681,11 @@ def copy_into(src, folder):
     return dest
 
 
-def collect_files(text, body, tpath, stem, session=""):
+def collect_files(text, body, tpath, stem, session="", copy=True):
     """What the result points to: files named in the answer or under "Where things are", and vault notes the
-    session wrote. Short-lived files are copied next to the card (Results/files/<card>/). Returns (rewrites
-    {path as written: link}, lines for the Files section)."""
+    session wrote. Short-lived files are copied next to the card (Results/files/<card>/), except files that
+    look sensitive, anything from Downloads (linked by path) and all files of a security thread (copy=False).
+    Returns (rewrites {path as written: link}, lines for the Files section)."""
     # The state file names code and logs too: from there only vault files and short-lived ones count. Of the
     # files the session wrote, only vault notes (code in the vault, like Homelab/deploy, is not a result).
     found = mentioned_paths(text)
@@ -3671,6 +3706,13 @@ def collect_files(text, body, tpath, stem, session=""):
         if in_vault(real):
             link = vault_link(real)
             entries.append(f"- {link}")
+        elif short_lived(real) and looks_sensitive(real):
+            entries.append(f"- not copied (looks sensitive): `{os.path.basename(real)}`, still at "
+                           f"`{real.replace(HOME, '~', 1)}`")
+        elif short_lived(real) and (not copy or (real + "/").startswith(DOWNLOADS)
+                                    or os.path.realpath(real).startswith(DOWNLOADS)):
+            entries.append(f"- {path_link(real)} (not copied: "
+                           f"{'security thread' if not copy else 'Downloads files stay there'})")
         elif short_lived(real):
             size = os.path.getsize(real)
             if size > COPY_MAX:
@@ -3680,7 +3722,7 @@ def collect_files(text, body, tpath, stem, session=""):
                 link = vault_link(copy_into(real, os.path.join(RESULTS, "files", stem)))
                 entries.append(f"- {link} (copied from `{real}`)")
         else:
-            entries.append(f"- [{os.path.basename(real)}](file://{real.replace(' ', '%20')}) `{real.replace(HOME, '~', 1)}`")
+            entries.append(f"- {path_link(real)}")
         if real in seen:
             entries[-1] += " (shown to the owner)"
         done[real] = link
@@ -3752,7 +3794,7 @@ def write_card(name, fm, tpath, until=None, read_flag=None):
         card = os.path.join(RESULTS, stem + ".md")
     stem = os.path.basename(card)[:-3]
     body = read(name)[1] or ""
-    rewrites, entries = collect_files(text, body, tpath, stem, session)
+    rewrites, entries = collect_files(text, body, tpath, stem, session, copy=not security_thread(name, fm, body))
     entry = {"at": when.isoformat(timespec="minutes"), "hash": h, "text": relink(text, rewrites), "files": entries}
     if fresh:
         rec["results"].append(entry)
