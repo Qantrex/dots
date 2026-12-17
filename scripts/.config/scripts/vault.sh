@@ -169,7 +169,9 @@ unlock() {
 
 # A program started here keeps everything it writes under ~/Vault/.home:
 # HOME and the XDG folders point there, Wine makes no menu entries or icons
-# outside, sound streams carry no program name into PipeWire's saved state,
+# outside, sound streams carry no program name into WirePlumber's saved state
+# where the program lets PULSE_PROP name them (Wine doesn't: the wireplumber
+# package keeps no state for .exe streams at all),
 # and `journal record` logs its windows without a title (VAULT_RUN=1).
 run() {
     if (( $# == 0 )); then
