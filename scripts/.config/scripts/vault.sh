@@ -19,6 +19,12 @@
 # entries on Vaultwarden 1.37, doy/rbw#385). Recovery there is a copy of
 # gocryptfs.conf in ~/.config/vault/, which opens only with that key.
 #
+# After `vault passwd` a machine's vault opens with a password typed into a
+# password window instead (marker ~/.config/vault/typed). The Bitwarden key
+# still opens it through the copy of the old gocryptfs.conf:
+#   rbw get "Vault (gocryptfs)" | gocryptfs -passfile /dev/stdin \
+#       -config ~/.config/vault/gocryptfs.conf ~/.vault ~/Vault
+#
 # Usage (`vault` is an alias for this script):
 #   vault init     create this machine's vault (and the entry, if none yet)
 #   vault [open]   unlock if needed
@@ -27,6 +33,8 @@
 #                  so its settings, caches and history stay in the vault
 #   vault start    unlock, then run ~/Vault/.start through `vault run` if the
 #                  vault has one, else open ~/Vault in the file manager
+#   vault passwd   open this machine's vault with a typed password from now
+#                  on (asked in a password window), or change that password
 #   vault lock     close it again
 #   vault get      print locked/unlocked
 #   vault status   print the bar's JSON (lock icon)
@@ -37,6 +45,7 @@ readonly CIPHER=${VAULT_CIPHER:-$HOME/.vault}
 readonly PLAIN=${VAULT_DIR:-$HOME/Vault}
 readonly ENTRY=${VAULT_ENTRY:-"Vault (gocryptfs)"}
 readonly CONFCOPY=${XDG_CONFIG_HOME:-$HOME/.config}/vault/gocryptfs.conf
+readonly TYPED=${XDG_CONFIG_HOME:-$HOME/.config}/vault/typed
 readonly RUNHOME=$PLAIN/.home
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 readonly SELF
@@ -137,6 +146,56 @@ init_from_entry() {
     say "created with the key in \"$ENTRY\"; recovery copy of gocryptfs.conf in $CONFCOPY"
 }
 
+# A password from a pinentry window on stdout; fails when cancelled or empty.
+# $1 the window's text (no % or newlines), $2 "twice" to ask for it twice.
+ask_pin() {
+    local cmds out pin
+    cmds="SETTITLE Vault\nSETDESC $1\nSETPROMPT Password:\n"
+    [[ ${2:-} == twice ]] && cmds+="SETREPEAT Again:\nSETREPEATERROR The two didn't match\n"
+    out=$(printf "${cmds}GETPIN\nBYE\n" | pinentry 2>/dev/null) || return 1
+    pin=$(sed -n 's/^D //p' <<<"$out")
+    [[ -n $pin ]] || return 1
+    # pinentry sends %, CR and LF as %XX; everything else as typed.
+    pin=${pin//\\/\\\\}
+    printf '%b\n' "${pin//%/\\x}"
+}
+
+# The vault's password on stdout: typed, or the key from Bitwarden.
+secret() {
+    if [[ -e $TYPED ]]; then
+        ask_pin "${1:-Unlock the vault}"
+    else
+        rbw get "$ENTRY"
+    fi
+}
+
+passwd() {
+    if [[ ! -e $CIPHER/gocryptfs.conf ]]; then
+        say "no vault yet, run 'vault init' first"
+        return 1
+    fi
+    local old new
+    if ! old=$(secret "Current vault password"); then
+        say "cancelled"
+        return 1
+    fi
+    # Before the first switch: keep the config that the Bitwarden key opens.
+    if [[ ! -e $TYPED && ! -e $CONFCOPY ]]; then
+        mkdir -p "${CONFCOPY%/*}" && cp "$CIPHER/gocryptfs.conf" "$CONFCOPY" || return 1
+    fi
+    if ! new=$(ask_pin "New vault password (asked twice)" twice); then
+        say "cancelled, nothing changed"
+        return 1
+    fi
+    # logN 18: four times the default work per guess (about 0.5 s per unlock).
+    if ! gocryptfs -passwd -q -scryptn 18 -passfile <(printf '%s\n' "$old") "$CIPHER" <<<"$new" >/dev/null 2>&1; then
+        say "password not changed (wrong current password?)"
+        return 1
+    fi
+    touch "$TYPED"
+    say "changed. The vault now opens with this password; the Bitwarden key still opens it with $CONFCOPY"
+}
+
 unlock() {
     is_open && return 0
     if [[ ! -e $CIPHER/gocryptfs.conf ]]; then
@@ -149,12 +208,16 @@ unlock() {
     fi
 
     mkdir -p "$PLAIN" || return 1
-    rbw get "$ENTRY" | gocryptfs -q -passfile /dev/stdin "$CIPHER" "$PLAIN" 2>/dev/null
+    secret | gocryptfs -q -passfile /dev/stdin "$CIPHER" "$PLAIN" 2>/dev/null
     local st=("${PIPESTATUS[@]}")
     if (( st[0] != 0 || st[1] != 0 )); then
         rmdir "$PLAIN" 2>/dev/null
-        if (( st[0] != 0 )); then
+        if (( st[0] != 0 )) && [[ -e $TYPED ]]; then
+            say "cancelled"
+        elif (( st[0] != 0 )); then
             say "Bitwarden didn't hand out the key (cancelled, or wrong master password)"
+        elif (( st[1] == 12 )) && [[ -e $TYPED ]]; then
+            say "wrong password"
         elif (( st[1] == 12 )); then
             say "the key in \"$ENTRY\" doesn't open this vault"
         else
@@ -227,12 +290,13 @@ case "${1:-open}" in
     init)        init ;;
     open|unlock) unlock ;;
     run)         shift; run "$@" ;;
+    passwd)      passwd ;;
     start)       start ;;
     lock)        lock ;;
     get)         current ;;
     status)      status_json ;;
     *)
-        echo "usage: ${0##*/} {init|open|run <program>|start|lock|get|status}" >&2
+        echo "usage: ${0##*/} {init|open|run <program>|start|passwd|lock|get|status}" >&2
         exit 2
         ;;
 esac

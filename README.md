@@ -815,6 +815,12 @@ Each machine has its own vault; nothing syncs them. On a machine without one,
 only read: rbw 1.15 can't add entries on Vaultwarden 1.37) and keeps a recovery
 copy of its `gocryptfs.conf` in `~/.config/vault/`.
 
+`vault passwd` switches this machine's vault to a password you type (a password
+window asks for it; scrypt logN 18), or changes that password. Before the first
+switch it keeps a copy of the old `gocryptfs.conf` in `~/.config/vault/`, so the
+Bitwarden key still opens the vault:
+`rbw get "Vault (gocryptfs)" | gocryptfs -passfile /dev/stdin -config ~/.config/vault/gocryptfs.conf ~/.vault ~/Vault`.
+
 `vault run <program>` starts a program with its home inside the vault
 (`~/Vault/.home`): its settings, caches and history stay encrypted, Wine makes
 no menu entries outside it, and `journal record` logs its windows as
