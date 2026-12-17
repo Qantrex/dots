@@ -198,7 +198,7 @@ git show 8122bbf:hypr/.config/hypr/_backup-hyprlang-2026-09-23/hyprland.conf
 | `F1` / `F2` / `F3` | Power profile: Quiet / Performance / Balanced |
 | `SHIFT+S` | Screenshot menu: region, window, monitor, all screens |
 | `SHIFT+R` | Reload config and restart the shell |
-| `SHIFT+V` | Unlock `~/Vault` and run its start script or open it ([Vault](#vault)) |
+| `SHIFT+V` | Unlock `~/Vault` and open it ([Vault](#vault)) |
 
 `Fn+F6` (no `SUPER`) turns the touchpad on and off, as does the Touchpad tile in
 the control centre (a crossed-out mouse in the bar means it is off). The state survives reloads and reboots
@@ -797,7 +797,7 @@ has *master password re-prompt* on, so `rbw` asks for the master password on
 every unlock, even while it is otherwise unlocked. The key goes straight from
 `rbw` into gocryptfs and is never shown or copied.
 
-Unlock with `SUPER+SHIFT+V` (see below), the Vault tile in the control
+Unlock with `SUPER+SHIFT+V` (opens the default file manager), the Vault tile in the control
 centre, or `vault`. While it is open an open-lock icon sits in the bar: a click
 opens `~/Vault`, a right-click (or `vault lock`, or the tile) closes it.
 
@@ -824,8 +824,7 @@ Bitwarden key still opens the vault:
 `vault run <program>` starts a program with its home inside the vault
 (`~/Vault/.home`): its settings, caches and history stay encrypted, Wine makes
 no menu entries outside it, and `journal record` logs its windows as
-"(private)". `SUPER+SHIFT+V` runs `vault start`: unlock, then the vault's own
-`~/Vault/.start` script if it has one, else the file manager.
+"(private)".
 
 `~/.vault` is not part of these dotfiles. Back it up like any other data; it is
 encrypted, so any backup location is fine. After a reinstall, restore it and the

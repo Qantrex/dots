@@ -31,8 +31,6 @@
 #   vault run <program> [args]
 #                  unlock, then start a program whose home is ~/Vault/.home,
 #                  so its settings, caches and history stay in the vault
-#   vault start    unlock, then run ~/Vault/.start through `vault run` if the
-#                  vault has one, else open ~/Vault in the file manager
 #   vault passwd   open this machine's vault with a typed password from now
 #                  on (asked in a password window), or change that password
 #   vault lock     close it again
@@ -263,15 +261,6 @@ run() {
         VAULT_RUN=1 VAULT_REAL_HOME="$HOME" "$@"
 }
 
-start() {
-    unlock || return 1
-    if [[ -x $PLAIN/.start ]]; then
-        run "$PLAIN/.start"
-    else
-        xdg-open "$PLAIN"
-    fi
-}
-
 lock() {
     if ! is_open; then
         rmdir "$PLAIN" 2>/dev/null   # only if empty, i.e. our leftover mountpoint
@@ -291,12 +280,11 @@ case "${1:-open}" in
     open|unlock) unlock ;;
     run)         shift; run "$@" ;;
     passwd)      passwd ;;
-    start)       start ;;
     lock)        lock ;;
     get)         current ;;
     status)      status_json ;;
     *)
-        echo "usage: ${0##*/} {init|open|run <program>|start|passwd|lock|get|status}" >&2
+        echo "usage: ${0##*/} {init|open|run <program>|passwd|lock|get|status}" >&2
         exit 2
         ;;
 esac

@@ -105,3 +105,5 @@ export EDITOR=micro VISUAL=micro
 # Claude Code's shells (it snapshots this file): no aliases, so `ls`, `cat`, `grep` are the plain tools it
 # expects. Functions and PATH stay.
 [[ -n $CLAUDECODE ]] && unalias -a
+# Settings for this machine only, kept out of the dotfiles.
+[[ -r ~/.zshrc.local ]] && source ~/.zshrc.local
