@@ -938,6 +938,7 @@ def secret_name(repo, path):
             spec = importlib.util.spec_from_loader("insync_thread",
                                                    SourceFileLoader("insync_thread", os.path.join(here, "thread")))
             mod = importlib.util.module_from_spec(spec)
+            sys.dont_write_bytecode = True                   # no __pycache__ next to the scripts
             spec.loader.exec_module(mod)
             SENSITIVE = mod.SECRET_NAME
         except Exception:
@@ -1192,7 +1193,7 @@ def take_snapshot(c, rel, h, snap, st, need_hub, env, out, mode):
     s["last"], s["taken"] = record, (taken + [want])[-50:]
     if worktree(rel)[0] != ts:
         out["problems"].append(f"{rel}: the uncommitted changes from the {lab} came here, but not exactly")
-    out["tell"].append(f"{rel}: the uncommitted changes from the {lab} are here now ({n} files, as of "
+    out["tell"].append(f"{rel}: the uncommitted changes from the {lab} are here now ({n} file{'s' if n != 1 else ''}, as of "
                        f"{when(snap.get('at', 0))}; not staged)")
 
 

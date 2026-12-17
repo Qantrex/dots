@@ -361,7 +361,7 @@ case $cmd in
             echo "peer: ${#text} characters; put it in a file and send that with peer put" >&2
             exit 1
         fi
-        if ! why=$(printf '%s' "$text" | python3 -c "$CHECK" text); then
+        if ! why=$(printf '%s' "$text" | python3 -B -c "$CHECK" text); then
             echo "peer: nothing sent: $why. Name the rbw entry instead." >&2
             exit 3
         fi
@@ -403,7 +403,7 @@ case $cmd in
             echo "peer: $2 holds links or special files; nothing sent (put the files themselves)" >&2; exit 1
         fi
         [ -n "$(find "$src" -type f | head -1)" ] || { echo "peer: $2 holds no files" >&2; exit 1; }
-        if ! why=$(python3 -c "$CHECK" paths "$BIN_DIR/thread" "$INSYNC_CONF" "$REFUSE" "$src"); then
+        if ! why=$(python3 -B -c "$CHECK" paths "$BIN_DIR/thread" "$INSYNC_CONF" "$REFUSE" "$src"); then
             printf 'peer: nothing sent:\n%s\n' "$why" >&2
             echo "peer: if it really is no secret, the owner copies it by hand" >&2
             exit 3
