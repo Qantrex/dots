@@ -7,7 +7,8 @@
                                 find <text> in commits, shell history, window titles, changed file names and
                                 Claude prompts of the last N days (default 30)
   journal record                log which window has focus (started at login; listens to Hyprland's events);
-                                programs started by `vault run` are logged as "(private)", without a title
+                                programs started by `vault run` are logged as "(private)", private
+                                browsing windows without their title
 
 Sources: git logs of the atlas repo roots, ~/.zsh_history, ~/.claude/history.jsonl, file times under the
 atlas roots, and the focus log in ~/.local/share/agentic/journal/ (written by `journal record`).
@@ -216,6 +217,10 @@ def search(text, days):
         print(f"Nothing with '{text}' in the last {days} days.")
 
 
+# Private browsing windows are logged with their app but without the title.
+PRIVATE_TITLE = re.compile(r"Private Browsing$|\(Incognito\)|- Incognito$")
+
+
 def private_window():
     """The focused window belongs to a program started by `vault run` (VAULT_RUN=1 in its environment):
     it is logged without class or title, so nothing in the focus log names what runs from the vault."""
@@ -259,6 +264,8 @@ def record():
             cls, _, title = ev[len("activewindow>>"):].partition(",")
             if private_window():
                 cls, title = "(private)", ""
+            elif PRIVATE_TITLE.search(title):
+                title = ""
             cur = (cls, title)
             if cur == last:
                 continue
