@@ -782,24 +782,37 @@ def lfs_copy(c, repo, direction):
 
 
 def tree_is(repo, new):
-    """True when the files in the work tree (tracked and untracked, minus .gitignore) are exactly commit <new>."""
+    """None unless the files in the work tree (tracked and untracked, minus .gitignore) have exactly the content of
+    commit <new>; else the paths whose mode alone differs (a tool that syncs files may drop the executable bit)."""
     gd = git(repo, "rev-parse", "--absolute-git-dir")[1]
     idx = os.path.join(gd, "insync-index")
     try:
         shutil.copyfile(os.path.join(gd, "index"), idx)
     except OSError:
-        return False
+        return None
     env = dict(os.environ, GIT_INDEX_FILE=idx)
     try:
         if git(repo, "add", "-A", env=env)[0]:
-            return False
+            return None
         rc, tree, _ = git(repo, "write-tree", env=env)
-        return rc == 0 and tree == git(repo, "rev-parse", f"{new}^{{tree}}")[1]
     finally:
         try:
             os.remove(idx)
         except OSError:
             pass
+    if rc:
+        return None
+    rc, raw, _ = git(repo, "diff-tree", "-r", "-z", tree, f"{new}^{{tree}}")
+    if rc:
+        return None
+    parts = raw.split("\0")
+    modes = []
+    for meta, path in zip(parts[0::2], parts[1::2]):
+        f = meta.lstrip(":").split()
+        if len(f) < 4 or f[2] != f[3]:
+            return None
+        modes.append(path)
+    return modes
 
 
 def ff_branch(c, repo, br, new, info, env):
@@ -819,8 +832,13 @@ def ff_branch(c, repo, br, new, info, env):
         return None if git(repo, "update-ref", f"refs/heads/{br}", new, old)[0] == 0 else f"{br}: update failed"
     if any(os.path.realpath(b.splitlines()[0][9:]) != main for b in trees):
         return f"{br} is newer there, but checked out in another worktree here"
-    if tree_is(repo, new):                                   # the files here already are the newer commit
-        return None if git(repo, "reset", "-q", new)[0] == 0 else f"{br}: update failed"
+    modes = tree_is(repo, new)
+    if modes is not None:                                    # the files here already are the newer commit
+        if git(repo, "reset", "-q", new)[0]:
+            return f"{br}: update failed"
+        if modes:
+            git(repo, "checkout", "-q", "--", *modes)        # same content: only the executable bit comes back
+        return None
     if not git(repo, "status", "--porcelain", "--untracked-files=no")[1]:
         rc, _, err = git(repo, "merge", "--ff-only", "-q", new, env=env)
         if rc == 0:

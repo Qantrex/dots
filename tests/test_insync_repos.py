@@ -133,6 +133,19 @@ class ReposTest(unittest.TestCase):
         self.assertEqual(self.head("pc", "Projects/app"), new)
         self.assertEqual(self.g("pc", "Projects/app", "status", "--porcelain"), "")
 
+    def test_files_that_arrived_without_their_executable_bit_still_move_the_branch(self):
+        self.write("lap", "Projects/app", "run.sh", "echo hi\n")
+        os.chmod(os.path.join(self.root, "lap", "Projects/app/run.sh"), 0o755)
+        self.g("lap", "Projects/app", "add", "run.sh")
+        self.g("lap", "Projects/app", "commit", "-qm", "run")
+        new = self.head("lap", "Projects/app")
+        self.sync("lap")
+        self.write("pc", "Projects/app", "run.sh", "echo hi\n")   # same content, mode 644
+        self.assertEqual(self.sync("pc")["notes"], [])
+        self.assertEqual(self.head("pc", "Projects/app"), new)
+        self.assertEqual(self.g("pc", "Projects/app", "status", "--porcelain"), "")
+        self.assertTrue(os.access(os.path.join(self.root, "pc", "Projects/app/run.sh"), os.X_OK))
+
     def test_untracked_files_in_the_way_are_told(self):
         self.commit("lap", "Projects/app", "new.txt", "theirs")
         self.sync("lap")
