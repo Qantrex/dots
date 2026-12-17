@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from importlib.machinery import SourceFileLoader
 
@@ -334,7 +335,7 @@ class PrivateTest(unittest.TestCase):
         self.sync("lap")
         res = self.sync("pc")
         self.assertEqual(self.get("pc", ".config/tool/list"), "pc\n")
-        self.assertTrue(any("changed on both machines" in n for n in res["notes"]), res)
+        self.assertTrue(any("differ here and on the" in n for n in res["notes"]), res)
 
     def test_a_file_with_a_password_in_it_stays_here(self):
         self.put("lap", ".config/mail/accounts.conf", "source = imaps://me:hunter2@host\n")
@@ -342,6 +343,36 @@ class PrivateTest(unittest.TestCase):
         self.assertTrue(any("holds a password itself" in p for p in res["problems"]), res)
         self.sync("pc")
         self.assertFalse(os.path.exists(os.path.join(self.root, "pc", ".config/mail/accounts.conf")))
+
+    def test_the_first_join_takes_what_it_can_and_names_the_rest(self):
+        # Both machines had the files before they knew of each other: one equal, one different, one only there.
+        for who in ("lap", "pc"):
+            self.put(who, ".config/tool/list", "same\n")
+        self.put("lap", ".config/mail/accounts.conf", "lap\n")
+        self.put("pc", ".config/mail/accounts.conf", "pc\n")
+        self.conf["repos"]["private"].append(".config/only/there")
+        self.put("lap", ".config/only/there", "new\n")
+        self.sync("lap")
+        res = self.sync("pc")
+        self.assertEqual(self.get("pc", ".config/only/there"), "new\n")
+        self.assertEqual(self.get("pc", ".config/mail/accounts.conf"), "pc\n")
+        self.assertEqual([n for n in res["notes"] if "differ here" in n],
+                         ["private configs differ here and on the laptop: ~/.config/mail/accounts.conf "
+                          "(insync private take <file> on the machine whose version should go)"])
+        # Nothing is settled by who ticks next: the laptop keeps its version and is told too.
+        self.sync("pc")
+        res = self.sync("lap")
+        self.assertEqual(self.get("lap", ".config/mail/accounts.conf"), "lap\n")
+        self.assertTrue(any("differ here" in n for n in res["notes"]), res)
+        # The way out: the PC takes the laptop's version, and then everything is in step both ways.
+        self.pc.cmd_private(["take", os.path.join(self.root, "pc", ".config/mail/accounts.conf")])
+        self.assertEqual(self.get("pc", ".config/mail/accounts.conf"), "lap\n")
+        self.assertEqual(self.sync("pc")["notes"], [])
+        self.assertEqual(self.sync("lap")["notes"], [])
+        self.put("pc", ".config/mail/accounts.conf", "later\n")
+        self.sync("pc")
+        self.sync("lap")
+        self.assertEqual(self.get("lap", ".config/mail/accounts.conf"), "later\n")
 
     def test_works_from_a_folder_inside_home(self):
         # The timer and hand runs start anywhere; inside ~, git reads paths from the current folder.
@@ -418,6 +449,26 @@ class MailKeysTest(unittest.TestCase):
         st = self.m.mailkey_state()["work"]
         self.assertIn("changed", st)
         self.assertNotIn("abcd", json_dump(st))
+
+    def test_the_other_machine_learns_only_when(self):
+        self.run_keys()
+        self.m.syncthing_state = lambda c: None
+        c = self.m.load_conf()
+        man = self.m.build_manifest(c)
+        self.assertEqual(list(man["mailkeys"]), ["work"])
+        self.assertIsInstance(man["mailkeys"]["work"], int)
+        self.assertNotIn("abcd", json_dump(man))
+
+    def test_a_later_change_there_is_told_here(self):
+        self.run_keys()
+        checked = self.m.mailkey_state()["work"]["checked"]
+        c = self.m.load_conf()
+        c["hosts"]["pc"] = {}
+        self.m.syncthing_state = lambda c: {"folders": {}, "connected": {"hub": True}}
+        for t, told in ((checked - 60, False), (checked + 60, True)):
+            self.m.peer_manifest = lambda h, t=t: ({"mailkeys": {"work": t}}, time.time())
+            notes = [n for n in self.m.evaluate(c, {"folders": {}})["notes"] if "mail password" in n]
+            self.assertEqual(bool(notes), told, notes)
 
     def test_a_locked_rbw_stops_before_anything(self):
         os.environ["RBW_LOCKED"] = "1"

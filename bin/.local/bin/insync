@@ -17,6 +17,8 @@ say in one line whether they are.
   insync repos                  the git repos carried through the hub, how each stands against the other
                                 machines, and the repos that exist only there
   insync clone <path>           clone a repo that exists only on the other machine, from the hub, to ~/<path>
+  insync private [take <file>]  the private config files and how they stand; take: the other machine's
+                                version of one that differs on both (it then goes on to the other side)
   insync mailkeys [--check]     after `rbw unlock`: the mail passwords from Vaultwarden into the login keyring
                                 (only the ones that changed); the other machine learns that, not the value.
                                 --check: only say which differ, change nothing
@@ -1193,15 +1195,97 @@ def sync_private(c, out, need_hub, env, state):
         if not head or pgit("merge-base", "--is-ancestor", head, t)[0] == 0:
             private_apply(t, out)
             continue
-        rc, res, _ = pgit("merge-tree", "--write-tree", "--allow-unrelated-histories", "--name-only", head, t)
-        if rc:
-            conflicted = [l for l in res.splitlines()[1:] if l and not l.startswith(("Auto-merging", "CONFLICT"))]
-            out["notes"].append(f"private configs changed on both machines: {', '.join('~/' + x for x in conflicted[:4])}"
-                                f" (nothing taken)")
-            continue
-        rc, merged, _ = pgit("commit-tree", res.splitlines()[0], "-p", head, "-p", t, "-m", f"merge {h} on {ME}")
-        if rc == 0:
-            private_apply(merged, out)
+        private_merge(label(c, h), head, t, out)
+
+
+def private_blobs(commit):
+    """{path: (mode, blob)} of a private-configs commit."""
+    if not commit:
+        return {}
+    _, raw, _ = pgit("ls-tree", "-r", "-z", commit)
+    d = {}
+    for e in raw.split("\0"):
+        if e:
+            meta, path = e.split("\t", 1)
+            mode, _, blob = meta.split()
+            d[path] = (mode, blob)
+    return d
+
+
+def private_merge(h, head, t, out):
+    """File by file: one changed only there is taken, one changed only here stays, and one changed on both sides
+    (on the first join: different on both) is told and left alone until `insync private take <file>` on the
+    machine whose version should go. <t> counts as merged only when no file clashes, so a clash is never
+    settled by whichever machine ticks first."""
+    rc, base, _ = pgit("merge-base", head, t)
+    b, o, th = private_blobs(base if rc == 0 else None), private_blobs(head), private_blobs(t)
+    take, clash = [], []
+    for p in sorted(th):
+        if o.get(p, (0, 0))[1] == th[p][1] or b.get(p, (0, 0))[1] == th[p][1]:
+            continue                                         # the same, or changed only here
+        (take if o.get(p, (0, 0))[1] == b.get(p, (0, 0))[1] else clash).append(p)
+    if clash:
+        out["notes"].append(f"private configs differ here and on the {h}: " + ", ".join("~/" + x for x in clash[:4])
+                            + " (insync private take <file> on the machine whose version should go)")
+    if not take and clash:
+        return
+    idx = os.path.join(PRIV_GIT, "insync-merge-index")
+    env = {"GIT_INDEX_FILE": idx}
+    try:
+        pgit("read-tree", head, env=env)
+        for p in take:
+            pgit("update-index", "--add", "--cacheinfo", f"{th[p][0]},{th[p][1]},{p}", env=env)
+        rc, tree, _ = pgit("write-tree", env=env)
+    finally:
+        if os.path.exists(idx):
+            os.remove(idx)
+    if rc:
+        return
+    parents = ["-p", head] + ([] if clash else ["-p", t])
+    rc, merged, _ = pgit("commit-tree", tree, *parents, "-m", f"from {h} on {ME}")
+    if rc == 0:
+        private_apply(merged, out)
+
+
+def cmd_private(args):
+    """`insync private`: the private config files and how they stand; `take <file>`: the other machine's version
+    of one of them, here (the way out of a file that differs on both)."""
+    c = load_conf()
+    files = [f.strip("/") for f in (c.get("repos") or {}).get("private", [])]
+    if not files or not os.path.isdir(PRIV_GIT):
+        die("no private configs here yet (repos.private in ~/.config/insync/config.json, then insync tick)")
+    hosts = [h for h in others(c) if private_head(f"refs/remotes/{h}/main")]
+    if args[:1] == ["take"] and len(args) == 2:
+        rel = os.path.relpath(os.path.abspath(os.path.expanduser(args[1])), HOME)
+        if rel not in files:
+            die(f"~/{rel} is not one of the private configs")
+        for h in hosts:
+            rc, blob, _ = pgit("cat-file", "blob", f"refs/remotes/{h}/main:{rel}", binary=True)
+            if rc == 0:
+                break
+        else:
+            die(f"the other machine has no ~/{rel} on the hub yet")
+        ab = os.path.join(HOME, rel)
+        os.makedirs(os.path.dirname(ab), mode=0o700, exist_ok=True)
+        fd = os.open(ab + ".insync-tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(blob)
+        os.replace(ab + ".insync-tmp", ab)
+        print(f"~/{rel}: the {label(c, h)}'s version is here now; the next insync tick sends it on")
+        return
+    if args:
+        die("usage: insync private [take <file>]")
+    for rel in files:
+        ab = os.path.join(HOME, rel)
+        here = None
+        if os.path.isfile(ab):
+            here = subprocess.run(["git", "hash-object", ab], capture_output=True, text=True).stdout.strip()
+        state = "missing here" if here is None else "kept here only" if not hosts else ""
+        for h in hosts:
+            rc, there, _ = pgit("rev-parse", "-q", "--verify", f"refs/remotes/{h}/main:{rel}")
+            if here is not None:
+                state = "same" if rc == 0 and there == here else ("not there" if rc else f"differs from the {label(c, h)}")
+        print(f"~/{rel:40} {state}")
 
 
 def mailkey_state():
@@ -1559,7 +1643,7 @@ def main():
         print(__doc__.strip())
         return
     cmds = {"setup": cmd_setup, "status": cmd_status, "tick": cmd_tick, "folders": cmd_folders, "conflicts": cmd_conflicts,
-            "packages": cmd_packages, "vault": cmd_vault, "repos": cmd_repos, "clone": cmd_clone, "mailkeys": cmd_mailkeys,
+            "packages": cmd_packages, "vault": cmd_vault, "repos": cmd_repos, "clone": cmd_clone, "mailkeys": cmd_mailkeys, "private": cmd_private,
             "manifest": lambda _: print(json.dumps(build_manifest(load_conf()), indent=1))}
     if a[0] not in cmds:
         die(f"unknown command {a[0]} (insync --help)", 2)
