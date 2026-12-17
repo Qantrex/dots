@@ -2665,6 +2665,10 @@ def cmd_ask(args):
     with open(qpath(name) + ".tmp", "w", encoding="utf-8") as f:
         json.dump(rnd, f, ensure_ascii=False, indent=1)
     os.replace(qpath(name) + ".tmp", qpath(name))
+    try:
+        os.remove(os.path.join(HANDED, name))
+    except OSError:
+        pass
     set_needs(name, f"{len(qs)} question{'s' if len(qs) > 1 else ''}")
     # The main chat hears of the round now, not at the thread's next stop: a thread that keeps working after
     # asking may not stop for a long time. The stop then sends no second line for this round (cmd_signal).
@@ -2700,6 +2704,8 @@ ASKING = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".l
 LOCK_PROCS = tuple(os.environ.get("THREAD_LOCK_PROCS", "hyprlock").split(","))
 QS_LOCK = re.compile(os.environ.get("THREAD_QS_LOCK") or r"^qs -p \S*/quickshell/lock$")
 HANDOVER_AFTER = 60          # s: a dialog younger than this is left alone (the owner may be locking up right now)
+HANDED = os.path.join(os.path.dirname(ASKING), "handed")   # <name>: a dialog handed over by hand, its re-ask goes to
+HANDED_FOR = 30 * 60         # s: the main chat (the owner writes from the phone) even with the window in front
 
 
 def screen_locked():
@@ -3150,6 +3156,9 @@ def handover(name, why):
         os.remove(os.path.join(ASKING, name))
     except OSError:
         pass
+    if not why:                 # by hand, the owner not away: its re-ask must not open the dialog here again
+        os.makedirs(HANDED, exist_ok=True)
+        open(os.path.join(HANDED, name), "w").close()
     pane = target(name)
     if not pane:
         return False
@@ -3618,6 +3627,11 @@ def ask_here(name):
     why = owner_away()
     if why:
         return why
+    try:
+        if time.time() - os.path.getmtime(os.path.join(HANDED, name)) < HANDED_FOR:
+            return "the owner answers through the main chat now"
+    except OSError:
+        pass
     w = windows().get(name)
     if w and pane_focused(w[2]):
         return ""

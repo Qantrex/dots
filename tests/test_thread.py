@@ -1497,6 +1497,18 @@ class AskWhereTest(WatchBase):
         self.e.transcript("s-demo", self.talk(16 * 60))                     # too long ago
         self.assertEqual(self.where()[0], 1)
 
+    def test_after_a_handover_by_hand_the_re_ask_goes_to_the_main_chat(self):
+        self.e.transcript("s-demo", self.talk(60))
+        handed = os.path.join(self.e.dir, "state", "agentic", "handed")
+        os.makedirs(handed)
+        open(os.path.join(handed, "demo"), "w").close()                     # `thread handover demo`, owner not away
+        self.assertEqual(self.where(), (1, "the owner answers through the main chat now"))
+        r = subprocess.run([sys.executable, THREAD, "ask", "--main", "demo"], input=json.dumps(ROUND),
+                           capture_output=True, text=True, env=self.e.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(handed, "demo")))        # one round, then as before
+        self.assertEqual(self.where(), (0, ""))
+
     def test_its_window_in_front_is_working_with_it(self):
         foot = os.path.join(self.e.dir, "foot")
         shutil.copy(shutil.which("sleep"), foot)
