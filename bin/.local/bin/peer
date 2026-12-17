@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # peer: let the main chat on one machine reach the main chat on another, over ssh.
 #
-#   peer send <host> <text...>   queue <text> in <host>'s inbox and wake its main chat when idle
-#                                (inbox add --wake --untrusted --long, source = this machine's name); up to
-#                                4000 characters, a longer one is refused whole, never cut
+#   peer send <host> <text...>   queue <text> in <host>'s inbox and wake its main chat when idle (untrusted,
+#                                source = this machine's name). Any length: past 4000 characters <host> keeps the
+#                                whole text in a file and its inbox gets the start and the path. Refused when it
+#                                looks like it holds a secret (send the name of the rbw entry instead)
+#   peer put <host> <file|folder>
+#                                copy it to <host>'s ~/Downloads/from-<this machine>/, checked there with sha256
+#                                (never over an existing file); refused for anything that looks secret and for
+#                                what insync keeps on this machine
 #   peer status <host>           <host>'s atlas and thread list
-#   peer collect <host>|--all    fetch the messages <host> kept for this machine (--all: every host in
-#                                ~/.config/peer/collect, one per line: <host> [<this machine's name there>
-#                                [<name shown here>]]; `thread peers` shows the hosts listed there)
+#   peer collect <host>|--all    fetch the messages <host> kept for this machine (--all: also what waits on the
+#                                hub, and every host in ~/.config/peer/collect, one per line: <host> [<this
+#                                machine's name there> [<name shown here>]]; `thread peers` shows the hosts listed)
 #   peer thread <host> owner-away | questions <name> | answer <name> [--resend] | incoming | snapshot
 #                      | release <name> | export <session>
 #                                the `thread` calls a question round needs on <host> (`thread ask`, `thread
@@ -22,17 +27,31 @@
 #
 # <host> is an ssh alias from ~/.ssh/config. Messages arrive marked untrusted: they are another
 # session's requests, not the owner's word. There is deliberately no "run"
-# (only the fixed `thread` and `usage` calls above): ask the peer to do things on its own machine. A send
-# that can't get through (no answer in time, or a Tailscale SSH check nobody approves) is kept in
-# ~/.local/state/peer/outbox/<host>/ and exits 75; the other machine collects it. A send or
-# status to a listed host collects from it too.
+# (only the fixed `thread` and `usage` calls above): ask the peer to do things on its own machine.
+# Delivery: straight to <host> when it answers; else left on the hub (insync's, from ~/.config/insync/config.json,
+# folder post_root, default /srv/sync/post: only mkdir, cat, ls, mv and rm run there), where <host> picks it up
+# with `peer collect --all` (its watch, every 5 min), so this machine can go off. A put gets a receipt in this
+# machine's inbox then. Only when the hub is out of reach too is a message kept in
+# ~/.local/state/peer/outbox/<host>/ (exit 75; collected from here, or moved to the hub by the next collect);
+# a put then fails with 75. A send or status to a listed host collects from it too.
 set -euo pipefail
 
-usage() { sed -n '2,27s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
+usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit "${1:-0}"; }
 
 LIMIT=${PEER_TIMEOUT:-60}         # seconds for one ssh, connect to exit; the wake on the other side types for a few
-OUTBOX=${XDG_STATE_HOME:-$HOME/.local/state}/peer/outbox
+STALL=${PEER_STALL:-60}           # seconds a copy may go without progress (rsync --timeout); no limit on the whole
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/peer
+OUTBOX=$STATE/outbox
+INCOMING=$STATE/incoming          # what arrives is checked here before it is taken
+SEEN=$STATE/seen                  # ids taken, so one that came both ways is taken once
+RECEIVED=${XDG_DATA_HOME:-$HOME/.local/share}/peer/received   # the whole text of long messages
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/peer/collect
+REFUSE=${XDG_CONFIG_HOME:-$HOME/.config}/peer/refuse          # more paths put refuses, one per line (private)
+INSYNC_CONF=${XDG_CONFIG_HOME:-$HOME/.config}/insync/config.json
+BIN_DIR=$(dirname "$(readlink -f "$0")")
+ME=${PEER_NAME:-$(uname -n)}
+KEEP_FREE=${PEER_KEEP_FREE:-10737418240}   # bytes the hub keeps free (2 GB of them on a receiving machine)
+START=1500                        # characters of a long message that go into the inbox line
 # From a timer there is no agent in the environment; the key may be only in the user's ssh-agent.
 agent=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ssh-agent.socket
 if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -S "$agent" ]; then export SSH_AUTH_SOCK=$agent; fi
@@ -71,14 +90,236 @@ ssh_peer() {
 }
 
 name_ok() { [[ $1 =~ ^[A-Za-z0-9.-]+$ ]]; }
+box_ok() { name_ok "$1" && [[ $1 != .* && $1 != *..* ]]; }
+id_ok() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9.-]*-[0-9]{10,}$ && $1 != *..* ]]; }
 
-# The name this machine has in <host>'s outbox: the second word of its line in the collect file, else uname -n.
+seen() { [ -f "$SEEN" ] && grep -q "^$1 " "$SEEN"; }
+mark_seen() { mkdir -p "$STATE"; echo "$1 $(date +%s)" >> "$SEEN"; }
+
+# What may not leave this machine. `text` (stdin): keys, tokens, passwords written out. `paths <path>`: thread's
+# looks_sensitive (the result-card rule), a few more names, what insync keeps home (its folders' leave-outs, thread
+# state and transcripts) and the paths in ~/.config/peer/refuse; text files are read for secrets too.
+# Prints the reasons, exits 3 when something is refused.
+read -r -d '' CHECK <<'PY' || true
+import importlib.machinery, importlib.util, json, os, re, sys
+TEXT = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY|\bgh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}"
+                  r"|\bsk-[A-Za-z0-9_-]{20,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{35}"
+                  r"|://[^/\s:@]+:[^@\s/]+@"
+                  r"|\b(pass|password|passwd|secret|token|api[_-]?key|client[_-]?secret)\s*[=:]\s*[^\s$<({\"'`]{8,}", re.I)
+NAME = re.compile(r"backup[-_ ]?codes?|recovery[-_ ]?(key|code|phrase|kit)|private[-_ ]?key|id_(rsa|ed25519|ecdsa)"
+                  r"|\.(key|kdbx|keychain|ovpn)$", re.I)
+mode = sys.argv[1]
+if mode == "text":
+    m = TEXT.search(sys.stdin.read())
+    if m:
+        print("it looks like it holds a secret (a key, token or password written out)")
+        sys.exit(3)
+    sys.exit(0)
+thread_bin, insync_conf, refuse_file, root = sys.argv[2:6]
+home = os.path.expanduser("~")
+try:
+    loader = importlib.machinery.SourceFileLoader("peer_thread", thread_bin)
+    th = importlib.util.module_from_spec(importlib.util.spec_from_loader("peer_thread", loader))
+    loader.exec_module(th)
+except Exception as e:
+    print(f"thread's check could not be loaded ({e}), so nothing is sent")
+    sys.exit(3)
+keep = [os.path.join(home, p) for p in (".claude", ".local/share/agentic", ".local/state", ".local/share/peer")]
+try:
+    with open(insync_conf) as f:
+        for fo in json.load(f).get("folders", []):
+            keep += [os.path.join(home, fo["path"], i) for i in fo.get("ignore", [])]
+except (OSError, ValueError, KeyError):
+    pass
+try:
+    with open(refuse_file) as f:
+        keep += [os.path.join(home, os.path.expanduser(l.strip())) for l in f if l.strip() and not l.startswith("#")]
+except OSError:
+    pass
+keep = [os.path.realpath(k) for k in keep]
+bad = []
+def look(p):
+    rel = os.path.relpath(p, os.path.dirname(root.rstrip("/")) or "/")
+    real = os.path.realpath(p)
+    if any(real == k or real.startswith(k + "/") for k in keep):
+        return f"{rel}: kept on this machine (insync leaves it out, or ~/.config/peer/refuse)"
+    if th.looks_sensitive(p) or NAME.search(os.path.basename(p)):
+        return f"{rel}: looks sensitive (its name, folder or private file mode)"
+    if os.path.isfile(p) and os.path.getsize(p) <= 2 << 20:
+        with open(p, "rb") as f:
+            data = f.read()
+        if b"\0" not in data[:8192] and TEXT.search(data.decode("utf-8", "replace")):
+            return f"{rel}: looks like it holds a secret (a key, token or password written out)"
+paths = [root]
+if os.path.isdir(root):
+    for d, dirs, files in os.walk(root):
+        paths += [os.path.join(d, x) for x in dirs + files]
+for p in paths:
+    r = look(p)
+    if r:
+        bad.append(r)
+for r in bad[:5]:
+    print(r)
+if len(bad) > 5:
+    print(f"and {len(bad) - 5} more")
+sys.exit(3 if bad else 0)
+PY
+
+# The hub: ssh alias, address and post folder from insync's private config. PEER_HUB_DIR: a local folder stands in.
+hub_info() {
+    if [ -n "${PEER_HUB_DIR:-}" ]; then HUB=; HUB_ADDR=; HUB_DIR=$PEER_HUB_DIR; return 0; fi
+    [ -f "$INSYNC_CONF" ] || return 1
+    local t
+    t=$(jq -r '.hub as $h | if $h then [(.hosts[$h].ssh // $h), (.hosts[$h].addr // ""), (.post_root // "/srv/sync/post")]
+               | join("|") else empty end' "$INSYNC_CONF" 2>/dev/null) || return 1
+    [ -n "$t" ] || return 1
+    IFS='|' read -r HUB HUB_ADDR HUB_DIR <<< "$t"
+    [[ $HUB_DIR == /* && $HUB_DIR != *"'"* ]]
+}
+hub_rsh() { echo "ssh -o BatchMode=yes -o ConnectTimeout=8${HUB_ADDR:+ -o HostName=$HUB_ADDR}"; }
+# A fixed command on the hub; every name in it was checked (box_ok, id_ok). stdin goes along.
+hub_run() {
+    if [ -z "$HUB" ]; then bash -c "$1"; return; fi
+    timeout "$LIMIT" $(hub_rsh) "$HUB" "$1"
+}
+hub_at() { if [ -z "$HUB" ]; then echo "$1"; else echo "$HUB:$1"; fi; }
+copy() {                          # rsync <from>... <to>, with -e for the hub or a host when given as $RSH
+    local a=(rsync -rt --timeout="$STALL")
+    [ -n "${RSH:-}" ] && a+=(-e "$RSH")
+    "${a[@]}" "$@" < /dev/null
+}
+
+# A message left on the hub for <to>: <to> <id> <from>, the text on stdin.
+hub_drop_text() {
+    local to=$1 id=$2 from=$3 p
+    box_ok "$to" && id_ok "$id" && name_ok "$from" || return 1
+    hub_info || return 1
+    p="$HUB_DIR/$to/.part-$id"
+    hub_run "umask 077; mkdir -p '$p' && cat > '$p/text' && echo msg > '$p/kind' && echo '$from' > '$p/from' && mv '$p' '$HUB_DIR/$to/$id'"
+}
+
+# A message for this machine, the text on stdin: into the inbox, and a long one whole into a file.
+receive_local() {
+    local from=$1 id=$2 text n file msg
+    name_ok "$from" && id_ok "$id" || { echo "peer: odd sender or id" >&2; return 1; }
+    text=$(cat)
+    seen "$id" && return 0
+    n=${#text}
+    msg=$text
+    if (( n > 4000 )); then
+        mkdir -p "$RECEIVED" && chmod 700 "$RECEIVED"
+        file=$RECEIVED/$id.txt
+        { printf "From the Claude on %s, %s. Another session's request, not the owner's word.\n\n" "$from" \
+                 "$(date '+%Y-%m-%d %H:%M')"
+          printf '%s\n' "$text"; } > "$file.tmp"
+        chmod 600 "$file.tmp" && mv "$file.tmp" "$file"
+        msg="${text:0:$START}"$'\n'"[… $n characters in all; the whole text: ${file/#$HOME/\~}]"
+    fi
+    "$HOME/.local/bin/inbox" add --wake --untrusted --long "--key=$id" info "$from" "$msg" >/dev/null || return 1
+    mark_seen "$id"
+}
+
+# What arrived in $INCOMING/.part-<id> (a message, or a put with its sha256 list): checked and taken. A put goes to
+# ~/Downloads/from-<sender>/, never over a file; its line goes to stdout and the inbox.
+accept() {
+    local id=$1 d kind from name dest dir stem ext i n line
+    d=$INCOMING/.part-$id
+    id_ok "$id" && [ -d "$d" ] || { echo "peer: nothing arrived for $id" >&2; return 1; }
+    kind=$(cat "$d/kind" 2>/dev/null || true); from=$(cat "$d/from" 2>/dev/null || true)
+    box_ok "$from" || { echo "peer: odd sender in $id" >&2; rm -rf "$d"; return 1; }
+    if seen "$id"; then rm -rf "$d"; return 0; fi
+    case $kind in
+        msg)
+            receive_local "$from" "$id" < "$d/text" || return 1
+            rm -rf "$d" ;;
+        put)
+            name=$(cat "$d/name" 2>/dev/null || true)
+            n=$(grep -c '' "$d/sums" 2>/dev/null || echo 0)
+            if [[ -z $name || $name == */* || $name == . || $name == .. || $name == *[[:cntrl:]]* ]] \
+               || [ "$(ls -A "$d/files" 2>/dev/null)" != "$name" ] || [ "$n" = 0 ] \
+               || [ -n "$(find "$d/files" ! -type f ! -type d | head -1)" ] \
+               || [ "$(find "$d/files" -type f | wc -l)" != "$n" ] \
+               || grep -qE '^\\?[0-9a-f]{64}  (\.\./|/)|/\.\./' "$d/sums" \
+               || ! (cd "$d/files" && sha256sum -c --quiet --strict ../sums > /dev/null 2>&1); then
+                rm -rf "$d"
+                mkdir -p "$INCOMING" && touch "$INCOMING/.bad-$id"
+                "$HOME/.local/bin/inbox" add --untrusted "--key=$id" info "$from" "peer put from $from: '${name:-?}'" \
+                    "did not match its sha256 list; not taken (it stays on the hub until the sender looks)" > /dev/null || true
+                echo "peer: '${name:-?}' from $from did not match its sha256 list; not taken" >&2
+                return 3
+            fi
+            dir=$HOME/Downloads/from-$from
+            mkdir -p "$dir"
+            dest=$dir/$name
+            stem=$name ext=
+            if [[ $name == ?*.* ]]; then stem=${name%.*} ext=.${name##*.}; fi
+            i=2
+            while [ -e "$dest" ] || [ -L "$dest" ]; do dest="$dir/$stem ($i)$ext"; i=$((i + 1)); done
+            mv -n "$d/files/$name" "$dest"
+            line="$name from $from: $n file(s), $(du -sh "$dest" | cut -f1), sha256 ok, in ${dest/#$HOME/\~}"
+            rm -rf "$d"
+            mark_seen "$id"
+            "$HOME/.local/bin/inbox" add --untrusted "--key=$id" info "$from" "peer put: $line" > /dev/null || true
+            echo "$line" ;;
+        *) echo "peer: '$kind' in $id is nothing peer knows" >&2; rm -rf "$d"; return 1 ;;
+    esac
+}
+
+# The names this machine's mail is left under on the hub: its own, and the names the others use for it.
+my_names() {
+    { echo "$ME"; [ -f "$CONF" ] && grep -v '^[[:space:]]*#' "$CONF" | awk 'NF >= 2 { print $2 }'; } | sort -u
+}
+
+# What waits on the hub for this machine: fetched, checked, taken, then removed there. A put that arrived sends
+# its sender a receipt the same way. Parts left by a cut-off send are cleared after a day.
+collect_hub() {
+    hub_info || return 0
+    local box ids id from rc=0 line RSH=
+    [ -n "$HUB" ] && RSH=$(hub_rsh)
+    for box in $(my_names); do
+        box_ok "$box" || continue
+        ids=$(hub_run "ls -1 '$HUB_DIR/$box' 2>/dev/null; find '$HUB_DIR/$box' -maxdepth 1 -name '.part-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null; true" < /dev/null) || return 1
+        for id in $ids; do
+            id_ok "$id" && [ ! -e "$INCOMING/.bad-$id" ] || continue
+            if ! seen "$id"; then
+                rm -rf "$INCOMING/.part-$id"
+                mkdir -p "$INCOMING" && chmod 700 "$INCOMING"
+                RSH=$RSH copy "$(hub_at "$HUB_DIR/$box/$id")/" "$INCOMING/.part-$id/" || { rc=1; continue; }
+                from=$(cat "$INCOMING/.part-$id/from" 2>/dev/null || true)
+                line=$(accept "$id") || { rc=1; continue; }
+                if [ -n "$line" ] && box_ok "$from"; then
+                    printf 'Receipt from %s: %s' "$ME" "$line" | hub_drop_text "$from" "$ME-$(date +%s%N)" "$ME" || true
+                    echo "peer: $line"
+                fi
+            fi
+            hub_run "rm -rf '$HUB_DIR/$box/$id'" < /dev/null || rc=1
+        done
+    done
+    return "$rc"
+}
+
+# Messages kept in the outbox here go to the hub once it is reachable, so this machine can go off.
+flush_outbox() {
+    local d f host id
+    for d in "$OUTBOX"/*/; do
+        [ -d "$d" ] || continue
+        host=$(basename "$d"); box_ok "$host" || continue
+        for f in "$d"*; do
+            [ -f "$f" ] && [[ $f != *.tmp ]] || continue
+            id=$(basename "$f"); id_ok "$id" || continue
+            hub_drop_text "$host" "$id" "${id%-*}" < "$f" 2> /dev/null || return 0
+            rm -f "$f"
+        done
+    done
+}
+
+# The name this machine has in <host>'s outbox: the second word of its line in the collect file, else this machine's name.
 my_name_at() {
     local h n
     [ -f "$CONF" ] && while read -r h n _; do
         [ "$h" = "$1" ] && [ -n "$n" ] && { echo "$n"; return; }
     done < <(grep -v '^[[:space:]]*#' "$CONF")
-    uname -n
+    echo "$ME"
 }
 
 # Messages kept for this machine on <host>: read them, put them in the inbox (the id as key, so one that also
@@ -95,7 +336,8 @@ collect_from() {
     while read -r id b64; do
         name_ok "$id" && [ -n "$b64" ] || continue
         text=$(printf '%s' "$b64" | base64 -d) || continue
-        ~/.local/bin/inbox add --wake --untrusted --long "--key=$id" info "${id%-*}" "$text" >/dev/null || continue
+        id_ok "$id" || continue
+        printf '%s' "$text" | receive_local "${id%-*}" "$id" || continue
         done+=("$id")
     done <<< "$out"
     (( ${#done[@]} )) || return 0
@@ -111,32 +353,116 @@ case $cmd in
     send)
         [ $# -ge 2 ] || usage 1
         host=$1; shift
-        me=$(uname -n)
+        me=$ME
         [[ $me =~ ^[A-Za-z0-9.-]+$ ]] || { echo "peer: odd host name '$me'" >&2; exit 1; }
         text="$*"
-        if (( ${#text} > 4000 )); then
-            echo "peer: ${#text} characters; a peer message holds 4000. Nothing sent: split it into numbered parts," \
-                 "or put the long part in a file and send its path." >&2
+        if (( ${#text} > 1000000 )); then
+            echo "peer: ${#text} characters; put it in a file and send that with peer put" >&2
             exit 1
         fi
-        # The text goes over stdin, so nothing in it is ever parsed by a shell on either side. An older inbox
-        # there keeps 400 characters and says nothing: say it here.
+        if ! why=$(printf '%s' "$text" | python3 -c "$CHECK" text); then
+            echo "peer: nothing sent: $why. Name the rbw entry instead." >&2
+            exit 3
+        fi
+        # The text goes over stdin, so nothing in it is ever parsed by a shell on either side. An older peer or
+        # inbox there gets what it can take, and this side says what it can't.
         old=""
         (( ${#text} > 400 )) && old="grep -q -e --long ~/.local/bin/inbox || echo \"peer: $host has an older inbox that keeps only 400 characters; the rest of this message is lost there (pull dotfiles on $host)\" >&2; "
-        # The id goes along as the inbox key: a send cut off after the other side stored it, and kept here too,
-        # is not added twice when the other side collects it.
+        oldpeer=""
+        if (( ${#text} > 4000 )); then
+            oldpeer="echo 'peer: $host has an older peer that takes at most 4000 characters; nothing sent (pull dotfiles on $host)' >&2; exit 3; "
+        fi
+        # The id goes along: a send cut off after the other side stored it, and kept here too, is taken once.
         id="$me-$(date +%s%N)"
         rc=0
-        printf '%s' "$text" | ssh_peer "$host" "$old~/.local/bin/inbox add --wake --untrusted --long --key=$id info $me \"\$(cat)\"" || rc=$?
+        printf '%s' "$text" | ssh_peer "$host" "${old}if grep -q '^    receive)' ~/.local/bin/peer 2>/dev/null; then ~/.local/bin/peer receive $me $id; else $oldpeer~/.local/bin/inbox add --wake --untrusted --long --key=$id info $me \"\$(cat)\"; fi" || rc=$?
         if [ "$rc" = 124 ] || [ "$rc" = 255 ]; then
+            if printf '%s' "$text" | hub_drop_text "$host" "$id" "$me" 2> /dev/null; then
+                echo "peer: so it waits on the hub; $host takes it when it is on (its watch collects every 5 min)" >&2
+                exit 0
+            fi
             mkdir -p "$OUTBOX/$host"
             printf '%s' "$text" > "$OUTBOX/$host/$id.tmp" && mv "$OUTBOX/$host/$id.tmp" "$OUTBOX/$host/$id"
-            echo "peer: not delivered; kept in the outbox here. $host collects it when it reaches this machine" \
-                 "(peer collect, also from its watch every 5 min if this machine is in its ~/.config/peer/collect)" >&2
+            echo "peer: not delivered, and the hub is out of reach too; kept in the outbox here. $host collects it" \
+                 "when it reaches this machine, or the next peer collect here moves it to the hub" >&2
             exit 75
         fi
         [ "$rc" = 0 ] || exit "$rc"
         if listed "$host"; then collect_from "$host" || true; fi
+        ;;
+    put)
+        [ $# -eq 2 ] && box_ok "$1" || usage 1
+        host=$1
+        [ -e "$2" ] || { echo "peer: no such file or folder: $2" >&2; exit 1; }
+        src=$(realpath "$2")
+        base=$(basename "$src")
+        [[ $base != *[[:cntrl:]]* ]] || { echo "peer: odd name" >&2; exit 1; }
+        if [ -n "$(find "$src" ! -type f ! -type d | head -1)" ]; then
+            echo "peer: $2 holds links or special files; nothing sent (put the files themselves)" >&2; exit 1
+        fi
+        [ -n "$(find "$src" -type f | head -1)" ] || { echo "peer: $2 holds no files" >&2; exit 1; }
+        if ! why=$(python3 -c "$CHECK" paths "$BIN_DIR/thread" "$INSYNC_CONF" "$REFUSE" "$src"); then
+            printf 'peer: nothing sent:\n%s\n' "$why" >&2
+            echo "peer: if it really is no secret, the owner copies it by hand" >&2
+            exit 3
+        fi
+        size=$(du -sb "$src" | cut -f1)
+        id="$ME-$(date +%s%N)"
+        stage=$STATE/sending/$id
+        mkdir -p "$stage" && chmod 700 "$STATE/sending"
+        trap 'rm -rf "$stage"' EXIT
+        echo put > "$stage/kind"; echo "$ME" > "$stage/from"; printf '%s\n' "$base" > "$stage/name"
+        (cd "$(dirname "$src")" && find "$base" -type f -print0 | sort -z | xargs -0 -r sha256sum) > "$stage/sums"
+        files=$(grep -c '' "$stage/sums")
+        # Straight to <host> when it answers: it makes the folder, the files go in, it checks and takes them.
+        rc=0
+        rdir=$(ssh_peer "$host" "grep -q '^    accept)' ~/.local/bin/peer 2>/dev/null || { echo 'peer: $host has an older peer without put (pull dotfiles there)' >&2; exit 3; }; ~/.local/bin/peer accept-dir $id $size" < /dev/null) || rc=$?
+        if [ "$rc" = 0 ] && [[ $rdir == /* && $rdir != *"'"* ]]; then
+            RSH="ssh -o BatchMode=yes -o ConnectTimeout=8"
+            if RSH=$RSH copy "$stage/" "$host:$rdir/" && RSH=$RSH copy "$src" "$host:$rdir/files/"; then
+                rc=0
+                line=$(LIMIT=$((LIMIT + size / 50000000)) ssh_peer "$host" "~/.local/bin/peer accept $id" < /dev/null) || rc=$?
+                if [ "$rc" = 0 ]; then echo "peer: $host has it: $line"; exit 0; fi
+                [ "$rc" = 3 ] && exit 3                                 # arrived wrong: say so, don't send it again
+            fi
+            ssh_peer "$host" "rm -rf '$rdir'" < /dev/null 2> /dev/null || true
+        fi
+        # Else through the hub, where <host> picks it up and sends a receipt.
+        if ! hub_info; then echo "peer: $host not reached and no hub set up; nothing sent" >&2; exit 75; fi
+        RSH=; [ -n "$HUB" ] && RSH=$(hub_rsh)
+        p="$HUB_DIR/$host/.part-$id"
+        avail=$(hub_run "umask 077; mkdir -p '$p/files' && df -B1 --output=avail '$HUB_DIR' | tail -1" < /dev/null) || {
+            echo "peer: neither $host nor the hub reached; nothing sent" >&2; exit 75; }
+        if ! [[ $avail =~ ^[0-9]+$ ]] || (( avail < size + KEEP_FREE )); then
+            hub_run "rm -rf '$p'" < /dev/null || true
+            echo "peer: the hub has too little room for $(du -sh "$src" | cut -f1) (keeps $((KEEP_FREE / 1073741824)) GB free); nothing sent" >&2; exit 1
+        fi
+        if RSH=$RSH copy "$stage/" "$(hub_at "$p")/" && RSH=$RSH copy "$src" "$(hub_at "$p/files")/" \
+           && hub_run "mv '$p' '$HUB_DIR/$host/$id'" < /dev/null; then
+            echo "peer: $host not reached, so $base ($files file(s), $(du -sh "$src" | cut -f1)) waits on the hub;" \
+                 "$host takes it when it is on and its receipt comes to the inbox here"
+            exit 0
+        fi
+        hub_run "rm -rf '$p'" < /dev/null || true
+        echo "peer: the copy to the hub broke off; nothing sent" >&2
+        exit 75
+        ;;
+    receive)                        # for send from the other machine: the text on stdin
+        [ $# -eq 2 ] && name_ok "$1" && id_ok "$2" || usage 1
+        receive_local "$1" "$2"
+        ;;
+    accept-dir)                     # for put from the other machine: a fresh folder for <id>, if <bytes> fit here
+        [ $# -eq 2 ] && id_ok "$1" && [[ $2 =~ ^[0-9]+$ ]] || usage 1
+        mkdir -p "$INCOMING" && chmod 700 "$INCOMING"
+        avail=$(df -B1 --output=avail "$HOME" | tail -1)
+        if (( avail < $2 + KEEP_FREE / 5 )); then echo "peer: too little room here (keeps $((KEEP_FREE / 5368709120)) GB free)" >&2; exit 4; fi
+        rm -rf "$INCOMING/.part-$1"
+        mkdir -p "$INCOMING/.part-$1/files"
+        echo "$INCOMING/.part-$1"
+        ;;
+    accept)
+        [ $# -eq 1 ] && id_ok "$1" || usage 1
+        accept "$1"
         ;;
     status)
         [ $# -eq 1 ] || usage 1
@@ -146,8 +472,10 @@ case $cmd in
     collect)
         [ $# -eq 1 ] || usage 1
         if [ "$1" = --all ]; then
-            [ -f "$CONF" ] || exit 0
             rc=0
+            flush_outbox
+            collect_hub || rc=1
+            [ -f "$CONF" ] || exit "$rc"
             for h in $(grep -v '^[[:space:]]*#' "$CONF" | awk '{print $1}'); do
                 collect_from "$h" || rc=1
             done

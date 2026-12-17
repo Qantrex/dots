@@ -19,6 +19,7 @@ class PeerSendTest(unittest.TestCase):
         os.makedirs(self.stubs)
         os.makedirs(self.local)
         shutil.copy(os.path.join(BIN, "inbox"), self.local)
+        shutil.copy(os.path.join(BIN, "peer"), self.local)          # the other side's peer takes the message
         # ssh [-o ...] <host> <command>: the command runs here, as the remote shell would.
         with open(os.path.join(self.stubs, "ssh"), "w") as f:
             f.write('#!/bin/bash\nwhile [ "$1" = -o ]; do shift 2; done\nshift\nexec bash -c "$*"\n')
@@ -48,11 +49,36 @@ class PeerSendTest(unittest.TestCase):
         self.assertNotIn("cut", r.stderr)
         self.assertEqual(self.stored(), [text])
 
-    def test_too_long_is_refused_whole(self):
-        r = self.send("z" * 4001)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("4001 characters; a peer message holds 4000. Nothing sent", r.stderr)
+    def test_past_4000_the_whole_text_is_kept_in_a_file(self):
+        text = "Begin. " + "x" * 9000 + " Finish."
+        r = self.send(text)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [line] = self.stored()
+        self.assertTrue(line.startswith("Begin. xxx"), line[:40])
+        self.assertIn("9015 characters in all; the whole text: ~/.local/share/peer/received/", line)
+        path = os.path.join(self.dir, line.rsplit("~/", 1)[1].rstrip("]"))
+        with open(path) as f:
+            kept = f.read()
+        self.assertIn("Another session's request, not the owner's word.", kept.splitlines()[0])
+        self.assertTrue(kept.rstrip("\n").endswith(text[-200:]))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_past_4000_an_older_peer_there_is_named_and_nothing_sent(self):
+        os.remove(os.path.join(self.local, "peer"))
+        r = self.send("y" * 4001)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("older peer that takes at most 4000 characters; nothing sent", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "state", "agentic", "inbox.jsonl")))
+
+    def test_a_secret_is_refused_before_anything_leaves(self):
+        for text in ("the key: -----BEGIN OPENSSH PRIVATE KEY-----", "use token=ghp_" + "a1" * 18,
+                     "imaps://me:hunter22@mail.example.org", "password: Tr0ub4dor&3x"):
+            r = self.send(text)
+            self.assertEqual(r.returncode, 3, text)
+            self.assertIn("looks like it holds a secret", r.stderr)
+            self.assertNotIn(text[-6:], r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "state", "agentic", "inbox.jsonl")))
+        self.assertEqual(self.send("the password is in rbw under 'mail'; token: see rbw").returncode, 0)
 
     def test_an_older_inbox_there_is_named(self):
         with open(os.path.join(self.local, "inbox")) as f:
@@ -166,16 +192,163 @@ class PeerOutboxTest(unittest.TestCase):
 
     def test_a_send_that_arrived_and_was_kept_too_is_added_once(self):
         """A send cut off after the other side stored it is kept as well: collecting it adds nothing."""
-        r = subprocess.run([os.path.join(self.b, ".local", "bin", "inbox"), "add", "--key=sender-1", "info", "sender",
+        r = subprocess.run([os.path.join(self.b, ".local", "bin", "inbox"), "add", "--key=sender-1797538204000000000", "info", "sender",
                             "arrived"], capture_output=True, text=True, env=self.env[self.b])
         self.assertEqual(r.returncode, 0, r.stderr)
         box = os.path.join(self.a, "state", "peer", "outbox", "laptop")
         os.makedirs(box)
-        with open(os.path.join(box, "sender-1"), "w") as f:
+        with open(os.path.join(box, "sender-1797538204000000000"), "w") as f:
             f.write("arrived")
         self.assertEqual(self.peer(self.b, "collect", "sender-host").returncode, 0)
         self.assertEqual([e["text"] for e in self.inbox_b()], ["arrived"])
         self.assertEqual(self.kept(), [])
+
+
+class PeerHubTest(unittest.TestCase):
+    """Delivery through the hub (here a local folder, PEER_HUB_DIR): the receiver off, the sender gone too, and the
+    receiver's collect takes each item once, checked. Homes A (a-host, sends) and B (b-host, receives); the stub
+    ssh reaches B when SSH_MODE is empty and nothing when it is "down"."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.a, self.b = os.path.join(self.dir, "a"), os.path.join(self.dir, "b")
+        self.hub = os.path.join(self.dir, "hub")
+        stubs = os.path.join(self.dir, "stubs")
+        os.makedirs(stubs)
+        for home in (self.a, self.b):
+            local = os.path.join(home, ".local", "bin")
+            os.makedirs(local)
+            for name in ("inbox", "peer", "thread"):
+                shutil.copy(os.path.join(BIN, name), local)
+            with open(os.path.join(local, "claude"), "w") as f:
+                f.write("#!/bin/sh\necho '[]'\n")
+            os.chmod(os.path.join(local, "claude"), 0o755)
+        with open(os.path.join(stubs, "ssh"), "w") as f:
+            f.write('#!/bin/bash\nwhile [ "$1" = -o ]; do shift 2; done\nshift\n'
+                    '[ "$SSH_MODE" = down ] && exit 255\n'
+                    'HOME=$REMOTE XDG_STATE_HOME=$REMOTE/state PEER_NAME=b-host exec bash -c "$*"\n')
+        os.chmod(os.path.join(stubs, "ssh"), 0o755)
+        base = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTIC_", "CLAUDE", "TMUX", "XDG_"))}
+        base["PATH"] = stubs + os.pathsep + os.environ["PATH"]
+        self.env = {h: dict(base, HOME=h, XDG_STATE_HOME=os.path.join(h, "state"), XDG_CONFIG_HOME=os.path.join(h, "conf"),
+                            PEER_NAME="a-host" if h == self.a else "b-host", PEER_HUB_DIR=self.hub, REMOTE=self.b,
+                            PEER_KEEP_FREE="1048576")
+                    for h in (self.a, self.b)}
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def peer(self, home, *args, mode="", **extra):
+        return subprocess.run([os.path.join(home, ".local", "bin", "peer"), *args], capture_output=True, text=True,
+                              env=dict(self.env[home], SSH_MODE=mode, **extra), timeout=60)
+
+    def inbox(self, home):
+        try:
+            with open(os.path.join(home, "state", "agentic", "inbox.jsonl")) as f:
+                return [json.loads(l)["text"] for l in f]
+        except OSError:
+            return []
+
+    def waiting(self, box):
+        d = os.path.join(self.hub, box)
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def make(self, rel, text):
+        p = os.path.join(self.a, "Downloads", rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def test_a_message_waits_on_the_hub_and_is_taken_once(self):
+        r = self.peer(self.a, "send", "b-host", "hello there", mode="down")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("waits on the hub", r.stderr)
+        self.assertEqual(len(self.waiting("b-host")), 1)
+        self.assertEqual(self.peer(self.b, "collect", "--all").returncode, 0)
+        self.assertEqual(self.inbox(self.b), ["hello there"])
+        self.assertEqual(self.waiting("b-host"), [])
+        self.peer(self.b, "collect", "--all")
+        self.assertEqual(self.inbox(self.b), ["hello there"])
+
+    def test_a_long_message_through_the_hub_is_kept_whole(self):
+        text = "Head. " + "w" * 6000
+        self.assertEqual(self.peer(self.a, "send", "b-host", text, mode="down").returncode, 0)
+        self.peer(self.b, "collect", "--all")
+        [line] = self.inbox(self.b)
+        self.assertIn("6006 characters in all", line)
+
+    def test_a_folder_through_the_hub_arrives_checked_with_a_receipt(self):
+        self.make("notes/one.txt", "first\n")
+        self.make("notes/sub/two.md", "second\n")
+        r = self.peer(self.a, "put", "b-host", os.path.join(self.a, "Downloads", "notes"), mode="down")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("waits on the hub", r.stdout)
+        r = self.peer(self.b, "collect", "--all")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = os.path.join(self.b, "Downloads", "from-a-host", "notes")
+        with open(os.path.join(got, "sub", "two.md")) as f:
+            self.assertEqual(f.read(), "second\n")
+        self.assertTrue(any("notes from a-host: 2 file(s)" in t and "sha256 ok" in t for t in self.inbox(self.b)))
+        self.assertEqual(self.waiting("b-host"), [])
+        self.peer(self.a, "collect", "--all")
+        self.assertTrue(any(t.startswith("Receipt from b-host: notes from a-host") for t in self.inbox(self.a)),
+                        self.inbox(self.a))
+        # Never over a file that is there: the second copy gets its own name.
+        self.peer(self.a, "put", "b-host", os.path.join(self.a, "Downloads", "notes"), mode="down")
+        self.peer(self.b, "collect", "--all")
+        self.assertTrue(os.path.isdir(got + " (2)"))
+
+    def test_a_copy_that_does_not_match_is_not_taken(self):
+        self.make("plan.txt", "the plan\n")
+        self.peer(self.a, "put", "b-host", os.path.join(self.a, "Downloads", "plan.txt"), mode="down")
+        [item] = self.waiting("b-host")
+        with open(os.path.join(self.hub, "b-host", item, "files", "plan.txt"), "w") as f:
+            f.write("changed on the way\n")
+        r = self.peer(self.b, "collect", "--all")
+        self.assertIn("did not match its sha256 list", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.b, "Downloads", "from-a-host", "plan.txt")))
+        self.assertEqual(self.waiting("b-host"), [item])
+        self.assertEqual(len([t for t in self.inbox(self.b) if "did not match" in t]), 1)
+        self.peer(self.b, "collect", "--all")
+        self.assertEqual(len([t for t in self.inbox(self.b) if "did not match" in t]), 1)
+
+    def test_secrets_and_what_stays_home_are_refused(self):
+        cases = [self.make("old_backup_code.txt", "1234 5678\n"),
+                 self.make("plain.txt", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n"),
+                 self.make("site/.env", "X=1\n")]
+        st = os.path.join(self.a, ".local", "share", "agentic", "threads")
+        os.makedirs(st)
+        with open(os.path.join(st, "t.md"), "w") as f:
+            f.write("state\n")
+        cases.append(st)
+        os.makedirs(os.path.join(self.a, "Downloads", "linked"))
+        os.symlink("/etc/hostname", os.path.join(self.a, "Downloads", "linked", "h"))
+        cases.append(os.path.join(self.a, "Downloads", "linked"))
+        for c in cases:
+            r = self.peer(self.a, "put", "b-host", c, mode="down")
+            self.assertIn(r.returncode, (1, 3), (c, r.stderr))
+            self.assertIn("nothing sent", r.stderr, c)
+        self.assertEqual(self.waiting("b-host"), [])
+
+    def test_straight_to_an_awake_machine(self):
+        self.make("photo.jpg", "jpeg bytes")
+        r = self.peer(self.a, "put", "b-host", os.path.join(self.a, "Downloads", "photo.jpg"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("b-host has it: photo.jpg from a-host: 1 file(s)", r.stdout)
+        with open(os.path.join(self.b, "Downloads", "from-a-host", "photo.jpg")) as f:
+            self.assertEqual(f.read(), "jpeg bytes")
+        self.assertEqual(self.waiting("b-host"), [])
+        self.assertEqual(os.listdir(os.path.join(self.b, "state", "peer", "incoming")), [])
+
+    def test_kept_here_while_the_hub_is_away_then_moved_there(self):
+        r = self.peer(self.a, "send", "b-host", "later", mode="down", PEER_HUB_DIR="/proc/no-hub")
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(len(os.listdir(os.path.join(self.a, "state", "peer", "outbox", "b-host"))), 1)
+        self.peer(self.a, "collect", "--all", mode="down")
+        self.assertEqual(os.listdir(os.path.join(self.a, "state", "peer", "outbox", "b-host")), [])
+        self.peer(self.b, "collect", "--all")
+        self.assertEqual(self.inbox(self.b), ["later"])
 
 
 if __name__ == "__main__":
