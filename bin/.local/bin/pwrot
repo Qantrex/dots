@@ -166,6 +166,7 @@ WRITE_OFF = ("rbw 1.15 cannot safely write to Vaultwarden (entries with their ow
 def cmd_check(a):
     """compare the clipboard with the saved password, by hash; prints only same/different"""
     ensure_unlocked()
+    ensure_server()
     sync()
     raw = get_raw(a)
     if raw is None:
