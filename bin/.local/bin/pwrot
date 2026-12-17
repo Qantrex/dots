@@ -88,23 +88,36 @@ def fingerprint(raw):
 
 
 def check_editable(a, raw):
-    if a.entry in (cfg_lines("no-edit") or []):
-        die(f"'{a.entry}' is in ~/.config/pwrot/no-edit (passkey?): change it in the web vault")
+    if raw.get("name") in (cfg_lines("no-edit") or []):
+        die(f"'{raw.get('name')}' is in ~/.config/pwrot/no-edit (passkey?): change it in the web vault")
     notes = raw.get("notes") or ""
-    if notes and (notes[0] in "\n\r" or any(l.lstrip().startswith("#") for l in notes.split("\n"))):
-        die("the entry's notes start with a blank line or have a line starting with '#', which `rbw edit` drops: "
-            "fix the notes in the web vault first")
+    if notes and (notes[0] in "\n\r" or notes[-1] in "\n\r" or
+                  any(l.lstrip().startswith("#") for l in notes.split("\n"))):
+        die("the entry's notes start or end with a blank line or have a line starting with '#', which `rbw edit` "
+            "drops: fix the notes in the web vault first")
+
+
+def sync():
+    """rbw edit sends the whole entry from the local cache: it must be fresh, or changes made elsewhere are lost"""
+    rbw("sync")
 
 
 def save_verified(a, pw, before):
     """edit or add, then check the password landed and nothing else changed"""
     if before:
-        rbw("edit", *entry_args(a), input=pw + "\n" + (before.get("notes") or ""))
+        rbw("edit", before["id"], input=pw + "\n" + (before.get("notes") or ""))
+        got = by_id(before["id"])
     else:
         rbw("add", *(["--uri", a.uri] if getattr(a, "uri", None) else []), *entry_args(a), input=pw + "\n")
-    got = get_raw(a)
+        got = get_raw(a)
     if not got or got["data"].get("password") != pw:
         die("saving did not verify; check the entry in the web vault")
+    if before:
+        st = state_load()
+        if got["id"] not in st:   # first change of this rotation: remember which history entry is the old password
+            hist = sorted(got.get("history") or [], key=lambda h: h.get("last_used_date") or "")
+            st[got["id"]] = hist[-1].get("last_used_date") if before["data"].get("password") and hist else "none"
+            state_save(st)
     if before and fingerprint(got) != fingerprint(before):
         die("the password was saved, but username, notes, TOTP, URIs or fields changed: "
             "compare with the entry's history in the web vault NOW")
@@ -115,11 +128,21 @@ def entry_args(a):
     return [a.entry] + ([a.user] if a.user else [])
 
 
+def by_id(eid):
+    r = rbw("get", "--raw", eid, check=False)
+    return json.loads(r.stdout) if r.returncode == 0 else None
+
+
 def get_raw(a):
+    """the entry named exactly ENTRY (and USER): rbw itself also matches parts of names"""
     r = rbw("get", "--raw", *entry_args(a), check=False)
     if r.returncode != 0:
         return None
-    return json.loads(r.stdout)
+    raw = json.loads(r.stdout)
+    if raw.get("name") != a.entry or (a.user and (raw.get("data") or {}).get("username") != a.user):
+        die(f"rbw matched '{raw.get('name')}', not exactly '{a.entry}'{' / ' + a.user if a.user else ''}: "
+            "give the full name (and USER)")
+    return raw
 
 
 def to_clipboard(secret, ttl):
@@ -135,6 +158,7 @@ def to_clipboard(secret, ttl):
 def cmd_gen(a):
     ensure_unlocked()
     ensure_server()
+    sync()
     exists = get_raw(a)
     if not exists and not a.new:
         die(f"no entry '{a.entry}'{' / ' + a.user if a.user else ''}; add --new to create it")
@@ -148,14 +172,7 @@ def cmd_gen(a):
         die("generated password looks wrong, nothing saved")
     # rbw add/edit read "password\nnotes" from stdin when it is not a terminal;
     # pass the old notes back so they survive, rbw keeps the old password in its history
-    got = save_verified(a, pw, exists)
-    if exists:
-        st = state_load()
-        if got["id"] not in st:   # first gen of this rotation: remember which history entry is the old password
-            hist = sorted(got.get("history") or [], key=lambda h: h.get("last_used_date") or "")
-            if hist:
-                st[got["id"]] = hist[-1].get("last_used_date")
-                state_save(st)
+    save_verified(a, pw, exists)
     print(f"saved new password for '{a.entry}' to Bitwarden", file=sys.stderr)
     to_clipboard(pw, a.ttl)
 
@@ -170,6 +187,8 @@ def cmd_copy(a):
         if not hist:
             die("no password history for this entry")
         mark = state_load().get(raw["id"])
+        if mark == "none":
+            die("the entry had no password before this rotation")
         hit = [h for h in hist if mark and h.get("last_used_date") == mark]
         if mark and not hit:
             die("the password from before this rotation is no longer in the history; look in the web vault")
@@ -190,6 +209,7 @@ def cmd_set(a):
     if r.returncode != 0 or not pw or "\n" in pw:
         die("clipboard is empty or has more than one line")
     ensure_server()
+    sync()
     exists = get_raw(a)
     if not exists and not a.new:
         die("no such entry; add --new to create it")
