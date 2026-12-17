@@ -3134,12 +3134,15 @@ def cmd_travel(args):
     """`thread travel --json`: what of this machine's threads may leave it, for insync's one-way folders
     threads-<host> and talks-<host>. State files of every thread but security and silent ones (their files and
     transcripts stay here; an awake machine still hands them over with `peer export`); transcripts only of those
-    touched in the last TRAVEL_DAYS days and not archived or moved. insync sends none of it when this fails."""
-    names, sessions, now = [], [], time.time()
+    touched in the last TRAVEL_DAYS days and not archived or moved. "keep": the folders of the security and silent
+    threads, whose repos insync never snapshots. insync sends none of it when this fails."""
+    names, sessions, keep, now = [], [], set(), time.time()
     for fm in all_threads(archived=True):
         name = fm["name"]
         _, body = read(name)
         if silent(fm) or security_thread(name, fm, body):
+            if fm.get("folder"):
+                keep.add(os.path.realpath(os.path.expanduser(fm["folder"])))
             continue
         names.append(name)
         try:
@@ -3150,7 +3153,7 @@ def cmd_travel(args):
             sessions.append(fm["session"])
     if args != ["--json"]:
         sys.exit("thread travel --json")
-    print(json.dumps({"names": names, "sessions": sessions}))
+    print(json.dumps({"names": names, "sessions": sessions, "keep": sorted(keep)}))
 
 
 def cmd_home(args):
