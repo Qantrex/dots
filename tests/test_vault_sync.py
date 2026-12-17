@@ -1,6 +1,7 @@
 """vault-sync: Obsidian kept running out of sight so LiveSync syncs the vault, brought to my workspace by the
 launcher, and the checks for `agentic doctor` and scheduled note writers. Stubs for pgrep, ps, hyprctl,
 systemctl and obsidian; everything in a throwaway HOME."""
+import json
 import os
 import shutil
 import subprocess
@@ -130,6 +131,15 @@ esac''',
         os.makedirs(os.path.join(self.dir, ".config", "vault-sync"))
         with open(os.path.join(self.dir, ".config", "vault-sync", "server"), "w") as f:
             f.write("couch.example\n")
+        self.waits_for_dns()
+
+    def test_the_server_name_can_come_from_the_shared_insync_config(self):
+        os.makedirs(os.path.join(self.dir, ".config", "insync"))
+        with open(os.path.join(self.dir, ".config", "insync", "config.json"), "w") as f:
+            json.dump({"vault_server": "couch.example"}, f)
+        self.waits_for_dns()
+
+    def waits_for_dns(self):
         self.keep_for(0.5)
         self.assertFalse([l for l in self.lines() if "exec_cmd" in l])     # no DNS yet: Obsidian not started
         open(os.path.join(self.dir, "dns-ok"), "w").close()

@@ -44,6 +44,8 @@ start_hidden() {
 net_ready() {
     local h
     h=$(head -1 "$SERVER_FILE" 2>/dev/null | tr -d '[:space:]')
+    # Else the shared insync config, which Syncthing carries to every machine.
+    [[ -z $h ]] && h=$(jq -r '.vault_server // empty' "${XDG_CONFIG_HOME:-$HOME/.config}/insync/config.json" 2>/dev/null)
     [[ -z $h ]] && return 0
     getent hosts "$h" >/dev/null 2>&1
 }
