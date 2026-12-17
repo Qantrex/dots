@@ -420,7 +420,7 @@ def packages():
 
 def build_manifest(c):
     m = {"v": 1, "host": ME, "folders": {}, "vault": vault_files(c), "packages": packages(),
-         "repos": {r: i for r in repo_list(c) for i in [repo_info(r)] if i}}
+         "repos": {r: i for r in (repo_list(c) if repos_on(c) else []) for i in [repo_info(r)] if i}}
     for f in folder_list(c):
         if not f["work"] or not os.path.isdir(f["abs"]):
             continue
@@ -688,9 +688,10 @@ def git_env(c):
     if not env.get("SSH_AUTH_SOCK") and os.path.exists(agent):
         env["SSH_AUTH_SOCK"] = agent
     addr = c["hosts"].get(c.get("hub"), {}).get("addr")
-    os.makedirs(CACHE, exist_ok=True)
+    sock = os.environ.get("XDG_RUNTIME_DIR") or CACHE        # short: a socket path has to fit in 108 bytes
+    os.makedirs(sock, exist_ok=True)
     env["GIT_SSH_COMMAND"] = ("ssh -o BatchMode=yes -o ConnectTimeout=8 -o ControlMaster=auto -o ControlPersist=60 "
-                              f"-o ControlPath={CACHE}/ssh-%C" + (f" -o HostName={addr}" if addr else ""))
+                              f"-o ControlPath={sock}/insync-%C" + (f" -o HostName={addr}" if addr else ""))
     return env
 
 
@@ -974,7 +975,8 @@ def cmd_repos(args):
         for h in others(c):
             have = repo_heads(rel, f"refs/remotes/{h}/") or {}
             diff = [b for b in info["heads"] if b in have and have[b] != info["heads"][b]]
-            parts.append(f"{label(c, h)}: " + (f"differs on {', '.join(diff)}" if diff else "same"))
+            parts.append(f"{label(c, h)}: " + ("nothing from there yet" if not have else
+                                               f"differs on {', '.join(diff)}" if diff else "same"))
         print(f"{rel}  ({'; '.join(parts)})")
     for h in others(c):
         theirs = (peer_manifest(h)[0] or {}).get("repos") or {}
@@ -1008,6 +1010,7 @@ def cmd_clone(args):
     for cmd in (["init", "-q"], ["fetch", "--no-tags", "-q", hub_url(c, rel), f"+refs/hosts/{h}/heads/*:refs/remotes/{h}/*"]):
         rc, _, err = git(rel, *cmd, env=env)
         if rc:
+            shutil.rmtree(dest, ignore_errors=True)          # nothing half-made stays behind
             die(f"git {cmd[0]} failed: {err[-300:]}")
     if info.get("lfs"):
         lfs_copy(c, rel, "down")
