@@ -20,8 +20,9 @@ say in one line whether they are.
   insync private [take <file>]  the private config files and how they stand; take: the other machine's
                                 version of one that differs on both (it then goes on to the other side)
   insync mailkeys [--check]     after `rbw unlock`: the mail passwords from Vaultwarden into the login keyring
-                                (only the ones that changed); the other machine learns that, not the value.
-                                --check: only say which differ, change nothing
+                                (only the ones that changed, and only after a test login with the new one
+                                worked); the other machine learns that, not the value.
+                                --check: only say which differ and whether the new one logs in, change nothing
   insync vault                  exit 0 when ~/Notes holds what the other machine's vault held at its last
                                 manifest, else one line per kind of difference (vault-sync uses it)
 
@@ -38,11 +39,13 @@ import fnmatch
 import glob
 import hashlib
 import importlib.util
+import imaplib
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 from importlib.machinery import SourceFileLoader
 import sys
@@ -429,7 +432,7 @@ def build_manifest(c):
     m = {"v": 1, "host": ME, "folders": {}, "vault": vault_files(c), "packages": packages(),
          "repos": {r: i for r in (repo_list(c) if repos_on(c) else []) for i in [repo_info(r)] if i},
          "private": private_head() if repos_on(c) and os.path.isdir(PRIV_GIT) else None,
-         "mailkeys": {a: e["changed"] for a, e in mailkey_state().items() if e.get("changed")}}
+         "mailkeys": {a: e["changed"] for a, e in mailkey_state().items() if e.get("changed") and a in mail_accounts(c)}}
     for f in folder_list(c):
         if not f["work"] or not os.path.isdir(f["abs"]):
             continue
@@ -595,7 +598,7 @@ def evaluate(c, mine=None):
                 res["problems"].append(f"vault: {len(b)} notes differ from the {lab}'s ({short_list(b)})")
         mk = mailkey_state()
         for acct, t in (theirs.get("mailkeys") or {}).items():
-            if t > (mk.get(acct) or {}).get("checked", 0):
+            if acct in mail_accounts(c) and t > (mk.get(acct) or {}).get("checked", 0):
                 res["notes"].append(f"the mail password for {acct} changed on the {lab} at {when(t)}: "
                                     f"`rbw unlock`, then `insync mailkeys`")
         skip = set(c.get("packages_skip", []))
@@ -1382,8 +1385,9 @@ def cmd_clone(args):
 # mode 600, and only when the file here is exactly the last synced version. A file that looks like it holds a
 # password itself is left out. Deleting a file here deletes nothing elsewhere.
 # Mail passwords stay in Vaultwarden: `insync mailkeys` (after `rbw unlock`) fills the login keyring from it
-# (config mail_keys: [{"account", "rbw": item name, "strip": characters to drop}]). The other machines only learn
-# when an entry changed, never anything about its value.
+# (config mail_keys: [{"account", "rbw": item name, "strip": characters to drop, "imap": host[:port], "user"}]).
+# A vault entry can be older than the keyring's, so a value is stored only after it logged in at the IMAP server.
+# The other machines only learn when an entry changed, never anything about its value.
 
 PRIV_GIT = os.path.join(LOCAL, "private.git")
 PRIV_ID = {"GIT_AUTHOR_NAME": "insync", "GIT_AUTHOR_EMAIL": "insync@localhost", "GIT_COMMITTER_NAME": "insync",
@@ -1608,9 +1612,40 @@ def mailkey_state():
     return read_json(os.path.join(LOCAL, "mailkeys.json"), {}) or {}
 
 
+def mail_accounts(c):
+    return {k["account"] for k in c.get("mail_keys") or []}
+
+
+def imap_login(where, user, val):
+    """Whether this password logs in: True, False (the server refused it) or None (couldn't be tested). It logs in
+    and out and opens no mailbox. The value stays in this process and goes out only over verified TLS; no error
+    text is passed on."""
+    host, _, port = where.partition(":")
+    try:
+        m = imaplib.IMAP4_SSL(host, int(port or 993), ssl_context=ssl.create_default_context(), timeout=15)
+    except (OSError, ValueError, imaplib.IMAP4.error):
+        return None
+    try:
+        m.authenticate("PLAIN", lambda _: b"\0" + user.encode() + b"\0" + val)
+        return True
+    except imaplib.IMAP4.abort:
+        return None
+    except imaplib.IMAP4.error as e:
+        # BAD, or a NO that isn't about the password (RFC 5530)
+        return None if re.search(r"command error|\[(UNAVAILABLE|INUSE|LIMIT|SERVERBUG|CONTACTADMIN)\]", str(e)) else False
+    except OSError:
+        return None
+    finally:
+        try:
+            m.logout()
+        except (OSError, imaplib.IMAP4.error):
+            pass
+
+
 def cmd_mailkeys(args):
     """`insync mailkeys`: the mail passwords from Vaultwarden (rbw, unlocked) into the login keyring, where aerc
-    and mbsync look first. Nothing is printed but the account names; values only travel through pipes."""
+    and mbsync look first. Only a value that just logged in is stored, so an outdated vault entry never replaces a
+    working one. Nothing is printed but the account names; values only travel through pipes and the login."""
     c = load_conf()
     keys = c.get("mail_keys") or []
     if not keys:
@@ -1636,11 +1671,23 @@ def cmd_mailkeys(args):
         e = st.setdefault(acct, {})
         if cur == val:
             print(f"{acct}: keyring already current")
-        elif "--check" in args:
-            print(f"{acct}: keyring differs from Vaultwarden" + (" (no entry yet)" if not cur else ""))
-            val = cur = None
-            continue
         else:
+            kept = "keyring left alone" if cur else "nothing stored"
+            ok = imap_login(k["imap"], k["user"], val) if k.get("imap") and k.get("user") else None
+            if "--check" in args:
+                print(f"{acct}: keyring differs from Vaultwarden" + ("" if cur else " (no entry here)") + ", whose password "
+                      + {True: "logs in", False: "is refused by the mail server", None: "couldn't be tested"}[ok])
+                val = cur = None
+                continue
+            if not ok:
+                if ok is False:
+                    print(f"{acct}: the mail server refused Vaultwarden's password, {kept} (correct the vault entry)")
+                elif not (k.get("imap") and k.get("user")):
+                    print(f"{acct}: can't test Vaultwarden's password, {kept} (mail_keys needs imap and user)")
+                else:
+                    print(f"{acct}: couldn't test Vaultwarden's password (offline?), {kept}")
+                val = cur = None
+                continue
             p = subprocess.run(["secret-tool", "store", f"--label=mail {acct}", *attrs], input=val, capture_output=True)
             if p.returncode:
                 print(f"{acct}: secret-tool store failed (is the login keyring unlocked?)")

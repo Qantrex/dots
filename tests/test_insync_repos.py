@@ -1,9 +1,13 @@
 """insync's git repos through the hub: two throwaway homes (lap and pc) and a hub that is a local folder of bare
 repos. Each side's view of the other's manifest is the other's real repo state."""
+import base64
 import os
 import shutil
+import socket
+import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -643,6 +647,51 @@ class PrivateTest(unittest.TestCase):
         self.assertEqual(self.get("pc", ".config/tool/list"), "x\n")
 
 
+class FakeImap(threading.Thread):
+    """A TLS IMAP server on localhost that knows one password; `answer` overrides what a login gets."""
+
+    def __init__(self, d, password):
+        super().__init__(daemon=True)
+        self.cert, key = os.path.join(d, "cert.pem"), os.path.join(d, "key.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                        "-nodes", "-keyout", key, "-out", self.cert, "-days", "2", "-subj", "/CN=localhost",
+                        "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(self.cert, key)
+        self.password, self.answer, self.commands = password, None, []
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.where = f"localhost:{self.sock.getsockname()[1]}"
+        self.start()
+
+    def run(self):
+        while True:
+            try:
+                raw, _ = self.sock.accept()
+            except OSError:
+                return
+            try:
+                with self.ctx.wrap_socket(raw, server_side=True) as s, s.makefile("rwb", buffering=0) as f:
+                    self.talk(f)
+            except OSError:
+                pass
+
+    def talk(self, f):
+        f.write(b"* OK ready\r\n")
+        for line in f:
+            tag, cmd = line.split()[:2]
+            self.commands.append(cmd.decode())
+            if cmd == b"CAPABILITY":
+                f.write(b"* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n" + tag + b" OK done\r\n")
+            elif cmd == b"AUTHENTICATE":
+                f.write(b"+ \r\n")
+                _, user, pw = base64.b64decode(f.readline()).split(b"\0")
+                good = user == b"me@example.org" and pw == self.password
+                f.write(tag + (self.answer or (b" OK in" if good else b" NO [AUTHENTICATIONFAILED] wrong")) + b"\r\n")
+            elif cmd == b"LOGOUT":
+                f.write(b"* BYE\r\n" + tag + b" OK bye\r\n")
+                return
+
+
 class MailKeysTest(unittest.TestCase):
     """insync mailkeys with stand-ins for rbw and secret-tool: values only through pipes, only changes stored."""
 
@@ -667,20 +716,44 @@ class MailKeysTest(unittest.TestCase):
             f.write("abcd efgh")
         os.environ.update(PATH=self.bin + os.pathsep + os.environ["PATH"], VAULT=self.vault, KEYRING=self.store,
                           RBW_LOCKED="0")
+        self.imap = FakeImap(self.root, b"abcdefgh")
+        self.addCleanup(self.imap.sock.close)
+        os.environ["SSL_CERT_FILE"] = self.imap.cert
+        self.addCleanup(os.environ.pop, "SSL_CERT_FILE", None)
         self.m = load(self.root, "lap")
+        self.conf({"imap": self.imap.where, "user": "me@example.org"})
+
+    def conf(self, login):
         self.m.save_conf({"hub": "hub", "hosts": {"lap": {}, "hub": {}}, "folders": [],
-                          "mail_keys": [{"account": "work", "rbw": "Mail item", "strip": " "}]})
+                          "mail_keys": [{"account": "work", "rbw": "Mail item", "strip": " ", **login}]})
+
+    def keyring(self, value=None):
+        p = os.path.join(self.store, "work")
+        if value is not None:
+            with open(p, "w") as f:
+                f.write(value)
+        if os.path.exists(p):
+            with open(p) as f:
+                return f.read()
+
+    def kept(self, out, why):
+        """The keyring still holds the old value, nobody is told of a change, and no value was printed."""
+        self.assertIn(why, out)
+        self.assertNotIn("abcd", out)
+        self.assertEqual(self.keyring(), "the old one")
+        self.assertFalse(os.path.exists(os.path.join(self.store, "stores")))
+        self.assertNotIn("changed", self.m.mailkey_state().get("work", {}))
 
     def tearDown(self):
         os.environ["PATH"] = os.environ["PATH"].split(os.pathsep, 1)[1]
         shutil.rmtree(self.root)
 
-    def run_keys(self):
+    def run_keys(self, *args):
         import io
         import contextlib
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            self.m.cmd_mailkeys([])
+            self.m.cmd_mailkeys(list(args))
         return buf.getvalue()
 
     def test_fills_the_keyring_once_and_prints_no_value(self):
@@ -714,6 +787,52 @@ class MailKeysTest(unittest.TestCase):
             self.m.peer_manifest = lambda h, t=t: ({"mailkeys": {"work": t}}, time.time())
             notes = [n for n in self.m.evaluate(c, {"folders": {}})["notes"] if "mail password" in n]
             self.assertEqual(bool(notes), told, notes)
+
+    def test_a_password_that_logs_in_replaces_the_old_one(self):
+        self.keyring("the old one")
+        self.assertIn("keyring differs from Vaultwarden, whose password logs in", self.run_keys("--check"))
+        self.assertEqual(self.keyring(), "the old one")
+        self.assertEqual(self.run_keys(), "work: keyring updated\n")
+        self.assertEqual(self.keyring(), "abcdefgh")
+        self.assertEqual(set(self.imap.commands), {"CAPABILITY", "AUTHENTICATE", "LOGOUT"})
+
+    def test_an_outdated_vault_entry_never_replaces_a_working_one(self):
+        self.keyring("the old one")
+        self.imap.password = b"the old one"
+        self.kept(self.run_keys("--check"), "is refused by the mail server")
+        self.kept(self.run_keys(), "refused Vaultwarden's password, keyring left alone")
+
+    def test_an_untested_password_replaces_nothing(self):
+        self.keyring("the old one")
+        self.imap.answer = b" NO [UNAVAILABLE] later"
+        self.kept(self.run_keys(), "couldn't test")
+        self.imap.answer = b" BAD what"
+        self.kept(self.run_keys(), "couldn't test")
+        self.imap.answer = None
+        os.environ["SSL_CERT_FILE"] = os.devnull      # a certificate nobody vouches for: no password goes out
+        n = self.imap.commands.count("AUTHENTICATE")
+        self.kept(self.run_keys(), "couldn't test")
+        self.assertEqual(self.imap.commands.count("AUTHENTICATE"), n)
+        self.imap.sock.close()
+        self.conf({"imap": "localhost:1", "user": "me@example.org"})
+        self.kept(self.run_keys(), "couldn't test")
+        self.conf({})
+        self.kept(self.run_keys(), "mail_keys needs imap and user")
+
+    def test_an_empty_keyring_gets_only_what_logs_in(self):
+        self.imap.password = b"another"
+        self.assertIn("nothing stored", self.run_keys())
+        self.assertIsNone(self.keyring())
+
+    def test_an_account_taken_out_of_the_config_is_not_told(self):
+        self.run_keys()
+        self.m.syncthing_state = lambda c: {"folders": {}, "connected": {"hub": True}}
+        c = self.m.load_conf()
+        c["hosts"]["pc"] = {}
+        c["mail_keys"] = []
+        self.assertEqual(self.m.build_manifest(c)["mailkeys"], {})
+        self.m.peer_manifest = lambda h: ({"mailkeys": {"work": int(time.time()) + 60}}, time.time())
+        self.assertEqual([n for n in self.m.evaluate(c, {"folders": {}})["notes"] if "mail password" in n], [])
 
     def test_a_locked_rbw_stops_before_anything(self):
         os.environ["RBW_LOCKED"] = "1"
