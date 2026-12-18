@@ -717,6 +717,11 @@ class CardTest(WatchBase):
             self.assertEqual(self.card(e)[0], "notify", e)
         self.assertEqual(self.card()[0], "notify")                          # nothing says what started it
 
+    def test_a_turn_continued_after_an_outage_counts_as_what_started_it(self):
+        carry = self.said("Automatic message (thread watch): the connection to the API was lost at 12:12")
+        self.assertEqual(self.card(self.wake("paused 5/8"), carry)[0], "quiet")
+        self.assertEqual(self.card(self.said("why?"), carry)[1], "the owner wrote")
+
     def test_anything_loud_in_a_quiet_turn_counts(self):
         quiet = self.wake("paused 5/8")
         self.assertEqual(self.card(quiet, self.queued("and the sofa?"))[0], "notify")
@@ -882,6 +887,10 @@ class HeldTest(WatchBase):
         self.assertEqual(bell(owner, answer(now - 2990), notice), ("needs", "quiet"))
         self.assertEqual(bell(owner), ("needs", "owner"))                   # the owner wrote, it waits again
         self.assertEqual(bell(peer, queued), ("needs", "owner"))            # they typed while it ran
+        carry = dict(prompt(now - 40, "Automatic message (thread watch): the connection was lost"),
+                     origin={"kind": "human"}, promptSource="typed")
+        self.assertEqual(bell(owner, carry), ("needs", "owner"))            # cut off by an outage, then continued
+        self.assertEqual(bell(owner, answer(now - 2990), peer, carry), ("needs", "quiet"))
         told = [os.path.join(r, f) for r, _, fs in os.walk(self.e.dir) for f in fs if f.endswith(".needs-told")]
         with open(told[0], "w") as f:
             f.write("an older need")
