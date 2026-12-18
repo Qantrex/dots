@@ -195,7 +195,7 @@
                                              the stop hook, for the main chat's own stop: does the owner get a
                                              desktop card? "notify" or "quiet", a tab, why, a tab, the card's text
                                              when it isn't the answer. Quiet only when everything that started the
-                                             turn is known to be no news for the owner: a pause or info line of the
+                                             turn is known to be no news for the owner: a pause or code's info line in the
                                              inbox, a message from a thread that has nothing finished or open for
                                              them. --record: remember it (cards.log, and each finished thread once)
   thread talking <name> [--hold <level>]     exit 0 when the owner talks to the thread now (--hold: note a held
@@ -4148,14 +4148,17 @@ CARDS = os.path.join(os.path.dirname(PROGRESS), "cards.log")          # one line
 CARDS_TOLD = os.path.join(os.path.dirname(PROGRESS), "cards-told.json")     # finished threads the owner had a card for
 CARD_LINE = re.compile(r"(?:\[inbox, from code\]|-) (\w{3} \d\d:\d\d) \[([^\]]+)\] ([\w.-]+): (.*)", re.S)
 CARD_QUIET = ("paused", "info", "archived")       # inbox levels that are no news for the owner
+CARD_CODE = ("thread", "insync", "budget", "night", "download", "screenshot")      # whose info lines are code's own
 CARD_SAME = 15 * 60                               # a message and the [done] line of the same stop
 
 
 def line_is_news(level, source, text):
-    """Is an inbox line something the owner hears about: all but pauses and infos. owner-plan lines are their own
-    plan; a needs line that was told before and hasn't changed is no news."""
+    """Is an inbox line something the owner hears about: all but pauses and infos. An info line from anything but
+    this machine's own code counts: owner-plan is their own plan, and a host name means the other machine's main
+    chat, which relays the owner's words and what failed there. A needs line that was told before and hasn't
+    changed is no news."""
     if level.split()[0] in CARD_QUIET:
-        return source == "owner-plan"
+        return level.split()[0] == "info" and source not in CARD_CODE
     return not (level.split()[0] == "needs" and "still open for you (unchanged, told before)" in text)
 
 

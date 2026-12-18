@@ -698,7 +698,8 @@ class LeadTest(unittest.TestCase):
         self.assertIn("demo-lead [paused 3/8] 17 of 28", self.e.run("status").stdout)
         for label in ("done", "idle", "needs", "questions"):
             self.assertEqual(self.stop_lead(label), 1)
-        for text in ("Shall I push it?", "The form only needs you to press Submit.", "Waiting on the owner for the tile."):
+        for text in ("Shall I push it?", "The form only needs you to press Submit.", "Waiting on the owner for the tile.",
+                     "It waits only for the owner's art answer before I push it."):
             self.assertEqual(self.stop_lead("paused 3/8", text), 1, text)
 
     def test_a_lead_that_stops_with_nobody_at_work_reaches_the_main_chat(self):

@@ -429,7 +429,7 @@ class CardTest(WatchBase):
         for e in (self.said("why?"), self.said("from the phone", promptSource="remote"), self.said("[voice] why?"),
                   self.said("x", origin={"kind": "task-notification"}), self.said("x", origin=None),
                   self.said("[inbox, from code] can't be read"), self.peer(name=""),
-                  self.wake("info", "07:20 the plan", "owner-plan")):
+                  self.wake("info", "07:20 the plan", "owner-plan"), self.wake("info", "the takeover failed", "laptop")):
             self.assertEqual(self.card(e)[0], "notify", e)
         self.assertEqual(self.card()[0], "notify")                          # nothing says what started it
 

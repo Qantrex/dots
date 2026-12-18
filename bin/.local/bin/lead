@@ -1499,9 +1499,9 @@ def cmd_pre_push(args):
 # was 73 min (42 after a plain pause), and no wait had its threads silent for more than 20 min, a budget pause.
 WAIT_BUSY = 90 * 60         # its threads still work, the lead had no turn for this long
 WAIT_ALONE = 30 * 60        # none of them works any more, and the lead hasn't gone on
-FOR_OWNER = re.compile(r"\?(?:\s|$)|\byour turn\b|\bwait(?:s|ing) (?:for|on) (?:you|the owner)\b"
-                       r"|\bneeds? (?:you|your|the owner|the main chat)\b", re.I)
-NOT_OWNER = re.compile(r"\b(?:nothing|nobody|not|never|\w+n't) (?:\w+ ){0,2}(?:waits?|waiting|needs?)\b", re.I)
+FOR_OWNER = re.compile(r"\?(?:\s|$)|\b(?:owner|you|your|yours|main[- ]chat)\b", re.I)      # any mention of them goes out
+NOT_OWNER = re.compile(r"\b(?:nothing|nobody|not|never|\w+n't) (?:\w+ ){0,2}(?:waits?|waiting|needs?|needed|open|to do)"
+                       r"(?: (?:for|on|from))?(?: (?:you|the owner))?\b", re.I)
 
 
 def progress_of(name):
