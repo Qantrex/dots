@@ -379,6 +379,142 @@ class WatchBase(unittest.TestCase):
             return []
 
 
+class CardTest(WatchBase):
+    """`thread card`: which stops of the main chat give the owner a desktop card (2026-12-18)."""
+    END = {"type": "system", "subtype": "turn_duration"}
+
+    def setUp(self):
+        super().setUp()
+        self.e.state("demo", "s-demo", progress="2/3 wait")
+
+    @staticmethod
+    def said(text, **fields):
+        return dict({"type": "user", "message": {"role": "user", "content": text}, "origin": {"kind": "human"},
+                     "promptSource": "typed"}, **fields)
+
+    def wake(self, level, text="'demo': a step", source="thread"):
+        return self.said(f"[inbox, from code] Fri 12:12 [{level}] {source}: {text}")
+
+    @staticmethod
+    def peer(name="demo", text="a step"):
+        return {"type": "user", "isMeta": True, "message": {"role": "user", "content": text},
+                "origin": {"kind": "peer", "name": name, "from": "uds:" + name}}
+
+    @staticmethod
+    def queued(text, kind="human"):
+        return {"type": "attachment", "attachment": {"type": "queued_command", "prompt": text, "origin": {"kind": kind}}}
+
+    @staticmethod
+    def hooked(line):
+        return {"type": "attachment", "attachment": {"type": "hook_success", "hookEvent": "UserPromptSubmit",
+                                                     "content": "Inbox:\n- " + line}}
+
+    @staticmethod
+    def sent(to):
+        return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "SendMessage",
+                                                              "input": {"to": to, "message": "x"}}]}}
+
+    def card(self, *entries, reply="demo: 2 of 3, nothing for you to do.", record=False):
+        path = self.e.transcript("s-main", [self.said("hi"), self.END, *entries])
+        return self.e.run("card", "--transcript", path, "--answer", reply, *(["--record"] if record else [])) \
+            .rstrip("\n").split("\t")
+
+    def test_pauses_and_infos_are_quiet(self):
+        for e in (self.wake("paused 5/8"), self.wake("paused"), self.wake("info", "pulled", "insync"), self.peer()):
+            self.assertEqual(self.card(e)[0], "quiet", e)
+
+    def test_what_is_never_lost(self):
+        for level in ("needs", "questions", "done", "stuck", "stalled", "hung", "broke", "idle", "session", "some-new-level"):
+            self.assertEqual(self.card(self.wake(level))[0], "notify", level)
+        for e in (self.said("why?"), self.said("from the phone", promptSource="remote"), self.said("[voice] why?"),
+                  self.said("x", origin={"kind": "task-notification"}), self.said("x", origin=None),
+                  self.said("[inbox, from code] can't be read"), self.peer(name=""),
+                  self.wake("info", "07:20 the plan", "owner-plan")):
+            self.assertEqual(self.card(e)[0], "notify", e)
+        self.assertEqual(self.card()[0], "notify")                          # nothing says what started it
+
+    def test_anything_loud_in_a_quiet_turn_counts(self):
+        quiet = self.wake("paused 5/8")
+        self.assertEqual(self.card(quiet, self.queued("and the sofa?"))[0], "notify")
+        self.assertEqual(self.card(self.said("and the sofa?"), quiet)[0], "notify")
+        out = self.card(quiet, self.hooked("Fri 12:11 [needs] thread: 'a': needs: a key"))
+        self.assertEqual((out[0], out[2]), ("notify", "'a': needs: a key"))
+        self.assertEqual(self.card(quiet, self.hooked("Fri 12:11 [paused 1/2] thread: 'a': x"))[0], "quiet")
+
+    def test_an_answer_that_asks_or_hands_over_notifies(self):
+        for text in ("demo: ready.\n\nShall I land it?", "demo: ready. Your turn: pick the tile.", "demo is waiting for you."):
+            self.assertEqual(self.card(self.wake("paused 5/8"), reply=text)[0], "notify", text)
+        for text in ("demo: working. Your turn: nothing new.", "Nothing is waiting for you.", "demo: working.\n\nLanded."):
+            self.assertEqual(self.card(self.wake("paused 5/8"), reply=text)[0], "quiet", text)
+
+    def test_a_message_counts_by_what_its_sender_has_for_the_owner(self):
+        self.e.run("needs", "demo", "a key")
+        self.assertEqual(self.card(self.peer(), record=True)[0], "notify")
+        self.assertEqual(self.card(self.peer(), record=True)[0], "quiet")    # the same needs: told
+        self.e.run("needs", "demo", "another key")
+        self.assertEqual(self.card(self.peer(), record=True)[0], "notify")
+        self.e.state("demo", "s-demo", progress="3/3 all done")
+        self.assertEqual(self.card(self.peer(), record=True)[0], "notify")
+        self.assertEqual(self.card(self.peer(), record=True)[0], "quiet")
+
+    def test_the_first_message_back_after_the_owner_asked(self):
+        asked = [self.said("ask demo for the plan"), self.sent("demo"), self.END]
+        self.assertEqual(self.card(*asked, self.peer())[0], "notify")
+        self.assertEqual(self.card(*asked, self.peer(), self.END, self.peer())[0], "quiet")
+
+class LeadWaitsTest(WatchBase):
+    """A fake lead and its thread through the real `thread watch` and the real `lead waits`."""
+
+    def setUp(self):
+        super().setUp()
+        self.e.env["PATH"] = self.bin + ":/usr/bin:/bin"                      # what a systemd timer has
+        local = os.path.join(self.e.dir, ".local", "bin")
+        os.symlink(THREAD, os.path.join(local, "thread"))
+        self.lead = os.environ.get("LEAD_BIN") or os.path.join(os.path.dirname(THREAD), "lead")
+        os.symlink(self.lead, os.path.join(local, "lead"))
+        repo = os.path.join(self.e.dir, "repo")
+        subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True, env=self.e.env)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.org", "commit", "-q",
+                        "--allow-empty", "-m", "start"], check=True, env=self.e.env)
+        self.e.env["PATH"] += ":" + local
+        r = subprocess.run([self.lead, "init", "demo", repo], capture_output=True, text=True, env=self.e.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.e.env["PATH"] = self.bin + ":/usr/bin:/bin"
+        self.repo = repo
+
+    def project(self, ui, ago, ui_ago=0):
+        """demo-lead idle after a pause `ago` minutes ago; demo-ui in claude state `ui`, its last change `ui_ago`."""
+        self.threads([("demo-lead", "3/8 the threads' work", "idle"), ("demo-ui", "1/2 build", ui)])
+        os.makedirs(os.path.join(self.e.dir, "state", "agentic", "progress"), exist_ok=True)
+        for n, st, at in (("demo-lead", "idle", ago), ("demo-ui", "working" if ui == "working" else "idle", ui_ago)):
+            f = os.path.join(self.e.threads, n + ".md")
+            t = open(f).read().replace("folder: /tmp", "folder: " + self.repo)
+            open(f, "w").write(t)
+            with open(os.path.join(self.e.dir, "state", "agentic", "progress", n + ".json"), "w") as fh:
+                json.dump({"name": n, "state": st, "signal": "paused 3/8" if st == "idle" else None,
+                           "detail": "waits for the last two fixes", "at": time.time() - at * 60}, fh)
+
+    def stuck(self):
+        try:
+            return [l for l in open(self.added).read().splitlines() if "stuck lead" in l]
+        except OSError:
+            return []
+
+    def test_the_main_chat_hears_once_about_a_lead_that_waits_too_long(self):
+        self.project("working", 60)
+        self.e.run("watch")
+        self.assertEqual(self.stuck(), [])
+        self.project("working", 95)
+        self.e.run("watch")
+        self.e.run("watch")
+        self.assertEqual(self.stuck(), ["add --wake stuck lead 'demo-lead' has waited 95 min while demo-ui works; its "
+                                        "last words: waits for the last two fixes"])
+
+    def test_a_lead_left_alone(self):
+        self.project("idle", 50, 35)
+        self.e.run("watch")
+        self.assertIn("has waited 50 min and none of its threads works any more", self.stuck()[0])
+
 class HeldTest(WatchBase):
     """Lines held while the owner talked to a thread: one line of what is still open once they left."""
 
@@ -415,6 +551,16 @@ class HeldTest(WatchBase):
         self.assertIn("still open for them: needs: replace the recovery code", out[0])
         self.e.run("watch")
         self.assertEqual(len(self.lines()), 1)                              # once
+
+    def test_the_watch_finds_lead_without_local_bin_in_its_path(self):
+        local = os.path.join(self.e.dir, ".local", "bin")
+        with open(os.path.join(local, "lead"), "w") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> {self.e.dir}/lead-calls\ncommand -v inbox >> {self.e.dir}/lead-calls\n')
+        os.chmod(os.path.join(local, "lead"), 0o755)
+        self.e.env["PATH"] = self.bin + ":/usr/bin:/bin"                      # what a systemd timer has
+        self.e.run("watch")
+        calls = open(os.path.join(self.e.dir, "lead-calls")).read().splitlines()
+        self.assertEqual(calls, ["waits --slept 0", os.path.join(local, "inbox")])
 
     def test_a_needs_set_mid_turn_is_held_and_a_released_needs_counts_as_told(self):
         self.talk(60)

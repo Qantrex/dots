@@ -191,6 +191,13 @@
                                              "notified" for a question round `thread ask` already announced;
                                              "owner" while the owner talks to the thread in its window, typed
                                              there in the last 15 min and not away: the hook holds the line)
+  thread card --transcript <file> [--answer <text>] [--record]
+                                             the stop hook, for the main chat's own stop: does the owner get a
+                                             desktop card? "notify" or "quiet", a tab, why, a tab, the card's text
+                                             when it isn't the answer. Quiet only when everything that started the
+                                             turn is known to be no news for the owner: a pause or info line of the
+                                             inbox, a message from a thread that has nothing finished or open for
+                                             them. --record: remember it (cards.log, and each finished thread once)
   thread talking <name> [--hold <level>]     exit 0 when the owner talks to the thread now (--hold: note a held
                                              line), else 1
   thread hold <name> <level>                 note a line the stop hook held; `thread watch` sends one line of
@@ -4130,6 +4137,242 @@ def cmd_signal(args):
             print(f"thread signal: no result card for '{name}': {e}", file=sys.stderr)
 
 
+# ---- desktop cards: which stops of the main chat the owner hears about ---------------------------------
+#
+# The owner, 2026-12-18: a card only when the main chat answers something they wrote, when something needs them, or
+# when a whole project is finished. The inbox types its wakes into the main chat's prompt, so the transcript marks
+# them like the owner's own words (origin human, typed): the prefix and the level tell them apart. Anything this code
+# doesn't know gives a card.
+
+CARDS = os.path.join(os.path.dirname(PROGRESS), "cards.log")          # one line per decision, the last 300
+CARDS_TOLD = os.path.join(os.path.dirname(PROGRESS), "cards-told.json")     # finished threads the owner had a card for
+CARD_LINE = re.compile(r"(?:\[inbox, from code\]|-) (\w{3} \d\d:\d\d) \[([^\]]+)\] ([\w.-]+): (.*)", re.S)
+CARD_QUIET = ("paused", "info", "archived")       # inbox levels that are no news for the owner
+CARD_SAME = 15 * 60                               # a message and the [done] line of the same stop
+
+
+def line_is_news(level, source, text):
+    """Is an inbox line something the owner hears about: all but pauses and infos. owner-plan lines are their own
+    plan; a needs line that was told before and hasn't changed is no news."""
+    if level.split()[0] in CARD_QUIET:
+        return source == "owner-plan"
+    return not (level.split()[0] == "needs" and "still open for you (unchanged, told before)" in text)
+
+
+def card_entries(tpath, until=None):
+    """The transcript entries a card decision looks at, oldest first: what started turns, where turns ended, what
+    the prompt hook added, and whom the main chat wrote to. `until`: only entries before this time (a replay)."""
+    out = []
+    with open(tpath, encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if not ('"user"' in line or '"queued_command"' in line or '"turn_duration"' in line
+                    or '"UserPromptSubmit"' in line or '"SendMessage"' in line or "thread send" in line
+                    or "thread answer" in line):
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(e, dict) or e.get("isSidechain") or "toolUseResult" in e:
+                continue
+            if until and (iso_ts(e.get("timestamp") or "") or 0) > until:
+                continue
+            out.append(e)
+    return out
+
+
+def card_input(e):
+    """What one entry put into the conversation: (kind, sender, text), kind one of owner, inbox, peer, other, or
+    None when it put nothing there (a tool result, a compaction summary, an image note)."""
+    a = e.get("attachment") or {}
+    if e.get("type") == "attachment" and a.get("type") == "queued_command":      # typed while a turn ran
+        o, text = a.get("origin") or {}, a.get("prompt")
+    elif e.get("type") == "user" and not e.get("isCompactSummary"):
+        o, text = e.get("origin") or {}, (e.get("message") or {}).get("content")
+        if isinstance(text, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in text):
+            return None
+        if e.get("isMeta") and not o:
+            return None
+    else:
+        return None
+    if isinstance(text, list):
+        text = " ".join(b.get("text", "") for b in text if isinstance(b, dict))
+    text = str(text or "").strip()
+    if o.get("kind") == "peer":
+        return "peer", str(o.get("name") or ""), text
+    if o.get("kind") == "human":
+        return ("inbox" if text.startswith("[inbox, from code] ") else "owner"), "", text
+    return "other", str(o.get("kind") or "unknown"), text
+
+
+def card_asked(turns, sender):
+    """The main chat wrote to `sender` in a turn the owner had a part in, and this is the first message back: most
+    likely the answer to something they wrote."""
+    addr, asked = {}, False
+    for turn in turns:
+        owner = any((card_input(e) or ("",))[0] == "owner" for e in turn)
+        for e in turn:
+            got = card_input(e)
+            if got and got[0] == "peer":
+                o = e.get("origin") or (e.get("attachment") or {}).get("origin") or {}
+                addr[str(o.get("from"))] = got[1]
+                if got[1] == sender and turn is not turns[-1]:
+                    asked = False
+            if e.get("type") != "assistant":
+                continue
+            for b in (e.get("message") or {}).get("content") or []:
+                if not isinstance(b, dict) or b.get("type") != "tool_use":
+                    continue
+                inp = b.get("input") or {}
+                to = str(inp.get("to", "")).split(" [")[0] if b.get("name") == "SendMessage" else ""
+                cmd = str(inp.get("command", "")) if b.get("name") == "Bash" else ""
+                if addr.get(to, to) == sender or re.search(
+                        r"\bthread\s+(?:send|answer)\s+(?:--now\s+)?['\"]?" + re.escape(sender) + r"['\"]?(?:\s|$)", cmd):
+                    asked = asked or (owner and turn is not turns[-1])
+    return asked
+
+
+def card_sender(name):
+    """What a thread that wrote to the main chat has for the owner now: (key, why), or None. A building thread's
+    done is no finished project: its lead says when that is."""
+    fm, _ = read(name)
+    if fm is None:
+        return None
+    label, detail = stop_label(name, fm)
+    if label in ("needs", "questions"):
+        return f"{name} {label} {detail}", f"{name} has {label} open for the owner"
+    if label == "done":
+        try:
+            out = subprocess.run(["lead", "project", os.path.expanduser(fm.get("folder") or "/"), "--json"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            lead = json.loads(out or "{}").get("lead")
+        except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+            lead = None
+        if lead in (None, "", "none", name):
+            return f"{name} done {fm.get('progress')} {fm.get('updated')}", f"{name} is finished"
+    return None
+
+
+CARD_YOURS = re.compile(r"\byour turn\b|\bwait(?:s|ing) (?:for|on) you\b|\bneeds? (?:you\b|your\b|one \w+ from you)", re.I)
+CARD_NOT_YOURS = re.compile(r"your turn(?: is)?:? (?:nothing|none|unchanged|still|wait\b|only if)|\bnot your turn\b"
+                            r"|\b(?:nothing|nobody|no one|none|not|never|\w+n't)\b[^.:;]{0,40}$", re.I)
+
+
+def card_wants_owner(answer):
+    """The answer's first paragraph says something waits for the owner, whatever the thread's label was
+    (2026-12-17: '<thread> is waiting for you' came with a plain pause). Only ever adds a card."""
+    head = re.sub(r"[*`#]", "", answer.strip().split("\n\n")[0])
+    for m in CARD_YOURS.finditer(head):
+        before, after = head[:m.end()], head[m.start():]
+        if not CARD_NOT_YOURS.match(after) and not re.search(CARD_NOT_YOURS.pattern, before, re.I):
+            return True
+    return False
+
+
+def card_time(stamp, now):
+    """Unix time of an inbox line's "Fri 07:39", the last one before `now`; None when it can't be read."""
+    try:
+        h, m = map(int, stamp.split()[1].split(":"))
+    except (ValueError, IndexError):
+        return None
+    for back in range(8):
+        d = datetime.fromtimestamp(now - back * 86400)
+        if d.strftime("%a") == stamp.split()[0] and d.replace(hour=h, minute=m, second=0).timestamp() <= now:
+            return d.replace(hour=h, minute=m, second=0).timestamp()
+    return None
+
+
+def card(entries, answer="", told=None, now=None, sender=card_sender):
+    """(notify, why, text) for the main chat's turn that just ended; text: the card's text when the news is an inbox
+    line that came along with something else. `told` (finished threads that already had a card) is updated. Looks at
+    everything that came in since the turn before ended, not only at what started it: the owner often adds a line
+    while the main chat works."""
+    now, told = now or time.time(), told if told is not None else {}
+    turns, cur = [], []
+    for e in entries:
+        if e.get("type") == "system" and e.get("subtype") == "turn_duration":
+            turns.append(cur)
+            cur = []
+        else:
+            cur.append(e)
+    turns.append(cur)
+    inputs = [(e, i) for e in cur for i in [card_input(e)] if i]
+    if not inputs:
+        return True, "nothing in the transcript says what started this turn", ""
+    for _, (kind, who, _) in inputs:
+        if kind == "owner":
+            return True, "the owner wrote", ""
+        if kind == "other":
+            return True, f"started by: {who}", ""
+    why = []
+    for _, (kind, who, text) in inputs:
+        if kind == "inbox":
+            m = CARD_LINE.match(text)
+            if not m or line_is_news(*m.group(2, 3, 4)):
+                return True, f"inbox line [{m.group(2)}] {m.group(3)}" if m else "an inbox line that can't be read", ""
+            why.append(f"[{m.group(2)}] {m.group(3)}")
+            continue
+        if not who:
+            return True, "a message without a sender name", ""
+        got = sender(who)
+        if got and told.get(got[0]) is None:
+            told[got[0]] = now
+            return True, got[1], ""
+        if card_asked(turns, who):
+            return True, f"first message from {who} since the owner's turn that wrote to it", ""
+        why.append(f"message from {who}")
+    for e in cur:                                   # queued lines the prompt hook added to this turn
+        a = e.get("attachment") or {}
+        if a.get("hookEvent") != "UserPromptSubmit":
+            continue
+        for line in str(a.get("content") or a.get("stdout") or "").splitlines():
+            m = CARD_LINE.match(line)
+            if not m or not line_is_news(*m.group(2, 3, 4)):
+                continue
+            name = re.match(r"'([^']+)'", m.group(4))
+            at = card_time(m.group(1), now)
+            if m.group(2) == "done" and name and at and any(
+                    k.startswith(name.group(1) + " done ") and abs(t - at) < CARD_SAME for k, t in told.items()):
+                continue                            # the message of the same stop already gave the card
+            return True, f"came along: [{m.group(2)}] {m.group(3)}", re.sub(r"</?untrusted[^>]*>", "", m.group(4))
+    if card_wants_owner(answer):
+        return True, "the answer says it is the owner's turn", ""
+    last = [p for p in re.split(r"\n\s*\n", answer.strip()) if p.strip()][-1:]
+    if last and re.search(r"\?(?=[\s\"'*_)`]|$)", last[0]):
+        return True, "the answer ends with a question", ""
+    return False, "only " + ", ".join(why), ""
+
+
+def cmd_card(args):
+    val = lambda o: args[args.index(o) + 1] if o in args[:-1] else ""
+    tpath, record, now = val("--transcript"), "--record" in args, time.time()
+    if not tpath:
+        sys.exit("thread card --transcript <file> [--answer <text>] [--record]")
+    entries = card_entries(tpath)
+    if not entries or entries[-1].get("subtype") == "turn_duration":
+        time.sleep(0.5)                             # a very short turn: its prompt may not be written yet
+        entries = card_entries(tpath)
+    try:
+        told = {k: t for k, t in json.load(open(CARDS_TOLD, encoding="utf-8")).items() if now - t < 14 * 86400}
+    except (OSError, ValueError, AttributeError, TypeError):
+        told = {}
+    yes, why, text = card(entries, val("--answer"), told, now)
+    print(f"{'notify' if yes else 'quiet'}\t{why}\t{' '.join(text.split())[:300]}", flush=True)
+    if not record:
+        return
+    os.makedirs(os.path.dirname(CARDS), exist_ok=True)
+    with open(CARDS_TOLD + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(told, f)
+    os.replace(CARDS_TOLD + ".tmp", CARDS_TOLD)
+    try:
+        old = open(CARDS, encoding="utf-8").read().splitlines()[-299:]
+    except OSError:
+        old = []
+    with open(CARDS + ".tmp", "w", encoding="utf-8") as f:
+        f.write("\n".join(old + [f"{time.strftime('%F %T')} {'notify' if yes else 'quiet'}: {why}"]) + "\n")
+    os.replace(CARDS + ".tmp", CARDS)
+
+
 # ---- result cards: what a thread produced, in one place in the vault ----------------------------------
 
 VAULT = os.path.join(HOME, "Notes")
@@ -5545,6 +5788,22 @@ def background_stall(name, t, ag, w, act, now, cpu, tpath):
         w["reported"] = act
 
 
+def lead_waits(slept):
+    """`lead waits`: its own pauses no longer reach the main chat while its threads work. Never fails the watch."""
+    local = os.path.join(HOME, ".local/bin")                  # a systemd timer's PATH doesn't have it
+    path = os.environ.get("PATH", "")
+    if local not in path.split(os.pathsep):
+        path = os.pathsep.join(filter(None, (path, local)))
+    try:
+        r = subprocess.run([shutil.which("lead", path=path) or "lead", "waits", "--slept", f"{slept:.0f}"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90,
+                           env=dict(os.environ, PATH=path))
+        if r.returncode:
+            print(f"lead waits: {r.stderr.strip()[-200:]}", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"lead waits: {e}", file=sys.stderr)
+
+
 def cmd_watch(args):
     """Run by a user timer every 5 minutes (started by `agentic on`). A thread still in its turn is quiet when
     its pane (digits and spinners aside), its transcript entries and its session folder (subagents) all stayed
@@ -5574,6 +5833,7 @@ def cmd_watch(args):
         wins = windows()
     seen = set()
     cpu, slept = cpu_context(now)
+    lead_waits(slept)           # a lead that waits for its threads too long
     for t in all_threads():
         name = t["name"]
         st = live_state(t, ag, wins)
@@ -6874,6 +7134,8 @@ def main():
         cmd_answer(rest)
     elif cmd == "signal":
         cmd_signal(rest)
+    elif cmd == "card":
+        cmd_card(rest)
     elif cmd == "hold":
         cmd_hold(rest)
     elif cmd == "talking":

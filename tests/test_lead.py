@@ -656,6 +656,119 @@ class LeadTest(unittest.TestCase):
         self.assertRegex(s["stops"][0], r"^\d{4}-\d\d-\d\d \d\d:\d\d demo-ui \[paused 2/5\] built the menu$")
         self.assertIn("last stops of building threads", e.run("status").stdout)
 
+    # -- the lead waits for its own threads (the owner, 2026-12-18)
+    def lead_at_rest(self, ago, signal="paused 3/8", others=(), detail="17 of 28 steps landed."):
+        """The lead idle for `ago` minutes; others: (name, state in thread list, progress state, signal, minutes ago)."""
+        e = self.e
+        d = os.path.join(e.dir, "state", "agentic", "progress")
+        t = os.path.join(e.dir, "data", "agentic", "threads")
+        os.makedirs(d, exist_ok=True)
+        os.makedirs(t, exist_ok=True)
+        rows = [("demo-lead", "idle", "idle", signal, ago)] + list(others)
+        e.threads = [{"name": n, "folder": e.repo, "state": st} for n, st, *_ in rows]
+        e.write_thread_stub()
+        for n, st, ps, sig, mins in rows:
+            with open(os.path.join(t, n + ".md"), "w") as f:
+                f.write(f"---\nname: {n}\nfolder: {e.repo}\n---\n")
+            with open(os.path.join(d, n + ".json"), "w") as f:
+                json.dump({"name": n, "state": ps, "signal": sig, "detail": detail, "at": time.time() - mins * 60}, f)
+
+    UI_WORKS = ("demo-ui", "working", "working", None, 0)
+
+    def inbox_stub(self):
+        p = os.path.join(self.e.bin, "inbox")
+        with open(p, "w") as f:
+            f.write('#!/bin/sh\nfor a; do printf "%s|" "$a"; done >> "$(dirname "$0")/inbox.log"\n'
+                    'echo >> "$(dirname "$0")/inbox.log"\n')
+        os.chmod(p, 0o755)
+
+    def told(self):
+        try:
+            return open(os.path.join(self.e.bin, "inbox.log")).read().splitlines()
+        except OSError:
+            return []
+
+    def stop_lead(self, label, text="17 of 28 steps landed."):
+        return self.e.run("stopped", "demo-lead", label, text).returncode
+
+    def test_a_lead_that_waits_for_its_threads_goes_to_the_log(self):
+        self.lead_at_rest(0, others=[self.UI_WORKS])
+        self.assertEqual(self.stop_lead("paused 3/8"), 0)
+        self.assertEqual(self.stop_lead("paused 3/8", "11 of 16 steps landed, and nothing waits for the owner."), 0)
+        self.assertIn("demo-lead [paused 3/8] 17 of 28", self.e.run("status").stdout)
+        for label in ("done", "idle", "needs", "questions"):
+            self.assertEqual(self.stop_lead(label), 1)
+        for text in ("Shall I push it?", "The form only needs you to press Submit.", "Waiting on the owner for the tile."):
+            self.assertEqual(self.stop_lead("paused 3/8", text), 1, text)
+
+    def test_a_lead_that_stops_with_nobody_at_work_reaches_the_main_chat(self):
+        for other in (("demo-ui", "idle", "idle", "paused 1/2", 1), ("demo-ui", "stopped", "working", None, 1)):
+            self.lead_at_rest(0, others=[other])
+            self.assertEqual(self.stop_lead("paused 3/8"), 1)
+        self.e.threads = []
+        self.e.write_thread_stub()
+        self.assertEqual(self.stop_lead("paused 3/8"), 1)
+
+    def test_a_stuck_lead_is_told_once_per_wait(self):
+        self.inbox_stub()
+        self.lead_at_rest(85, others=[self.UI_WORKS])
+        self.e.run("waits")
+        self.assertEqual(self.told(), [])
+        self.lead_at_rest(95, others=[self.UI_WORKS])
+        for _ in range(3):
+            self.e.run("waits")
+        self.assertEqual(len(self.told()), 1)
+        self.assertRegex(self.told()[0], r"^add\|--wake\|stuck\|lead\|'demo-lead' has waited 95 min while demo-ui works; "
+                                         r"its last words: 17 of 28 steps landed\.\|$")
+        self.lead_at_rest(94, others=[self.UI_WORKS])       # it had a turn since: a new wait
+        self.e.run("waits", "--slept", "0")
+        self.assertEqual(len(self.told()), 1)               # (older than the report: the same wait)
+
+    def test_a_lead_whose_threads_all_stopped_is_told_after_half_an_hour(self):
+        self.inbox_stub()
+        self.lead_at_rest(60, others=[("demo-ui", "idle", "idle", "paused 1/2", 25)])
+        self.e.run("waits")
+        self.assertEqual(self.told(), [])
+        self.lead_at_rest(60, others=[("demo-ui", "idle", "idle", "paused 1/2", 31)])
+        self.e.run("waits")
+        self.assertIn("none of its threads works any more", self.told()[0])
+
+    def test_what_is_no_stuck_lead(self):
+        self.inbox_stub()
+        e = self.e
+        self.lead_at_rest(200, others=[("demo-ui", "idle", "idle", "needs", 190)])      # waits for the owner, told
+        e.run("waits")
+        self.lead_at_rest(200, signal="done", others=[self.UI_WORKS])
+        e.run("waits")
+        self.lead_at_rest(200, others=[self.UI_WORKS])
+        e.threads[0]["state"] = "left open"                                           # after a shutdown
+        e.write_thread_stub()
+        e.run("waits")
+        self.lead_at_rest(0, others=[("demo-ui", "idle", "idle", "paused 1/2", 0)])
+        self.stop_lead("paused 3/8")                                                  # the main chat got this one
+        self.assertEqual(json.loads(open(os.path.join(os.path.dirname(e.file), "lead-told.json")).read())["told"] > 0, True)
+        self.assertEqual(self.told(), [])
+
+    def test_suspend_and_a_budget_pause_are_no_waiting_time(self):
+        self.inbox_stub()
+        self.lead_at_rest(20, others=[self.UI_WORKS])
+        self.e.run("waits")
+        p = os.path.join(self.e.dir, "state", "agentic", "progress", "demo-lead.json")
+        g = json.load(open(p))
+        told = os.path.join(os.path.dirname(self.e.file), "lead-told.json")
+        g["at"] -= 100 * 60                                                             # 120 min, 60 of them asleep
+        json.dump(g, open(p, "w"))
+        json.dump({"since": g["at"], "slept": 0}, open(told, "w"))
+        self.e.run("waits", "--slept", "3600")
+        self.assertEqual(self.told(), [])
+        b = os.path.join(self.e.dir, "state", "agentic", "budget-told.json")
+        json.dump({"caps": {"c": {"paused": {"demo-ui": time.time() + 600}}}}, open(b, "w"))
+        self.lead_at_rest(300, others=[("demo-ui", "idle", "idle", "paused 1/2", 200)])
+        self.e.run("waits")
+        os.remove(b)
+        self.e.run("waits")                                                             # the clock began again
+        self.assertEqual(self.told(), [])
+
     def test_start_calls_thread(self):
         e = self.e
         r = e.run("start", "other", e.repo, "--", "take", "stock")

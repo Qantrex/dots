@@ -56,10 +56,19 @@ Only the lead pushes to the shared remote; a pre-push hook refuses every push th
                                              a lead stopped (done, idle, paused). Exit 0: the line went into the
                                              project's stops.log (`lead status` shows it) and not to the main
                                              chat; exit 1: not a building thread here, the hook goes on as usual.
+                                             The lead's own pause goes there too while a building thread works:
+                                             it only waits for them. `lead waits` reports one that waits too long
                                              Any stop in a project with budget: also checks the spend: crossing
                                              50, 80 or 100 % of it sends one [needs] line per threshold
 
-Data: $XDG_DATA_HOME/agentic/projects/<project>/ (project.md, checks/, passed/, ready/, landed.log, steps.log, stops.log, spend.json, budget-told), never
+  lead waits [--slept <s>]                   `thread watch`, every 5 min: a lead at rest after a pause the main chat
+                                             got no line about gives it one [stuck] line, once, after 90 min while
+                                             its threads work, after 30 min when none of them does any more. Not
+                                             under a budget pause that resumes by itself, and not while one of
+                                             them waits for the owner (that line went out). --slept: seconds the
+                                             machine was suspended since the last run, which don't count
+
+Data: $XDG_DATA_HOME/agentic/projects/<project>/ (project.md, checks/, passed/, ready/, landed.log, steps.log, stops.log, spend.json, budget-told, lead-told.json), never
 inside the repo. A session is an agent when CLAUDECODE or AGENTIC_ROLE is set; a thread's name is
 AGENTIC_THREAD. `git push --no-verify` is the owner's way around the gate.
 """
@@ -1078,7 +1087,7 @@ def cmd_status(args):
         for x in landed:
             print("  " + x)
     if stops:
-        print("last stops of building threads (they don't reach the main chat):")
+        print("last stops of building threads, and pauses of the lead while they work (they don't reach the main chat):")
         for x in stops:
             print("  " + x)
     print(f"spend since {sp['since']}: {sp['week_percent']:g} % of a week ({sp['sessions']} sessions)"
@@ -1485,6 +1494,63 @@ def cmd_pre_push(args):
     return rc
 
 
+# The lead waits (the owner, 2026-12-18: a lead that only waits for its own threads is no news, but the main chat
+# hears about one that stays stuck). Measured over 320 waits of both leads so far: with a thread at work the longest
+# was 73 min (42 after a plain pause), and no wait had its threads silent for more than 20 min, a budget pause.
+WAIT_BUSY = 90 * 60         # its threads still work, the lead had no turn for this long
+WAIT_ALONE = 30 * 60        # none of them works any more, and the lead hasn't gone on
+FOR_OWNER = re.compile(r"\?(?:\s|$)|\byour turn\b|\bwait(?:s|ing) (?:for|on) (?:you|the owner)\b"
+                       r"|\bneeds? (?:you|your|the owner|the main chat)\b", re.I)
+NOT_OWNER = re.compile(r"\b(?:nothing|nobody|not|never|\w+n't) (?:\w+ ){0,2}(?:waits?|waiting|needs?)\b", re.I)
+
+
+def progress_of(name):
+    try:
+        with open(os.path.join(STATE, "agentic", "progress", name + ".json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def lead_told(p, **change):
+    """What the main chat was told about this lead: {"told": when, "since", "slept"}; `change` is written."""
+    f = os.path.join(p.dir, "lead-told.json")
+    try:
+        d = json.load(open(f))
+        d = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        d = {}
+    if change:
+        d.update(change)
+        with open(f + ".tmp", "w") as fh:
+            json.dump(d, fh)
+        os.replace(f + ".tmp", f)
+    return d
+
+
+def own_threads(p):
+    """The project's threads without the lead, as `thread list` shows them."""
+    names = project_threads(p) - {p.lead}
+    return [t for t in thread_list() if t.get("name") in names]
+
+
+def working(t):
+    return t.get("state") in ("working", "starting") or progress_of(t["name"]).get("state") == "working" \
+        and t.get("state") not in ("stopped", "left open", "archived")
+
+
+def log_stop(p, thread, label, text):
+    f = os.path.join(p.dir, "stops.log")
+    try:
+        old = open(f).read().splitlines()[-199:]
+    except OSError:
+        old = []
+    with open(f + ".tmp", "w") as fh:
+        fh.write("\n".join(old + [f"{now()} {thread} [{label}] {text}"]) + "\n")
+    os.replace(f + ".tmp", f)
+
+
 def cmd_stopped(args):
     args = list(args)
     folder = opt(args, "--folder") or "."
@@ -1494,22 +1560,82 @@ def cmd_stopped(args):
     p, _ = find_project(folder)
     if p:
         check_budget(p)             # any stop in the project, the lead's too: the cheapest regular moment
-    if not p or p.lead == "none" or thread == p.lead or label.split()[0] in ("needs", "questions"):
+    if not p or p.lead == "none" or label.split()[0] in ("needs", "questions"):
         return 1
-    f = os.path.join(p.dir, "stops.log")
+    if thread == p.lead:
+        # Only a plain pause while one of its threads works: it waits for them. Done, idle, a lead that stopped
+        # with nobody at work, and a text that asks for something go to the main chat.
+        if label.split()[0] != "paused" or FOR_OWNER.search(NOT_OWNER.sub("", text)) \
+                or not any(working(t) for t in own_threads(p)):
+            lead_told(p, told=time.time())
+            return 1
+    log_stop(p, thread, label, text)
+    return 0
+
+
+def budget_paused():
+    """Threads a budget cap with --resume paused: `thread watch` continues them by itself."""
     try:
-        old = open(f).read().splitlines()[-199:]
-    except OSError:
-        old = []
-    with open(f + ".tmp", "w") as fh:
-        fh.write("\n".join(old + [f"{now()} {thread} [{label}] {text}"]) + "\n")
-    os.replace(f + ".tmp", f)
+        caps = json.load(open(os.path.join(STATE, "agentic", "budget-told.json"))).get("caps") or {}
+        return {n for c in caps.values() for n in (c.get("paused") or {})}
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def cmd_waits(args):
+    """A lead at rest after a pause that went into stops.log (or after a handoff between threads, which sends no line
+    either): one line to the main chat when that lasts too long."""
+    slept, at = float(opt(list(args), "--slept") or 0), time.time()
+    for p in all_projects():
+        g = progress_of(p.lead) if p.lead != "none" else {}
+        if g.get("state") != "idle" or not str(g.get("signal", "")).startswith("paused"):
+            continue
+        since, d = float(g.get("at") or 0), lead_told(p)
+        if d.get("told", 0) >= since:               # the main chat has this pause, or was told it lasts too long
+            continue
+        if d.get("since") != since:
+            d = lead_told(p, since=since, slept=0)
+        elif slept > 0:
+            d = lead_told(p, slept=d.get("slept", 0) + slept)
+        if at - since - d.get("slept", 0) < WAIT_ALONE:
+            continue
+        rows = thread_list()
+        if next((t.get("state") for t in rows if t.get("name") == p.lead), "stopped") != "idle":
+            continue                                # closed, left open by a shutdown, or at work again
+        names = project_threads(p)
+        own = [t for t in rows if t.get("name") in names - {p.lead}]
+        if names & budget_paused():
+            lead_told(p, slept=at - since)          # the clock starts again when the budget lets them go on
+            continue
+        busy = [t["name"] for t in own if working(t)]
+        if not busy and any(str(progress_of(t["name"]).get("signal")) in ("needs", "questions") for t in own
+                            if t.get("state") not in ("stopped", "left open", "archived")):
+            continue
+        quiet = at - since - d.get("slept", 0)
+        if not busy:
+            ended = max([float(progress_of(t["name"]).get("at") or 0) for t in own] + [since])
+            quiet = min(quiet, at - ended)
+        if quiet < (WAIT_BUSY if busy else WAIT_ALONE):
+            continue
+        what = f"while {', '.join(busy)} work{'s' if len(busy) == 1 else ''}" if busy \
+            else "and none of its threads works any more"
+        text = (f"'{p.lead}' has waited {int((at - since - d.get('slept', 0)) // 60)} min {what}; its last words: "
+                f"{g.get('detail') or 'none'}")
+        inbox = shutil.which("inbox") or os.path.join(HOME, ".local/bin/inbox")
+        try:
+            r = subprocess.run([inbox, "add", "--wake", "stuck", "lead", text[:400]], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0:
+            lead_told(p, told=at)
+            print(text)
     return 0
 
 
 COMMANDS = {"start": cmd_start, "init": cmd_init, "project": cmd_project, "status": cmd_status, "check": cmd_check,
             "land": cmd_land, "ready": cmd_ready, "gate": cmd_gate, "pre-push": cmd_pre_push,
-            "stopped": cmd_stopped, "step": cmd_step, "total": cmd_total, "now": cmd_now}
+            "stopped": cmd_stopped, "waits": cmd_waits, "step": cmd_step, "total": cmd_total, "now": cmd_now}
 
 
 def main(argv):
