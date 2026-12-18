@@ -8,12 +8,14 @@ It is the installed Firefox, so it is as up to date as the system, in a bubblewr
 that is gone when the window closes, no session bus, no keyring, no real display, no network interface.
 - Network: only through the filter below (a SOCKS proxy on a unix socket). It looks names up at a public resolver,
   never the local one, and refuses everything that is not a public address: this machine, the LAN, the tailnet.
+- Content: nothing is blocked. Sites on Cloudflare's malware and phishing list bring up a notification, and Firefox's
+  own warning page (which you can click past) works from about half a minute after the start. No warning proves nothing.
 - Screen: a nested X server in a window. It has its own clipboard, so nothing gets in or out of yours.
 
 Not covered: the kernel is shared and the filter and the nested X server run as you, sites see your IP address, and
 it is no place to run a downloaded program. Use a virtual machine for that. tests/test_dubious.py proves the rest.
 """
-import ctypes, ipaddress, json, os, re, resource, select, shutil, signal, socket, socketserver
+import ctypes, ipaddress, json, os, queue, re, resource, select, shutil, signal, socket, socketserver
 import struct, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 
 MEMORY = "4G"
@@ -60,8 +62,9 @@ CHROME_CSS = """
 class Filter:
     """What the browser may reach: public addresses that are not ours."""
 
-    def __init__(self):
+    def __init__(self, link=""):
         self.names, self.ours, self.read = {}, [], 0.0
+        self.site, self.warned = urllib.parse.urlsplit(link).hostname, set()
 
     def own(self):
         """our networks (on some LANs the addresses are public ones) and the router's public address"""
@@ -92,21 +95,49 @@ class Filter:
         if "." not in name:
             return []       # a machine in the house or the tailnet: not for a public resolver to see
         if name not in self.names:
-            found = []
-            for kind, code in (("A", 1), ("AAAA", 28)):
-                q = urllib.parse.urlencode({"name": name, "type": kind})
-                for url in (f"https://1.1.1.1/dns-query?{q}", f"https://8.8.8.8/resolve?{q}"):
-                    try:
-                        req = urllib.request.Request(url, headers={"accept": "application/dns-json"})
-                        answer = json.load(urllib.request.urlopen(req, timeout=5))
-                        found += [a["data"] for a in answer.get("Answer", []) if a["type"] == code]
-                        break
-                    except (OSError, ValueError):
-                        continue
+            threading.Thread(target=self.check, args=(name,), daemon=True).start()
+            found = self.first(name, "A") or self.first(name, "AAAA")
             if not found:
                 return []
             self.names[name] = found
         return self.names[name]
+
+    @staticmethod
+    def ask(server, name, kind):
+        """the addresses, or None when the server gave no answer"""
+        try:
+            url = f"https://{server}?" + urllib.parse.urlencode({"name": name, "type": kind})
+            req = urllib.request.Request(url, headers={"accept": "application/dns-json"})
+            answer = json.load(urllib.request.urlopen(req, timeout=5))
+            return [a["data"] for a in answer.get("Answer", []) if a["type"] == {"A": 1, "AAAA": 28}[kind]]
+        except (OSError, ValueError):
+            return None
+
+    def first(self, name, kind):
+        """both resolvers at once, the quicker one counts: now and then a connection to one of them hangs"""
+        answers, servers = queue.Queue(), ("1.1.1.1/dns-query", "8.8.8.8/resolve")
+        for s in servers:
+            threading.Thread(target=lambda s=s: answers.put(self.ask(s, name, kind)), daemon=True).start()
+        for _ in servers:
+            found = answers.get()
+            if found is not None:
+                return found
+        return []
+
+    def check(self, name):
+        """1.1.1.2 answers 0.0.0.0 for malware and phishing sites (and nothing else: adult pages are fine there)"""
+        found = None
+        for _ in range(3):
+            if found is None:
+                found = self.ask("1.1.1.2/dns-query", name, "A")
+        if "0.0.0.0" in (found or []):
+            self.warn("This site is" if name == self.site else "This page leads to a site that is")
+
+    def warn(self, what):
+        if what not in self.warned:     # without the name: the notification history outlives the window
+            self.warned.add(what)
+            subprocess.run(["notify-send", "-u", "critical", "-i", "security-low", "Dubious links: malware warning",
+                            what + " on a list of malware and phishing sites. Don't run anything from it."])
 
     def connect(self, host, port):
         """a connection to exactly the address that was checked, or None (always the same answer, whatever the reason)"""
@@ -235,16 +266,20 @@ def window_manager():
             focus()
 
 
-def inside(link):
+def inside():
     subprocess.Popen([sys.executable, "-I", "/run/dubious", "--wm"])
     profile = HOME + "/profile"
     os.makedirs(profile + "/chrome")
     prefs = dict(PREFS, **{"layout.css.devPixelsPerPx": os.environ["SCALE"]})
+    with open("/run/link") as f:    # as the start page, not as an argument: those end up in logs
+        link = f.read().replace("|", "%7C")     # a | would separate two start pages
+    if link:
+        prefs.update({"browser.startup.page": 1, "browser.startup.homepage": link})
     with open(profile + "/user.js", "w") as f:
         f.writelines(f"user_pref({json.dumps(k)}, {json.dumps(v)});\n" for k, v in prefs.items())
     with open(profile + "/chrome/userChrome.css", "w") as f:
         f.write(CHROME_CSS)
-    os.execvp("firefox", ["firefox", "--no-remote", "--profile", profile, *([link] if link else [])])
+    os.execvp("firefox", ["firefox", "--no-remote", "--profile", profile])
 
 
 # --- outside ----------------------------------------------------------------------------------------------------
@@ -255,13 +290,14 @@ def sandbox(box, command, scale="1"):
             "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache", "--proc", "/proc", "--dev", "/dev",
             "--tmpfs", "/tmp", "--size", str(2 << 30), "--tmpfs", HOME,
             "--ro-bind", os.path.realpath(__file__), "/run/dubious",
-            "--bind", box + "/net", "/run/net", "--bind", box + "/x", "/tmp/.X11-unix/X" + DISPLAY[1:],
+            "--ro-bind", box + "/link", "/run/link", "--bind", box + "/net", "/run/net",
+            "--bind", box + "/x", "/tmp/.X11-unix/X" + DISPLAY[1:],
             "--setenv", "HOME", HOME, "--setenv", "PATH", "/usr/bin", "--setenv", "LANG", "C.UTF-8",
             "--setenv", "DISPLAY", DISPLAY, "--setenv", "GDK_BACKEND", "x11", "--setenv", "MOZ_ENABLE_WAYLAND", "0",
             "--setenv", "SCALE", scale, "--chdir", HOME, *command]
 
 
-def run(command, log=subprocess.DEVNULL, xlog=subprocess.DEVNULL, env=None):
+def run(command, link="", log=subprocess.DEVNULL, xlog=subprocess.DEVNULL, env=None):
     """start the filter, the nested screen and `command` in the sandbox; clean up when one of them ends"""
     for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(s, lambda *_: sys.exit(1))    # through the cleanup below, also at logout
@@ -274,8 +310,10 @@ def run(command, log=subprocess.DEVNULL, xlog=subprocess.DEVNULL, env=None):
     box = tempfile.mkdtemp(prefix="dubious-", dir=os.environ["XDG_RUNTIME_DIR"])
     screen = browser = None
     try:
+        with open(box + "/link", "w") as f:
+            f.write(link)
         net = Server(box + "/net", Socks)
-        net.filter = Filter()
+        net.filter = Filter(link)
         threading.Thread(target=net.serve_forever, daemon=True).start()
         x = socket.socket(socket.AF_UNIX)
         x.bind(box + "/x")
@@ -312,11 +350,11 @@ def main():
     if args[:1] == ["--wm"]:
         return window_manager()
     if args[:1] == ["--inside"]:
-        return inside(args[1])
+        return inside()
     if args[:1] in (["-h"], ["--help"]) or len(args) > 1:
         print(__doc__.strip())
         return 0
-    link = ""
+    link = os.environ.pop("DUBIOUS_LINK", "")
     if args:
         text = args[0]
         if text == "--clip":
@@ -328,11 +366,12 @@ def main():
             print(why, file=sys.stderr)
             return 1
     if "DUBIOUS_SCOPE" not in os.environ:   # a memory limit, and apart from the session like the other big apps
-        os.environ["DUBIOUS_SCOPE"] = "1"
+        # the link goes along in the environment: systemd writes the command line into the journal
+        os.environ.update(DUBIOUS_SCOPE="1", DUBIOUS_LINK=link)
         os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "--slice=app.slice", "--collect", "--quiet",
                                   f"--unit=app-dubious-{os.getpid()}", "-p", f"MemoryMax={MEMORY}", "-p", "TasksMax=2000",
-                                  sys.executable, os.path.realpath(__file__), *([link] if link else [])])
-    return run(["python3", "-I", "/run/dubious", "--inside", link])
+                                  "--description=Dubious links", sys.executable, os.path.realpath(__file__)])
+    return run(["python3", "-I", "/run/dubious", "--inside"], link)
 
 
 if __name__ == "__main__":

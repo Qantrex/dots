@@ -81,6 +81,10 @@ def listener(family, address):
     return [address, s.getsockname()[1]]
 
 
+def windows():
+    return json.loads(subprocess.run(["hyprctl", "clients", "-j"], capture_output=True).stdout)
+
+
 class Sealed(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -112,7 +116,7 @@ class Sealed(unittest.TestCase):
         cls.history = subprocess.run(["cliphist", "list"], capture_output=True).stdout.splitlines()[:1]
         with tempfile.TemporaryDirectory() as d:
             with open(d + "/log", "w+") as log, open(d + "/x", "w+") as xlog:
-                dubious.run(["python3", "-I", "-c", PROBE, want], log, xlog, dict(os.environ, WAYLAND_DEBUG="client"))
+                dubious.run(["python3", "-I", "-c", PROBE, want], "", log, xlog, dict(os.environ, WAYLAND_DEBUG="client"))
                 log.seek(0), xlog.seek(0)
                 text, cls.wayland = log.read(), xlog.read()
         try:
@@ -166,6 +170,38 @@ class Sealed(unittest.TestCase):
         self.assertTrue(f.allowed("1.1.1.1") and f.allowed("2606:4700:4700::1111"))
         f.ours.append(ipaddress.ip_network("1.1.1.1/32"))    # e.g. the router's public address
         self.assertFalse(f.allowed("1.1.1.1"))
+
+    def test_warns_but_blocks_no_content(self):
+        told = []
+        f = dubious.Filter("https://malware.testcategory.com/x")    # Cloudflare's test names, harmless pages
+        f.warn = told.append
+        for n in ("example.com", "nudity.testcategory.com", "malware.testcategory.com", "phishing.testcategory.com"):
+            self.assertTrue(any(f.allowed(a) for a in f.lookup(n)), n)
+        end = time.time() + 10
+        while len(told) < 2 and time.time() < end:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        self.assertEqual(sorted(told), ["This page leads to a site that is", "This site is"])
+
+    def test_the_real_command(self):
+        """the whole way through systemd-run: the window the border rule looks for, and no trace of the link"""
+        name = "canary-" + os.urandom(4).hex() + ".example.com"
+        old = {c["address"] for c in windows()}
+        p = subprocess.Popen([PATH, f"https://{name}/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        new, end = [], time.time() + 10
+        while not new and time.time() < end:
+            time.sleep(0.2)
+            new = [c for c in windows() if c["address"] not in old]
+        time.sleep(3)
+        processes = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+        p.terminate()
+        p.wait(15)
+        self.assertEqual([(c["class"], c["title"]) for c in new], [("org.freedesktop.Xwayland", "Xwayland on :66")])
+        self.assertIn("/run/dubious", processes)
+        self.assertNotIn(name, processes)
+        journal = subprocess.run(["journalctl", "--user", "--since", "-2min", "-o", "cat"], capture_output=True, text=True).stdout
+        self.assertIn("Dubious links", journal)
+        self.assertNotIn(name, journal)
 
     def test_clipboard_is_apart(self):
         self.assertEqual(self.inside["clipboard inside"], [0, 0])

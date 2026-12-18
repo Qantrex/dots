@@ -839,8 +839,13 @@ suspicious links: the installed Firefox in a bubblewrap sandbox with an empty ho
 way to your files, this machine's ports, the LAN or the tailnet. Closing it deletes everything, downloads included.
 `python3 tests/test_dubious.py` proves it from the inside.
 
+No content is blocked. A site on Cloudflare's malware and phishing list brings up a notification; Firefox's own
+warning page follows about half a minute after the start. No warning does not mean a page is clean.
+
 It shares the kernel with the system and sites see your IP address: for running a downloaded program use a virtual
-machine. Names are looked up at 1.1.1.1 (else 8.8.8.8), there is no sound, and JavaScript is slower on purpose.
+machine. The filter and the nested X server run as you. Names are looked up at Cloudflare and Google, the
+router's public address is only known, and so blocked, while tailscale is up, there is no sound, and JavaScript is
+slower on purpose.
 
 ---
 
@@ -886,6 +891,7 @@ hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 | `ssh-unlock` | load the keys from `~/.ssh/config` into the agent (also at login): passphrases from the login keyring, else a window that offers to save them; `--save` / `--forget` manage the saved ones |
 | `rbw-pinentry` | rbw's pinentry: answers the database unlock from the login keyring, everything else goes to the normal pinentry; `--save` / `--forget` |
 | `pwrot gen/copy/set/clear/mark/status` | rotate a website password with rbw without printing it: the new one goes into Bitwarden first (the old one stays in its history), then onto the clipboard marked sensitive so cliphist skips it, cleared after 45 s; `mark` updates a row of the account tracker named in `~/.config/pwrot/tracker` |
+| `dubious [link]` / `--clip` | a throwaway sandboxed Firefox for suspicious links (see [Dubious links](#dubious-links)) |
 | `clip-private` | pauses the clipboard history (SUPER+SHIFT+C) while copying passwords |
 | `hist-scrub` | removes shell history entries that look like passwords or tokens (dry run by default) |
 
