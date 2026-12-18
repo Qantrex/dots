@@ -857,7 +857,35 @@ class HeldTest(WatchBase):
         self.e.run("watch")
         self.assertEqual(len(self.lines()), 1)
         tp = os.path.join(self.e.projects, "s-demo.jsonl")
-        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "needs\tsign the form\tnotified\n")
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "needs\tsign the form\tnotified\towner\n")
+
+    def test_the_sound_goes_by_who_started_the_turn_and_what_is_new(self):
+        """2026-12-18: three sounds in four minutes for one known need, each after a reviewer's message."""
+        os.makedirs(os.path.join(self.e.dir, "state", "agentic", "run"), exist_ok=True)
+        now = time.time() - T0
+        owner = dict(prompt(now - 3000, "look at it"), origin={"kind": "human"}, promptSource="typed")
+        peer = dict(prompt(now - 60, "<cross-session-message> review 8"), isMeta=True, promptSource="system",
+                    origin={"kind": "peer", "name": "demo-review", "from": "uds:/x"})
+        notice = dict(prompt(now - 50, "[Cross-session idle notice]"), isMeta=True, promptSource="system")
+        queued = {"type": "attachment", "timestamp": peer["timestamp"],
+                  "attachment": {"type": "queued_command", "prompt": "and the other one", "origin": {"kind": "human"}}}
+        self.e.run("step", "demo", "1/3", "parked")
+        self.e.env["THREAD_AWAY"] = "the screen is locked"                  # so nothing is held for a talk
+
+        def bell(*entries):
+            tp = self.e.transcript("s-demo", [*entries, answer(now - 10)])
+            out = self.e.run("signal", "demo", "--transcript", tp).rstrip("\n").split("\t")
+            return out[0], (out + [""])[3]
+        self.e.env["AGENTIC_THREAD"] = "demo"                              # the thread's own call tells
+        self.e.run("needs", "demo", "sign the form")
+        self.assertEqual(bell(owner, answer(now - 2990), peer), ("needs", "quiet"))
+        self.assertEqual(bell(owner, answer(now - 2990), notice), ("needs", "quiet"))
+        self.assertEqual(bell(owner), ("needs", "owner"))                   # the owner wrote, it waits again
+        self.assertEqual(bell(peer, queued), ("needs", "owner"))            # they typed while it ran
+        told = [os.path.join(r, f) for r, _, fs in os.walk(self.e.dir) for f in fs if f.endswith(".needs-told")]
+        with open(told[0], "w") as f:
+            f.write("an older need")
+        self.assertEqual(bell(owner, answer(now - 2990), peer), ("needs", ""))      # changed: it sounds
 
     def test_its_window_in_front_keeps_the_lines_held(self):
         foot = os.path.join(self.e.dir, "foot")
@@ -2038,7 +2066,7 @@ class AskTest(unittest.TestCase):
                                         f"'demo': 2 questions (Start, Budget), round {rnd['round']}"]])
         self.assertIn("notified", rnd)
         tp = self.e.transcript("s-demo", [prompt(0), answer(5)])
-        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "questions\t2 questions\tnotified\n")
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "questions\t2 questions\tnotified\tquiet\n")
 
     def test_a_second_ask_waits_for_answers_unless_the_thread_got_a_prompt_since(self):
         self.inbox()
@@ -2158,7 +2186,7 @@ class TwoMachineAskTest(TwoMachineBase):
         self.assertEqual(rnd["forwarded"], "lap")
         self.assertEqual(self.questions_lines("pc"), [])
         self.assertEqual(self.questions_lines("lap"), [f"'pc:demo': 2 questions (Start, Budget), round {rnd['round']}"])
-        self.assertEqual(self.run_on("pc", "signal", "demo"), "questions\t2 questions\tnotified\n")   # no second line
+        self.assertEqual(self.run_on("pc", "signal", "demo"), "questions\t2 questions\tnotified\tquiet\n")   # no second line
         got = json.loads(self.run_on("lap", "questions", "pc:demo", "--json"))
         self.assertEqual((got["thread"], got["round"], got["questions"]), ("pc:demo", rnd["round"], rnd["questions"]))
         ans = {"round": rnd["round"], "answers": {"Which start?": "A", "How much?": "free text; $(touch x) `y`"}}
@@ -2444,8 +2472,8 @@ class NeedsTest(unittest.TestCase):
         self.assertLessEqual(len(line), 240)
         self.assertTrue(line.endswith("(…, thread show demo)"), line)
         tp = self.e.transcript("s-demo", [prompt(0), answer(5)])
-        label, detail, sent = self.e.run("signal", "demo", "--transcript", tp).rstrip("\n").split("\t")
-        self.assertEqual(label, "needs")
+        label, detail, sent, bell = self.e.run("signal", "demo", "--transcript", tp).rstrip("\n").split("\t")
+        self.assertEqual((label, bell), ("needs", "quiet"))
         self.assertTrue(detail.endswith("(…, thread show demo)") and len(detail) <= 200, detail)
         r = subprocess.run([sys.executable, THREAD, "needs", "x" * 1001], capture_output=True, text=True,
                            env=dict(self.e.env, AGENTIC_THREAD="demo"))
@@ -2470,13 +2498,13 @@ class NeedsTest(unittest.TestCase):
         self.assertEqual(len(self.sent()), 1)
         tp = self.e.transcript("s-demo", [prompt(0), answer(5)])
         self.assertEqual(self.e.run("signal", "demo", "--transcript", tp),
-                         "needs\tSSH to the laptop dropped at 20:18\tnotified\n")      # the hook queues, no wake
+                         "needs\tSSH to the laptop dropped at 20:18\tnotified\tquiet\n")      # only queued
         self.needs("laptop is off, power it on")                                        # a new text: told
         self.assertEqual(self.sent()[-1][-1], "'demo': needs: laptop is off, power it on")
         self.needs("--clear")
         self.needs("laptop is off, power it on")                                        # broke again after clear
         self.assertEqual(len(self.sent()), 3)
-        self.assertEqual(self.e.run("signal", "demo"), "needs\tlaptop is off, power it on\tnotified\n")
+        self.assertEqual(self.e.run("signal", "demo"), "needs\tlaptop is off, power it on\tnotified\tquiet\n")
 
     def turn(self, ago):
         """A transcript whose last prompt came `ago` seconds from now (negative: in the future)."""
@@ -2507,7 +2535,7 @@ class NeedsTest(unittest.TestCase):
         self.needs("play the new build")
         self.e.run("step", "demo", "6/6", "done")
         self.assertIn("needs: play the new build", self.fm())
-        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "needs\tplay the new build\tnotified\n")
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "needs\tplay the new build\tnotified\tquiet\n")
         self.assertIn("needs: play the new build", self.fm())
 
     def test_clear_empties_it_at_any_step(self):
@@ -2530,7 +2558,7 @@ class NeedsTest(unittest.TestCase):
         open(fm_path, "w").write(text)
         self.needs("the capture stopped")
         self.assertEqual(self.sent(), [["desk", "notify", "demo: needs you"]])
-        self.assertEqual(self.e.run("signal", "demo").split("\t")[2], "silent\n")
+        self.assertEqual(self.e.run("signal", "demo").split("\t")[2:], ["silent", "quiet\n"])
 
 
 class ProfileTest(unittest.TestCase):

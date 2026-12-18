@@ -194,7 +194,10 @@
                                              by a message from another session, messaged main-chat;
                                              "peer" for a paused or idle stop of a turn another thread's
                                              SendMessage started and that messaged that thread back (no
-                                             `thread needs`): the hook writes no inbox line;
+                                             `thread needs`): the hook writes no inbox line; a
+                                             fourth field says when a needs or questions stop makes no
+                                             sound and no card ("quiet": told before, unchanged) or is
+                                             the owner's own turn waiting for them ("owner");
                                              "notified" for a question round `thread ask` already announced;
                                              "owner" while the owner talks to the thread in its window, typed
                                              there in the last 15 min and not away: the hook holds the line)
@@ -4008,10 +4011,11 @@ OWNER_TALK = 15 * 60     # the owner typed in the thread's window this long ago 
 HELD = os.path.join(os.path.dirname(PROGRESS), "held")     # threads whose lines were held while the owner talked
 
 
-def owner_prompt_at(name, tpath):
+def owner_prompt_at(name, tpath, queued=False):
     """Unix time of the newest prompt the owner typed into the thread's window, else 0. Not the owner's: a peer
     message, code's lines (CODE_LINES, a relay's wording) and anything `thread send`, `thread start` or
-    `thread resume` typed (note_typed, the durations log) shortly before."""
+    `thread resume` typed (note_typed, the durations log) shortly before. queued: also what they typed while a turn
+    ran."""
     try:
         with open(tpath, encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()[-400:]
@@ -4023,6 +4027,10 @@ def owner_prompt_at(name, tpath):
             e = json.loads(line)
         except ValueError:
             continue
+        a = e.get("attachment") or {}
+        if queued and a.get("type") == "queued_command":
+            e = {"type": "user", "timestamp": e.get("timestamp", ""), "origin": a.get("origin"),
+                 "message": {"content": a.get("prompt")}}
         if e.get("type") != "user" or "toolUseResult" in e or e.get("isMeta") or peer_message(e):
             continue
         c = (e.get("message") or {}).get("content")
@@ -4056,6 +4064,31 @@ def owner_prompt_at(name, tpath):
         if not any(t - 120 <= x <= t + 10 for x in typed):
             return t
     return 0
+
+
+def owner_in_turn(name, tpath):
+    """The owner wrote to the thread in its last turn: they began it or typed while it ran. A message from a thread,
+    a notice and a finished background job begin a turn of their own."""
+    start = 0
+    try:
+        with open(tpath, encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()[-400:]
+    except (OSError, TypeError):
+        return False
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") != "user" or "toolUseResult" in e or e.get("isCompactSummary") \
+                or e.get("isMeta") and not e.get("origin") and not e.get("promptSource"):
+            continue
+        c = (e.get("message") or {}).get("content")
+        if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+            continue
+        start = iso_ts(e.get("timestamp", "")) or start
+    at = owner_prompt_at(name, tpath, queued=True)
+    return bool(at) and at >= start
 
 
 def owner_talking(name, tpath, now=None):
@@ -4296,7 +4329,13 @@ def cmd_signal(args):
         clear_needs(name)
         fm.pop("needs", None)
         label, detail = stop_label(name, rest)
-    elif label == "needs" and sent != "silent" and detail == told(name):
+    # What the sound and the desktop card go by (2026-12-18: three sounds in four minutes for one need the owner
+    # knew, each after a message from another thread): "owner" when they wrote to it in this turn and it now waits
+    # for them, "quiet" when they were told of it before and it hasn't changed, else nothing: it is new.
+    by = owner_in_turn(name, tpath) if tpath and label in ("needs", "questions") else False
+    known = label == "needs" and detail == told(name) or label == "questions" and bool(r and r.get("notified"))
+    bell = "owner" if by else "quiet" if known else ""
+    if label == "needs" and sent != "silent" and detail == told(name):
         # Told before and unchanged (2026-11-29: 103 of 173 needs stops since 11-22 repeated the same text):
         # the stop only queues a line that says the needs text is old.
         sent = "notified"           # `thread needs` already woke the main chat: the stop only queues its line
@@ -4312,7 +4351,7 @@ def cmd_signal(args):
     if tpath:
         log_event(name, "stop", fm, label=label, detail=detail)
     # The hook makes an inbox line of it: a long needs line goes there shortened, whole in the state file.
-    print(f"{label}\t{short_needs(name, detail) if label == 'needs' else detail}\t{sent}", flush=True)
+    print(f"{label}\t{short_needs(name, detail) if label == 'needs' else detail}\t{sent}" + ("\t" + bell if bell else ""), flush=True)
     # A done stop leaves its result card in the vault. The hook reads the line above; nothing else is printed.
     if tpath and label == "done" and not silent(fm):
         try:

@@ -66,7 +66,18 @@ class InboxTest(unittest.TestCase):
         self.run_inbox("add", "questions", "thread", "'other': 2 questions (A, B), round r1")
         self.run_inbox("add", "info", "thread", "'demo': done")
         with open(rung) as f:
-            self.assertEqual(f.read().splitlines(), ["ring thread-demo", "ring thread-other"])
+            self.assertEqual(f.read().splitlines(), ["ring thread-demo", "clear thread-other", "ring thread-other"])
+
+    def test_a_quiet_needs_line_is_queued_without_a_sound(self):
+        rung = os.path.join(self.dir, "rung")
+        bell = os.path.join(self.dir, ".local", "bin", "attention")
+        with open(bell, "w") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> {rung}\n')
+        os.chmod(bell, 0o755)
+        self.run_inbox("add", "--quiet", "needs", "thread", "'demo': stopped; still open for you")
+        self.assertFalse(os.path.exists(rung))
+        with open(os.path.join(self.dir, "state", "agentic", "inbox.jsonl")) as f:
+            self.assertIn("still open for you", f.read())
 
     def run_inbox(self, *args):
         r = subprocess.run([sys.executable, INBOX, *args], capture_output=True, text=True, env=self.env)

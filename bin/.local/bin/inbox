@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """The event inbox of the main Claude chat: what happened on this machine since you last talked to it.
 
-  inbox add [--wake] [--untrusted] [--long] [--key=<id>] <level> <source> <text...>
+  inbox add [--wake] [--untrusted] [--long] [--quiet] [--key=<id>] <level> <source> <text...>
                          queue an event; --wake also tells the main chat right away (when it's idle). Text
                          is kept up to 400 characters, with --long (`peer send`) up to 4000; anything cut
-                         is said on stderr. --key: an event with that key already queued is not added again
+                         is said on stderr. --quiet: no sound for a needs line the owner knows already. --key: an event with that key already queued is not added again
   inbox collect          look for new things by itself (downloads, screenshots, failed units, low disk,
                          threads left open) and queue them; no watcher, it runs when asked
   inbox new [--context]  print events not shown yet and mark them shown (--context: for a Claude hook)
@@ -96,7 +96,7 @@ SHORT, LONG = 400, 4000      # characters kept: inbox lines are short; a peer me
 WAKE_TEXT = 400               # a longer event wakes with its start only; the prompt hook adds all of it
 
 
-def add(level, source, text, untrusted=False, key=None, want_wake=False, limit=SHORT):
+def add(level, source, text, untrusted=False, key=None, want_wake=False, limit=SHORT, quiet=False):
     if len(text) > limit:
         print(f"inbox: text cut to {limit} of {len(text)} characters", file=sys.stderr)
     with locked():
@@ -111,16 +111,18 @@ def add(level, source, text, untrusted=False, key=None, want_wake=False, limit=S
             e["key"] = key
         items.append(e)
         save(items)
-    if level in ("needs", "questions"):
+    if level in ("needs", "questions") and not quiet:
+        if level == "questions":
+            ring("thread-" + wake_key(e), "clear")      # a new round always sounds, whatever rang before it
         ring("thread-" + wake_key(e))
     return e
 
 
-def ring(key):
+def ring(key, what="ring"):
     """The short sound when Claude needs the owner (~/.local/bin/attention: the bar toggles it, quiet at night,
     once per wait of a thread)."""
     try:
-        subprocess.run([os.path.expanduser("~/.local/bin/attention"), "ring", key], capture_output=True, timeout=5)
+        subprocess.run([os.path.expanduser("~/.local/bin/attention"), what, key], capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -403,7 +405,7 @@ def main():
             sys.exit("inbox add [--wake] [--untrusted] <level> <source> <text...>")
         key = next((x[6:] for x in flags if x.startswith("--key=") and len(x) > 6), None)
         e = add(rest[0], rest[1], " ".join(rest[2:]), untrusted="--untrusted" in flags, want_wake="--wake" in flags,
-                limit=LONG if "--long" in flags else SHORT, key=key)
+                limit=LONG if "--long" in flags else SHORT, key=key, quiet="--quiet" in flags)
         if e and "--wake" in flags and not wake(e):
             print("queued; the main chat is busy or not running and gets it with the next prompt")
     elif cmd == "flush":
