@@ -12,7 +12,8 @@
 #
 # What root takes from the file: that it exists, belongs to me and is younger than 3 days. Never its content;
 # user and command are fixed here. The command starts Hyprland locked (--locked-cmd): it stays locked when the
-# locker dies, and when Hyprland crashes and its watchdog restarts it. So arming replaces the password at the
+# locker is missing or dies. After a Hyprland crash its watchdog restarts it with --locked too (seen in its
+# arguments; the lock state after such a restart is not measured). So arming replaces the password at the
 # login screen by the same password at the lock screen. What it does add: the session runs behind that lock.
 
 set -euo pipefail
