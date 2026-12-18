@@ -42,7 +42,8 @@ class Night(unittest.TestCase):
             os.path.join(self.bin, "loginctl"): log + "exit 0",
             os.path.join(self.bin, "hyprctl"): log + "exit 0",
             os.path.join(local, "claude"): log + f"cat {self.agents}",
-            os.path.join(local, "thread"): f"cat {self.budget} 2>/dev/null || echo '{{}}'",
+            os.path.join(local, "thread"): f'f={self.budget}; [ "$1" = outages ] && f={self.dir}/outages.json; '
+                                           "cat $f 2>/dev/null || echo '{}'",
             os.path.join(local, "agentic-lock"): log + "exit 0",
             os.path.join(local, "inbox"): log + "exit 0",
         }
@@ -443,6 +444,48 @@ class Night(unittest.TestCase):
         log = open(os.path.join(self.dir, "state", "log")).read()
         self.assertIn("check: waits: working: demo-core", log)
         self.assertEqual(log.count("check: waits: working: demo-core"), 1)   # logged once, not every 5 min
+
+    def outage(self, at, **d):
+        with open(os.path.join(self.dir, "outages.json"), "w") as f:
+            json.dump(dict({"at": T0 + at, "outage": None, "cut": {}}, **d), f)
+
+    def test_an_outage_or_a_session_it_cut_off_is_not_idle(self):
+        # 2026-12-18: three threads cut off by 9 minutes without internet counted as idle, and the PC suspended
+        self.night()
+        self.sessions(busy=())
+        self.outage(600, outage=T0 + 500, cut={"demo-a": T0 + 550})
+        self.night("check", at=600)
+        for at in (900, 1800, 2700):
+            self.outage(at, cut={"demo-a": T0 + 550})
+            self.night("check", at=at)
+        self.assertNotIn("systemctl suspend", self.called())
+        self.assertIsNone(self.state()["idle_since"])
+        log = open(os.path.join(self.dir, "state", "log")).read()
+        self.assertIn("check: waits: no internet since 22:38 (until it goes on, at most until 01:40)", log)
+        self.assertIn("check: waits: cut off by a lost connection: demo-a", log)
+        self.outage(3000)                                          # continued: the 20 minutes begin now
+        self.night("check", at=3000)
+        self.outage(3000 + 20 * 60)
+        self.night("check", at=3000 + 20 * 60)
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+
+    def test_an_outage_keeps_it_up_for_three_hours_at_most(self):
+        self.night()
+        self.sessions(busy=())
+        for at in (600, 600 + 3 * 3600 - 60, 600 + 3 * 3600, 600 + 3 * 3600 + 20 * 60):
+            self.assertNotIn("systemctl suspend", self.called())
+            self.outage(at, outage=T0)
+            self.night("check", at=at)
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+        self.assertEqual(open(os.path.join(self.dir, "state", "log")).read().count("no longer waiting for it"), 1)
+
+    def test_an_old_outage_record_doesnt_count(self):
+        self.night()
+        self.sessions(busy=())
+        self.outage(600, outage=T0)                                # the watch is off since then
+        self.night("check", at=1800)
+        self.night("check", at=1800 + 20 * 60)
+        self.assertEqual(self.called()[-1], "systemctl suspend")
 
     def test_armed_off_disarms_and_on_refuses_twice(self):
         self.night("on", "--from", "23:00")

@@ -342,7 +342,15 @@ class WatchBase(unittest.TestCase):
                                             'exit 0',
             os.path.join(local, "claude"): f"cat {self.agents}",
             os.path.join(local, "inbox"): f'echo "$*" >> {self.added}',
+            os.path.join(local, "desk"): f'echo "$*" >> {self.added}.desk',
+            # the API answers, the router and 1.1.1.1 do (files api-down, router-down, inet-down), no journal
+            os.path.join(self.bin, "curl"): f'[ -f {self.e.dir}/api-down ] && {{ printf 000; exit 7; }}; printf 200',
+            os.path.join(self.bin, "ping"): f'case "$*" in *1.1.1.1) [ ! -f {self.e.dir}/inet-down ];; '
+                                            f'*) [ ! -f {self.e.dir}/router-down ];; esac',
+            os.path.join(self.bin, "ip"): 'echo "default via 192.0.2.1 dev demo0"',
+            os.path.join(self.bin, "journalctl"): f'cat {self.e.dir}/journal 2>/dev/null',
         }
+        self.e.env["THREAD_CUT_TIMES"] = "0,0,0,0"
         for path, body in stubs.items():
             with open(path, "w") as f:
                 f.write("#!/bin/sh\n" + body + "\n")
@@ -377,6 +385,282 @@ class WatchBase(unittest.TestCase):
                 return sorted(l.split("'")[1] for l in fh)
         except OSError:
             return []
+
+
+class CutTest(WatchBase):
+    """An internet outage (2026-12-18): turns that ended on a lost connection go on by themselves."""
+    LOST = "API Error: Connection dropped (ECONNRESET). A VPN, firewall, or security software can cause this."
+    FOOT = ("─" * 40, "❯ ", "─" * 40, "  Opus 5.5 · context 7%")
+
+    def setUp(self):
+        super().setUp()
+        self.keys = os.path.join(self.e.dir, "keys")
+        tmux = os.path.join(self.bin, "tmux")
+        body = open(tmux).read().replace("#!/bin/sh\n", f'#!/bin/sh\n[ "$1" = send-keys ] && echo "$3 $*" >> {self.keys}\n'
+                                       f'[ "$3" = -e ] && {{ cat "{self.e.dir}/screen-${{5#%}}"; exit; }}\n', 1)
+        with open(tmux, "w") as f:
+            f.write(body)
+        self.statedir = os.path.join(self.e.dir, "state", "agentic")
+        os.makedirs(os.path.join(self.statedir, "progress"), exist_ok=True)
+
+    def err(self, ago, text=LOST, error="server_error"):
+        at = datetime.fromtimestamp(time.time() - ago).astimezone().isoformat()
+        return {"type": "assistant", "uuid": f"e{ago}", "timestamp": at, "isApiErrorMessage": True, "error": error,
+                "message": {"content": [{"type": "text", "text": text}]}}
+
+    def cut(self, names, ago=300, **kw):
+        """Threads (and "main", which has no state file) whose turn ended on an error `ago` seconds ago."""
+        self.threads([(n, "1/3 x", "idle") for n in names if n != "main"])
+        if "main" in names:
+            with open(self.wins, "a") as f:
+                f.write("main\t1\t990\t%9\t0\n")
+            ag = json.load(open(self.agents))
+            with open(self.agents, "w") as f:
+                json.dump(ag + [{"sessionId": "s-main", "pid": 990, "status": "idle", "name": "main-chat"}], f)
+        panes = [n for n in names if n != "main"]
+        for n in names:
+            self.screen(9 if n == "main" else panes.index(n), "  ⎿  API Error", *self.FOOT)
+            self.e.transcript("s-" + n, [dict(prompt(0), uuid="p0"), self.err(ago, **kw)])
+            if n != "main":
+                with open(os.path.join(self.statedir, "progress", n + ".json"), "w") as f:
+                    json.dump({"name": n, "state": "working", "at": int(time.time()) - ago}, f)
+
+    def screen(self, i, *lines):
+        with open(os.path.join(self.e.dir, f"screen-{i}"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+    def read(self, path):
+        try:
+            return open(path).read().splitlines()
+        except OSError:
+            return []
+
+    def sent(self):
+        """Panes that got a message, in order."""
+        return [l.split()[0] for l in self.read(self.keys) if l.endswith(" Enter")]
+
+    def lines(self):
+        return self.read(self.added)
+
+    def desk(self):
+        return self.read(self.added + ".desk")
+
+    def flag(self, name, on=True):
+        p = os.path.join(self.e.dir, name)
+        open(p, "w").close() if on else os.remove(p)
+
+    def record(self, name="a", **change):
+        p = os.path.join(self.statedir, "cut.json")
+        d = json.load(open(p))
+        d["sessions"][name].update(change)
+        with open(p, "w") as f:
+            json.dump(d, f)
+
+    def log(self):
+        return self.read(os.path.join(self.statedir, "outages.log"))
+
+    def net(self):
+        return json.loads(self.e.run("outages", "--json"))
+
+    def test_the_main_chat_and_threads_go_on_by_themselves(self):
+        self.cut(["b", "a", "main"])
+        self.e.run("watch")
+        self.assertEqual(self.sent(), ["%9", "%0", "%1"])                   # the main chat first
+        typed = [l for l in self.read(self.keys) if " -l " in l]
+        self.assertIn("Automatic message (thread watch): the connection to the API was lost at ", typed[0])
+        self.assertIn("check that your last step is complete", typed[1])
+        self.assertEqual((self.lines(), self.desk()), ([], []))             # nobody is told
+        p = json.load(open(os.path.join(self.statedir, "progress", "a.json")))
+        self.assertEqual((p["state"], p["signal"]), ("stuck", "connection"))
+        self.assertIn("continued after a lost connection: main, ", self.log()[-1])
+        self.e.run("watch")
+        self.assertEqual(len(self.sent()), 3)                               # the next try waits
+
+    def test_only_lost_connections_and_server_faults_count(self):
+        sys.path.insert(0, os.path.dirname(THREAD))
+        for text, error, lost in (
+                (self.LOST, "server_error", True),
+                ("API Error: Connection lost mid-response. The response above may be incomplete.", "server_error", True),
+                ("API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)", "unknown", True),
+                ("API Error: Request timed out. Check your internet connection and proxy settings", "unknown", True),
+                ("API Error: 500 Internal server error. This is a server-side issue", "server_error", True),
+                ("API Error: Repeated 529 Overloaded errors. The API is at capacity", "server_error", True),
+                ("API Error: Opus's safeguards flagged this message.", "invalid_request", False),
+                ("API Error: Opus's safeguards flagged this message.", "server_error", False),
+                ("Login reached its time limit · Please run /login", "authentication_failed", False),
+                ("Unable to connect to API: SSL certificate verification failed", "unknown", False),
+                ("You've hit your session limit · resets 4pm", "rate_limit", False),
+                ("Credit balance is too low", "billing_error", False),
+                ("API Error: something new", "server_error", False)):
+            with self.subTest(text=text):
+                self.cut(["a"], text=text, error=error)
+                if os.path.exists(self.keys):
+                    os.remove(self.keys)
+                if os.path.exists(os.path.join(self.statedir, "cut.json")):
+                    os.remove(os.path.join(self.statedir, "cut.json"))
+                self.e.run("watch")
+                self.assertEqual(bool(self.sent()), lost)
+
+    def test_nothing_is_sent_while_the_api_is_away(self):
+        self.cut(["a"])
+        self.flag("api-down"), self.flag("inet-down")
+        self.e.run("watch")
+        self.assertEqual((self.sent(), self.lines()), ([], []))
+        n = self.net()
+        self.assertTrue(n["outage"])
+        self.assertEqual(list(n["cut"]), ["a"])
+        p = os.path.join(self.statedir, "cut.json")                         # it began 9 min ago
+        d = json.load(open(p))
+        d["outage"]["start"] -= 540
+        with open(p, "w") as f:
+            json.dump(d, f)
+        self.flag("api-down", False)
+        self.e.run("watch")
+        self.assertEqual(self.sent(), ["%0"])
+        self.assertRegex(self.log()[0], r"\(9 min \d+ s\) no internet; router answers: yes; internet by IP: no$")
+        self.assertIsNone(self.net()["outage"])
+        self.assertIn("continued after a lost connection: a", self.e.run("outages"))
+
+    def test_it_waits_until_the_api_answers_steadily(self):
+        self.cut(["a"])
+        curl = os.path.join(self.bin, "curl")                               # answers, misses once, answers
+        with open(curl, "w") as f:
+            f.write(f'#!/bin/sh\necho x >> {self.e.dir}/n; [ "$(wc -l < {self.e.dir}/n)" = 2 ] && exit 7; printf 200\n')
+        self.e.env["THREAD_CUT_TIMES"] = "0.6,0.2,0,9"
+        self.e.run("watch")
+        self.assertEqual(self.sent(), ["%0"])
+        self.assertGreaterEqual(len(self.read(os.path.join(self.e.dir, "n"))), 5)   # the minute began again
+        self.assertEqual(len([l for l in self.log() if " to " in l]), 0)    # a blip is no outage
+
+    def test_who_is_left_alone(self):
+        names = ["esc", "dialog", "draft", "asked", "paused", "capped", "bare", "gone"]
+        self.cut(names)
+        with open(os.path.join(self.e.projects, "s-esc.jsonl"), "a") as f:
+            f.write(json.dumps(dict(prompt(99, "[Request interrupted by user]"), uuid="u9")) + "\n")
+        self.screen(1, "  Do you want to proceed?", "  ❯ 1. Yes", "    2. No", "  Esc to cancel")
+        self.screen(2, "  ⎿  API Error", "─" * 40, "❯ a half typed line", "─" * 40, "  Opus 5.5")
+        with open(os.path.join(self.e.threads, "asked.questions.json"), "w") as f:
+            json.dump({"thread": "asked", "round": "r1", "asked": datetime.now().isoformat(timespec="seconds"),
+                       "questions": ROUND["questions"]}, f)
+        self.e.state("bare", "s-bare", origin="bare")
+        ag = [a for a in json.load(open(self.agents)) if a["sessionId"] != "s-gone"]
+        with open(self.agents, "w") as f:
+            json.dump(ag, f)
+        now = int(time.time())
+        with open(os.path.join(self.statedir, "usage.log"), "w") as f:
+            f.write(f"{now} 10 {now + 9000} 13 {now + 400000}\n")
+        self.e.run("budget", "stop", "10", "--only", "capped")
+        told = os.path.join(self.statedir, "budget-told.json")
+        d = json.load(open(told))
+        next(iter(d["caps"].values()))["paused"] = {"paused": now + 9000}
+        with open(told, "w") as f:
+            json.dump(d, f)
+        self.e.run("watch")
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.net()["cut"], {})                             # night needn't wait for them
+        self.assertEqual([l for l in self.lines() if "stuck" in l], [])
+        self.record("draft", blocked_at=time.time() - 1000)
+        self.e.run("watch")
+        self.e.run("watch")
+        self.assertEqual(len([l for l in self.lines() if "'draft' stuck" in l and "typed text" in l]), 1)
+        self.screen(2, "  ⎿  API Error", *self.FOOT)                        # the draft is gone
+        self.e.run("watch")
+        self.assertEqual(self.sent(), ["%2"])
+
+    def test_tries_grow_apart_and_the_main_chat_hears_it_once_at_the_end(self):
+        self.cut(["a"], ago=1200)
+        for n in range(1, 6):
+            self.e.run("watch")
+            self.assertEqual(len(self.sent()), n)
+            d = json.load(open(os.path.join(self.statedir, "cut.json")))["sessions"]["a"]
+            self.assertEqual(round(d["next"] - d["sent"]), (120, 300, 900, 1800, 3600)[n - 1])
+            self.assertEqual(self.lines(), [])
+            self.e.transcript("s-a", [dict(prompt(0), uuid="p0"), self.err(1000 - n)])      # it dies again
+            self.record(next=0 if n < 5 else time.time() + 3600, sent=time.time() - 100)
+        self.e.run("watch")
+        self.e.run("watch")
+        self.assertEqual(len(self.sent()), 5)
+        self.assertEqual(len(self.lines()), 1)
+        self.assertIn("add --wake stuck thread 'a' stuck: its turn stopped on a lost connection at", self.lines()[0])
+        self.assertIn("5 tries to continue it failed", self.lines()[0])
+        self.record(next=0)                                                 # one try an hour goes on
+        self.e.run("watch")
+        self.assertEqual((len(self.sent()), len(self.lines())), (6, 1))
+        self.record(next=0, first=time.time() - 13 * 3600)                  # not forever
+        self.e.run("watch")
+        self.assertEqual(len(self.sent()), 6)
+
+    def test_after_it_worked_for_a_while_the_count_starts_again(self):
+        self.cut(["a"])
+        self.e.run("watch")
+        self.e.transcript("s-a", [dict(prompt(0), uuid="p0"), dict(answer(60), uuid="a1")])
+        self.e.run("watch")
+        self.assertEqual(self.net()["cut"], {})
+        self.record(ok=time.time() - 1000)
+        self.e.run("watch")
+        self.assertEqual(json.load(open(os.path.join(self.statedir, "cut.json")))["sessions"], {})
+
+    def test_the_main_chat_and_silent_threads_fail_to_the_owner(self):
+        os.makedirs(os.path.join(self.e.dir, "data", "agentic", "profiles"))
+        self.cut(["main", "quiet"])
+        path = os.path.join(self.e.threads, "quiet.md")
+        text = open(path).read().replace("status: running\n", "status: running\nreport: none\n", 1)
+        with open(path, "w") as f:
+            f.write(text)
+        self.e.run("watch")
+        self.assertEqual(len(self.sent()), 2)
+        for n in ("main", "quiet"):
+            self.record(n, tries=5, sent=time.time() - 100, next=time.time() + 999)
+        self.e.run("watch")
+        self.assertEqual(self.lines(), [])
+        self.assertEqual(len(self.desk()), 2)
+        self.assertIn("notify The main chat stopped on a lost connection", self.desk()[0])
+
+    def test_an_error_from_long_ago_is_only_told(self):
+        self.cut(["a"], ago=3 * 3600)
+        self.e.run("watch")
+        self.e.run("watch")
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(len(self.lines()), 1)
+        self.assertIn("'a' stuck: its turn stopped on an API error at", self.lines()[0])
+
+    def test_networkmanager_gives_the_exact_times_also_between_two_runs(self):
+        t = time.time() - 3600
+        nm = "demo NetworkManager[1]: <info>  [1.2] "
+        with open(os.path.join(self.e.dir, "journal"), "w") as f:
+            f.write("".join(f"{t + s:.6f} {nm}{text}\n" for s, text in (
+                (0, "manager: NetworkManager state is now CONNECTED_SITE"),
+                (514, "manager: NetworkManager state is now CONNECTED_GLOBAL"),
+                (1000, "manager: sleep: sleep requested (sleeping: no  enabled: yes)"),     # a suspend is no outage
+                (1000.1, "manager: NetworkManager state is now DISABLED (ASLEEP)"),
+                (1700, "manager: sleep: wake requested (sleeping: yes  enabled: yes)"),     # nor what follows it
+                (1700.1, "manager: NetworkManager state is now CONNECTED_GLOBAL"),
+                (1700.2, "manager: NetworkManager state is now CONNECTED_LOCAL"),
+                (1703, "manager: NetworkManager state is now CONNECTING"),
+                (1735, "manager: NetworkManager state is now CONNECTED_LOCAL"),
+                (1742, "manager: NetworkManager state is now CONNECTED_GLOBAL"),
+                (2000, "manager: NetworkManager state is now CONNECTED_SITE"),
+                (2002, "manager: NetworkManager state is now CONNECTED_GLOBAL"),
+                (2100, "caught SIGTERM, shutting down normally."),                          # a reboot
+                (2100.1, "manager: NetworkManager state is now CONNECTED_SITE"),
+                (2300, "NetworkManager (version 1.0) is starting... (boot:demo)"),
+                (2303, "manager: NetworkManager state is now CONNECTING"),
+                (2337, "manager: NetworkManager state is now CONNECTED_SITE"),
+                (2338, "manager: NetworkManager state is now CONNECTED_GLOBAL"))))
+        self.threads([])
+        self.e.run("watch")
+        self.e.run("watch")
+        log = self.log()
+        self.assertEqual(len(log), 2, log)
+        self.assertIn("(8 min 34 s) no internet; router answers: not checked; internet by IP: not checked; "
+                      "NetworkManager: CONNECTED_SITE (this PC's link was up)", log[0])
+        self.assertIn("(0 min 2 s)", log[1])
+
+    def test_a_session_that_still_retries_is_not_quiet(self):
+        self.threads([("a", "1/3 x", "busy")])
+        self.screen(0, "✻ Working… (12m 3s)", "  ⎿  API error · Retrying in 30s · attempt 7/15", "─" * 40, "❯ ", "─" * 40,
+                    "  esc to interrupt")
+        self.assertEqual(self.stalled_after_ten_minutes(), [])
 
 
 class CardTest(WatchBase):
@@ -1036,21 +1320,23 @@ class StuckTest(WatchBase):
         with open(path, "w") as f:
             f.write(text)
 
+    SAFE = "API Error: Opus's safeguards flagged this message for a demo topic."
+
     def test_an_api_error_at_the_prompt_is_stuck_with_one_line(self):
         self.threads([("lost", "1/6 next", "idle"), ("limit", "2/6 next", "idle"), ("esc", "2/6 next", "idle")])
         for n in ("lost", "limit", "esc"):
             self.set_progress(n, "working")
-        self.e.transcript("s-lost", [dict(prompt(0), uuid="p0"), self.api_error(60)])
+        self.e.transcript("s-lost", [dict(prompt(0), uuid="p0"), self.api_error(60, self.SAFE)])
         self.e.transcript("s-limit", [dict(prompt(0), uuid="p0"),
                                       self.api_error(60, "You've hit your limit · resets 4pm", "rate_limit")])
         self.e.transcript("s-esc", [dict(prompt(0), uuid="p0"), dict(answer(60), uuid="a1")])
-        self.screen(0, "  ⎿  API Error: Connection lost mid-response.", *self.FOOT)
+        self.screen(0, "  ⎿  API Error: demo", *self.FOOT)
         self.screen(1, "  ⎿  You've hit your limit · resets 4pm", *self.FOOT)
         self.screen(2, "  ⎿  Interrupted · What should Claude do instead?", *self.FOOT)
         self.e.run("watch")
         p = self.progress("lost")
         self.assertEqual((p["state"], p["signal"]), ("stuck", "api error"))
-        self.assertIn("Connection lost mid-response", p["detail"])
+        self.assertIn("safeguards flagged", p["detail"])
         self.assertEqual(len(self.lines()), 1)
         self.assertIn("add --wake stuck thread 'lost' stuck: its turn stopped on an API error at ", self.lines()[0])
         self.assertIn("thread send lost", self.lines()[0])
@@ -1067,8 +1353,8 @@ class StuckTest(WatchBase):
     def test_an_api_error_with_background_work_left_is_stuck_too(self):
         self.threads([("lost", "1/6 next", "idle")])
         self.set_progress("lost", "working")
-        self.e.transcript("s-lost", [dict(prompt(0), uuid="p0"), self.api_error(60)])
-        self.screen(0, "  ⎿  API Error: Connection lost mid-response.", *self.FOOT[:3],
+        self.e.transcript("s-lost", [dict(prompt(0), uuid="p0"), self.api_error(60, self.SAFE)])
+        self.screen(0, "  ⎿  API Error: demo", *self.FOOT[:3],
                     "  ⏵⏵ auto mode on · 2 background agents")
         self.e.run("watch")
         self.assertEqual(self.progress("lost")["state"], "stuck")
@@ -3211,6 +3497,11 @@ class BudgetTest(WatchBase):
         self.assertIn("Budget", self.step("b"))                            # each thread hears it once
         self.assertEqual(len(self.inbox()), 1)
         self.assertTrue(self.inbox()[0].startswith("add --wake needs budget cap passed: "), self.inbox())
+        for used in (19, 21, 19, 22):           # sessions write old readings in between: still the same crossing
+            self.meter(used)
+            self.assertNotIn("Budget", self.step("a"))
+            self.e.run("watch")
+        self.assertEqual(len(self.inbox()), 1)
         self.meter(5, week_reset=-1)                                       # the week reset: under it again
         self.meter(5, week_reset=-1)
         self.assertNotIn("Budget", self.step("a"))
@@ -3378,7 +3669,7 @@ class BudgetTest(WatchBase):
         self.meter(13, five=65)                                            # a second crossing: again
         self.assertIn("Budget pause", self.step("a"))
         reset_passed()
-        self.meter(13, five=1)
+        self.meter(13, five=1, five_reset=18000)
         self.e.run("watch")
         self.assertEqual(typed()[2:], ["%0"])
         self.e.run("budget", "stop", "20")                                 # another cap passed holds it

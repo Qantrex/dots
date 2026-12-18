@@ -25,7 +25,8 @@ The end of a night: the profile goes back, then the machine suspends, so tmux an
 the morning is a resume. --poweroff powers it off instead (bauarch-pc: long suspends hung the GPU on resume,
 Xid 119 on 2026-11-06 and 2026-11-07; threads come back with `thread resume`). It never sleeps while a build
 or a check runs: a held heavy.lock of a lead project, or a compiler, build tool or pacman process. Then it
-waits for the next check. Everything it does is logged to ~/.local/state/night/log. --dry-run prints the
+waits for the next check. An internet outage, or a session one cut off, keeps it up too, for 3 hours at most
+(`thread watch` continues those sessions). Everything it does is logged to ~/.local/state/night/log. --dry-run prints the
 commands instead.
 """
 import glob
@@ -65,6 +66,7 @@ UNITS = ("night-end.timer", "night-check.timer", "night-watch.service")   # neve
 LOCK_PROCS = tuple(os.environ.get("NIGHT_LOCK_PROCS", "hyprlock").split(","))
 WATCH_WAIT = float(os.environ.get("NIGHT_WATCH_WAIT", "60"))
 QS_LOCK = re.compile(os.environ.get("NIGHT_QS_LOCK") or r"^qs -p \S*/quickshell/lock$")
+NET_HOLD = 3 * 3600         # this long at most an internet outage keeps the machine up
 DRY = False
 
 
@@ -445,6 +447,22 @@ def cmd_off(args):
     return 0
 
 
+def cut_off(t):
+    """What an internet outage holds up: "the internet is down", or the sessions it cut off that `thread watch` has
+    yet to continue; "" when nothing. They sit at their prompt and look idle (2026-12-18: the PC suspended on top of
+    an outage, 2.5 hours lost). Only a record the watch wrote in the last 15 minutes counts."""
+    code, out = run([os.path.join(HOME, ".local/bin/thread"), "outages", "--json"], readonly=True)
+    try:
+        d = json.loads(out)
+        if code or t - float(d.get("at") or 0) > 900:
+            return ""
+        if d.get("outage"):
+            return f"no internet since {datetime.fromtimestamp(d['outage']):%H:%M}"
+        return f"cut off by a lost connection: {', '.join(d['cut'])}" if d.get("cut") else ""
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return ""
+
+
 def say(st, text):
     """What a check decided: printed with --dry-run, logged when it changes."""
     if DRY:
@@ -492,6 +510,12 @@ def cmd_check(args, at_end=False):
         log("5-hour window reset: told the main chat")
     # Armed: the threads were stopped on purpose, so a used-up 5-hour window is no reason to stay up for its reset.
     hold = None if (armed or b or busy is None or busy) else five_hour_reset(t, st["until"])
+    net = cut_off(t)
+    if net:
+        st["net_since"] = st.get("net_since") or t
+    else:
+        st.pop("net_since", None)
+        st.pop("net_over", None)
     if hold and not st.get("told_5h"):
         if st.get("held_5h") != hold:
             log(f"every session idle, but the 5-hour window is used up and resets at "
@@ -504,7 +528,14 @@ def cmd_check(args, at_end=False):
         why = ([f"build: {', '.join(b)}"] if b else []) + \
               (["`claude agents` can't say"] if busy is None else [f"working: {', '.join(busy)}"] if busy else [])
         say(st, "would wait: " + "; ".join(why))
+    elif net and t - st["net_since"] < NET_HOLD:
+        st["idle_since"] = None
+        say(st, f"would wait: {net} (until it goes on, at most until "
+                f"{datetime.fromtimestamp(st['net_since'] + NET_HOLD):%H:%M})")
     else:
+        if net and not st.get("net_over"):
+            log(f"{net}, for {NET_HOLD / 3600:.0f} h now: no longer waiting for it")
+            st["net_over"] = True
         st["idle_since"] = st.get("idle_since") or t
         idle = t - st["idle_since"]
         here = owner_here() if armed else ""

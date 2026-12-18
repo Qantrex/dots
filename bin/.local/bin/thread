@@ -220,12 +220,19 @@
                                              right after a resume from suspend, gives one [stuck] inbox line
                                              with a wake and progress "stuck", once per quiet period (never
                                              while background shells or agents run for it; those give [stalled]
-                                             after 20 min). A turn that ended on an API error gets the same.
+                                             after 20 min). A turn that ended on an API error gets the same,
+                                             except after a lost connection (or a 5xx): then the watch continues
+                                             the thread by itself, the main chat and silent threads too, once the
+                                             API has answered for a minute. Five tries with growing waits, then
+                                             one [stuck] line. Never over a question, a dialog, typed text or a
+                                             budget pause
                                              A question round the thread got a prompt after is closed
                                              (superseded), so it no longer counts as waiting. Also stops and
                                              archives a finished thread: idle 30 min after a done stop whose
                                              result card exists (never misc, fixes or a profile thread without archive: auto; one
                                              quiet inbox line). Silent threads are never watched
+  thread outages [--json]                    the last internet outages (start, end, did the router answer) and the
+                                             sessions continued after them (~/.local/state/agentic/outages.log)
   thread adopt                               turn sessions from before (cr records, open sessions) into threads
   thread peers [fetch | --json]              the other machines (peer's collect file; a third word on a host's
                                              line is the name shown, "PC"): their running threads and lead
@@ -1309,7 +1316,8 @@ def settle(ag, wins, now=None):
     No inbox line: the owner stopped it. A turn that ended on an API error (connection lost, server
     unreachable, a safeguard) is no stop by the owner: no Stop hook runs and nothing would notice the thread sit at its
     prompt (2026-12-15, after a suspend). It gets progress "stuck" and one [stuck] inbox line
-    with a wake instead, also while background work it started still runs. Returns the names."""
+    with a wake instead, also while background work it started still runs; after a lost connection no line, the
+    watch continues it (cut_watch). Returns the names."""
     now = now or time.time()
     done = []
     for t in all_threads():
@@ -1323,7 +1331,7 @@ def settle(ag, wins, now=None):
             continue
         if p.get("state") not in ("working", "stuck") or now - p.get("at", 0) < 20 or name not in wins:
             continue
-        if p.get("signal") == "api error":      # told already; stays stuck until the thread works again
+        if p.get("signal") in ("api error", "connection"):      # known already; stuck until the thread works again
             continue
         turn = screen_turn(wins[name][2])
         err = api_error(transcript_of(t.get("session", ""))) if turn in ("interrupted", "ended", "background") else None
@@ -1354,9 +1362,24 @@ def settle(ag, wins, now=None):
     return done
 
 
+# What an outage or a server fault looks like at the end of a turn (code.claude.com/docs/en/errors, checked
+# 2026-12-18). An allowlist: anything else (a safeguard, a login, a certificate, an unknown text) is never continued.
+CONN_LOST = re.compile(
+    r"connection (?:dropped|lost|refused|closed|reset|error|timed out)|can't reach the api|no internet route|"
+    r"couldn't connect through your proxy|unable to connect to api|request timed out|no response from api|"
+    r"stream idle timeout|response stalled|response stopped arriving|went to sleep|while your computer was asleep|"
+    r"part of the response never arrived|response stream was malformed|server error mid-response|"
+    r"streaming response ended before|empty or malformed response|api error: 5\d\d\b|overloaded|"
+    r"experiencing high load|internal server error|"
+    r"\b(?:ECONN\w+|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE|FailedToOpenSocket)\b", re.I)
+CONN_NOT = re.compile(r"certificate|\bSSL\b|self-signed|sign in|log ?in\b|/login|safeguard|usage policy|credit|"
+                      r"your (?:usage|session|weekly|\w+) limit", re.I)
+
+
 def api_error(tpath):
-    """(unix time, text) when the transcript's last entry is an API error that ended the turn, else None. A usage
-    limit is not one: the budget rules handle those."""
+    """(unix time, text, lost) when the transcript's last entry is an API error that ended the turn, else None.
+    lost: a broken connection or a server fault (CONN_LOST), which cut_watch continues by itself. A usage limit
+    is not an error here: the budget rules handle those."""
     cut = last_entry(tpath) if tpath else None
     if not cut or not cut.get("isApiErrorMessage"):
         return None
@@ -1364,19 +1387,27 @@ def api_error(tpath):
     text = " ".join((c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))).split())
     if cut.get("error") == "rate_limit" or re.search(r"limit.*reset", text, re.I):
         return None
-    return iso_ts(cut.get("timestamp", "")) or time.time(), text
+    lost = cut.get("error") in (None, "", "server_error", "unknown") and bool(CONN_LOST.search(text)) \
+        and not CONN_NOT.search(text)
+    return iso_ts(cut.get("timestamp", "")) or time.time(), text, lost
 
 
 def stuck_on_error(name, t, p, path, err, now):
-    """Progress "stuck" and one [stuck] inbox line with a wake for a turn that ended on an API error."""
-    at, text = err
+    """Progress "stuck" and one [stuck] inbox line with a wake for a turn that ended on an API error. A lost
+    connection gets no line: `thread watch` continues it by itself (cut_watch)."""
+    at, text, lost = err
     text = re.sub(r"^API Error:\s*", "", text)
     p.update(state="stuck", detail="" if silent(t) else ("API error: " + text)[:160], at=int(now), since=int(now),
-             signal="api error")
+             signal="connection" if lost else "api error")
     with open(path + ".tmp", "w") as f:
         json.dump(p, f)
     os.replace(path + ".tmp", path)
     log_event(name, "stop", t, label="stuck", detail=text[:160])
+    if not lost:
+        tell_stuck(name, t, at, text)
+
+
+def tell_stuck(name, t, at, text):
     if silent(t):
         line = f"'{name}' stuck: its turn stopped on an API error"
     else:
@@ -2079,7 +2110,7 @@ def budget_check(name="", now=None):
     """At `thread step` (name: the thread) and `thread watch`, for each cap on its own: once the meter passes it
     (a cap, or a spend target reached), one [needs] line to the main chat per crossing and, for the thread, the
     warning to print, once per thread and crossing. Under a spend target, one line to the main chat when room is
-    left near the deadline. The meter dropping under it again (a reset) makes the next crossing news again.
+    left near the deadline. Once the window reset, the next crossing is news again.
     Returns the warnings for the thread, or None. Never fails the command that runs it."""
     try:
         import fcntl
@@ -2105,13 +2136,23 @@ def budget_check(name="", now=None):
                 t["threads"] = t.get("threads") or []
                 told["caps"][b.get("id")] = t
                 used, line = m[b["meter"]], budget_line(b, m, now)
+                # One crossing per window. Within a window the meter only rises, but every session's status line
+                # writes its own, partly old reading, up to 2 points apart (2026-12-18: 74, 75, 74, ... at a 75 %
+                # cap gave the same inbox line four times), so only a new reset time makes a crossing news again.
+                window = m[b["meter"] + "_at"]
+                if t.get("main") or t["threads"]:
+                    t.setdefault("window", window)
                 if used < b["percent"]:
-                    t["main"], t["threads"] = False, []
+                    if abs(window - t.get("window", window)) > 60 or now >= t.get("window", window):
+                        t["main"], t["threads"] = False, []
+                        t.pop("window", None)
                     left = b["until"] - now
                     if b["kind"] == "spend" and not t.get("room") and b["percent"] - used >= ROOM_MIN \
                             and left <= min(ROOM_BEFORE, (b["until"] - b["set"]) / 4):
                         t["room"] = budget_tell(f"room left under the spend target: {line}")
                     continue
+                if abs(window - t.setdefault("window", window)) > 60:      # a new window, and past the cap already
+                    t["main"], t["threads"], t["window"] = False, [], window
                 back = datetime.fromtimestamp(m[b["meter"] + "_at"]).strftime("%H:%M")
                 who = f"cap passed only for {cap_who(b)}, all other threads go on: its" if b.get("only") else "cap passed,"
                 if not t.get("main"):
@@ -6055,6 +6096,10 @@ def cmd_watch(args):
         woke = w.get("woke", 0) > last
         # One line per quiet period: it ends only with new transcript or subagent progress, never with a
         # changed screen alone, so a screen that flickers can't report the same stall again.
+        # Claude Code still retries a lost connection by itself: it goes on, or ends the turn and cut_watch
+        # continues it. After an hour it counts as stuck like anything else.
+        if quiet < 3600 and RETRYING.search("\n".join(screen.rstrip("\n").splitlines()[-15:])):
+            owned = True
         if quiet >= (QUIET_WOKE if woke else QUIET) and w.get("reported") != act and not owned:
             lt = last_tool(tpath) if tpath else ""
             text = (f"'{name}' stuck? nothing new for {int(quiet // 60)} min mid-turn"
@@ -6072,6 +6117,338 @@ def cmd_watch(args):
     for f in glob.glob(os.path.join(WATCH, "*.json")):
         if os.path.basename(f)[:-5] not in seen:
             os.remove(f)
+    cut_watch(slept)            # last: it may stay a few minutes until the connection is back
+
+
+# ---- lost connections: the outage log, and continuing the sessions an outage cut off ---------------------
+# Owner, 2026-12-18 ("this cant happen again"): the internet was gone for 9 minutes, three threads and the main
+# chat ended their turns on the error, nobody continued them, and the PC suspended on top: 2.5 hours lost.
+
+CUT = os.path.join(STATE_DIR, "cut.json")              # {"at", "outage", "nm_at", "nm_skip", "sessions": {name: record}}
+OUTAGES = os.path.join(STATE_DIR, "outages.log")
+PROBE_URL = os.environ.get("THREAD_PROBE_URL") or "https://api.anthropic.com/api/hello"    # no key, no cost
+# seconds: answers this long without a miss count as back, between two probes, between two messages, and how long
+# one watch run stays for it (the timer starts the next 5 min after this one began)
+CUT_STEADY, CUT_STEP, CUT_SPACE, CUT_STAY = map(float, (os.environ.get("THREAD_CUT_TIMES") or "60,15,10,240").split(","))
+CUT_WAITS = (0, 120, 300, 900, 1800)                    # before each try; after the last one the main chat is told
+CUT_LATER = 3600                                        # and one try an hour goes on, until
+CUT_END = 12 * 3600                                     # this long after the first error
+CUT_OLD = 2 * 3600                                      # an error first seen this late is not continued by itself
+CUT_AGAIN = 900                                         # a new error this soon after a try counts as the same trouble
+DRAFT_TELL = 900                                        # typed text in the way this long: say so once
+RETRYING = re.compile(r"retrying in|attempt \d+/\d+", re.I)
+
+
+def cut_text(at):
+    return (f"Automatic message (thread watch): the connection to the API was lost at {datetime.fromtimestamp(at):%H:%M} "
+            "and your turn stopped on it. It is back. Carry on where you were, and first check that your last step "
+            "is complete (a command, an edit, a commit or a message may have been cut off).")
+
+
+def probe():
+    """The API's server answered (any answer below 500)."""
+    code = sh(["curl", "-s", "-o", "/dev/null", "-m", "6", "-w", "%{http_code}", PROBE_URL]).strip()
+    return code.isdigit() and 200 <= int(code) < 500
+
+
+def pings(host):
+    return subprocess.run(["ping", "-c", "1", "-W", "2", host], stdin=subprocess.DEVNULL,
+                          capture_output=True).returncode == 0
+
+
+def outage_sample(o):
+    """While the API can't be reached: does the router answer, and does anything behind it (by IP, no DNS)?"""
+    m = re.search(r"default via (\S+)", sh(["ip", "-4", "route", "show", "default"]))
+    for key, ok in (("router", bool(m) and pings(m.group(1))), ("inet", pings("1.1.1.1"))):
+        o.setdefault(key, [0, 0])[0 if ok else 1] += 1
+
+
+def outage_log(text):
+    with open(OUTAGES, "a", encoding="utf-8") as f:
+        f.write(text + "\n")
+
+
+def outage_end(o, end):
+    """One line in outages.log. Blips don't count: under 30 s when only the watch saw it, 1 s by NetworkManager."""
+    sec = end - o["start"]
+    if sec < (1 if o.get("nm") else 30):
+        return
+    def said(key):
+        yes, no = o.get(key) or (0, 0)
+        return "not checked" if not yes + no else "yes" if not no else "no" if not yes else f"{yes} of {yes + no} checks"
+    a, b = datetime.fromtimestamp(o["start"]), datetime.fromtimestamp(end)
+    what = "only the Claude API unreachable" if said("inet") == "yes" and not o.get("nm") else "no internet"
+    outage_log(f"{a:%Y-%m-%d %H:%M:%S} to {b:%H:%M:%S} ({int(sec // 60)} min {int(sec % 60)} s) {what}; router answers: "
+               f"{said('router')}; internet by IP: {said('inet')}"
+               + (f"; NetworkManager: {o['nm']}" + (" (this PC's link was up)" if o["nm"] == "CONNECTED_SITE" else "")
+                  if o.get("nm") else ""))
+
+
+def nm_outages(d, now):
+    """Outages NetworkManager's own connectivity check wrote to the journal since the last run: exact times, also
+    for one between two runs. A suspend or shutdown doesn't count, nor what NetworkManager reports in the two minutes after one: it goes
+    through several states while it connects (2026-12-18). A line that stays down then is seen by the watch itself."""
+    since = d.get("nm_at") or now - 86400
+    out = sh(["journalctl", "-u", "NetworkManager", "--no-pager", "-o", "short-unix", "--since", f"@{since:.3f}",
+              "-g", "state is now|is starting|(sleep|wake) requested|shutting down"])
+    d["nm_at"] = now
+    for line in out.splitlines():
+        m = re.match(r"(\d+\.\d+) .*?(?:state is now (\w+)|(is starting|wake requested)|sleep requested|shutting down)", line)
+        if not m or float(m.group(1)) <= since:
+            continue
+        at, state, o = float(m.group(1)), m.group(2), d.get("outage")
+        if m.group(3):
+            d["nm_skip"] = at + 120
+        elif not state or state in ("ASLEEP", "DISABLED", "DISCONNECTING"):
+            d["nm_skip"] = at + 30 * 86400
+            if o and o.get("back"):
+                outage_end(o, o["back"])
+            if o and (o.get("back") or not o.get("router")):     # not seen by the watch: part of the suspend or shutdown
+                d["outage"] = None
+        elif state == "CONNECTED_GLOBAL":
+            if o:
+                o["back"] = at
+        elif at >= (d.get("nm_skip") or 0) and state != "CONNECTING":
+            if o and o.get("back"):
+                outage_end(o, o["back"])
+                o = None
+            if not o:
+                d["outage"] = {"start": at, "nm": state}
+
+
+def outage_probe(d):
+    """One probe and what it says about the outage record. True when the API answers."""
+    ok, now, o = probe(), time.time(), d.get("outage")
+    if ok:
+        if o:
+            outage_end(o, o.get("back") or now)
+        d["outage"] = None
+        return True
+    if not o:
+        o = d["outage"] = {"start": now}
+    o.pop("back", None)                                 # NetworkManager sees the internet again, the API isn't there
+    outage_sample(o)
+    return False
+
+
+def main_session(ag, wins):
+    """The main chat's session id: the Claude process in its pane (its name can be another session's too)."""
+    if "main" not in wins:
+        return ""
+    for sid, a in ag.items():
+        pid = a.get("pid")
+        for _ in range(6):
+            if not pid or pid == 1:
+                break
+            if pid == wins["main"][1]:
+                return sid
+            try:
+                pid = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+    return ""
+
+
+def cut_now(ag, wins):
+    """Live sessions whose last transcript entry is a lost connection: {name: {sid, err, text, fm}}, the main chat
+    first, then by the time of the error. Bare runs are never messaged."""
+    rows = [(t["name"], t.get("session", ""), t) for t in all_threads()
+            if t.get("origin") != "bare" and t.get("status") == "running"]
+    found = {}
+    for name, sid, fm in [("main", main_session(ag, wins), {})] + rows:
+        if sid and sid in ag and name in wins:
+            e = api_error(transcript_of(sid))
+            if e and e[2]:
+                found[name] = {"sid": sid, "err": e[0], "text": e[1], "fm": fm}
+    return dict(sorted(found.items(), key=lambda x: (x[0] != "main", x[1]["err"])))
+
+
+def cut_blocked(name, fm, pane, now):
+    """Why a cut session must not get a message now, or ""."""
+    if name != "main":
+        supersede_round(name)
+        if open_round(name):
+            return "question"
+        try:
+            told = json.load(open(BUDGET_TOLD, encoding="utf-8"))
+        except (OSError, ValueError):
+            told = {}
+        if name in (told.get("lifted") or {}) or any(name in (c.get("paused") or {}) for c in (told.get("caps") or {}).values()):
+            return "budget"                             # budget_resume continues it
+        m = meter(now)
+        if m and any(b["kind"] == "stop" and m[b["meter"]] >= b["percent"] and cap_covers(b, name)
+                     for b in load_budgets(now)):
+            return "budget"
+    turn = screen_turn(pane)
+    if turn in (None, "running", "dialog"):
+        return turn or "no screen"
+    return "" if empty_prompt(pane) else "draft"
+
+
+def cut_tell(name, f, what):
+    """The automatic continue didn't work: the main chat hears it, or the owner for the main chat and a silent thread."""
+    at = f"{datetime.fromtimestamp(f['err']):%H:%M}"
+    if name == "main" or silent(f["fm"]):
+        who = "The main chat" if name == "main" else name
+        subprocess.run([os.path.join(HOME, ".local/bin/desk"), "notify",
+                        f"{who} stopped on a lost connection at {at}: {what}"],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        return
+    text = re.sub(r"^API Error:\s*", "", f["text"])
+    subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "stuck", "thread",
+                    f"'{name}' stuck: its turn stopped on a lost connection at {at} and {what} ({text[:120]})"[:400]],
+                   stdin=subprocess.DEVNULL, capture_output=True)
+
+
+def cut_records(d, found, now, slept=0.0):
+    """Bring the records up to date with what is cut now. One record per session and trouble: a new error soon
+    after a try keeps the count of tries, so a session that dies again and again isn't messaged forever."""
+    recs = d.setdefault("sessions", {})
+    for name in list(recs):
+        r = recs[name]
+        if name not in found or found[name]["sid"] != r["sid"]:
+            r.setdefault("ok", now)                     # it works again, or somebody else moved it on
+            if not r.get("tries") or now - r["ok"] > CUT_AGAIN:
+                del recs[name]
+    for name, f in found.items():
+        r = recs.get(name)
+        if not r:
+            r = recs[name] = {"sid": f["sid"], "err": f["err"], "first": f["err"], "tries": 0, "next": 0}
+            if now - slept - f["err"] > CUT_OLD:        # from long before: as before, only a line, if it was at work
+                r["old"] = r["told"] = True
+                try:
+                    p = json.load(open(os.path.join(PROGRESS, name + ".json")))
+                except (OSError, ValueError):
+                    p = {}
+                if (p.get("state"), p.get("signal")) == ("stuck", "connection"):
+                    tell_stuck(name, f["fm"], f["err"], re.sub(r"^API Error:\s*", "", f["text"]))
+        r.pop("ok", None)
+        r["err"] = f["err"]
+        if r["tries"] >= len(CUT_WAITS) and not r.get("told") and now - r.get("sent", now) >= 60:
+            r["told"] = True
+            cut_tell(name, f, f"{r['tries']} tries to continue it failed, the last at "
+                              f"{datetime.fromtimestamp(r['sent']):%H:%M}")
+    return recs
+
+
+def cut_due(recs, found, wins, now):
+    """The cut sessions whose next try is due and that can take a message now; notes why one can't."""
+    due = []
+    for name, f in found.items():
+        r = recs[name]
+        if r.get("old") or now < r["next"] or now - r["first"] >= CUT_END or name not in wins:
+            continue
+        why = cut_blocked(name, f["fm"], wins[name][2], now)
+        if not why:
+            r.pop("blocked", None)
+            due.append(name)
+        elif r.get("blocked") != why:
+            r["blocked"], r["blocked_at"] = why, now
+        elif why == "draft" and now - r["blocked_at"] >= DRAFT_TELL and not r.get("told"):
+            r["told"] = True
+            cut_tell(name, f, "there is typed text in its prompt, so it isn't continued by itself")
+    return due
+
+
+def cut_save(d):
+    with open(CUT + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    os.replace(CUT + ".tmp", CUT)
+
+
+def cut_load():
+    try:
+        d = json.load(open(CUT, encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cut_watch(slept=0.0):
+    """At the end of each watch run: keep the outage log, and continue every session a lost connection cut off with
+    one message, once the API has answered for CUT_STEADY seconds without a miss. One after the other, the main
+    chat first, each checked again right before. Never fails the watch."""
+    import fcntl
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(CUT + ".lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return                                  # another watch run is at it
+            d = cut_load()
+            end, steady = time.monotonic() + CUT_STAY, None
+            nm_outages(d, time.time())
+            wins = windows()
+            found = cut_now(agents(), wins)
+            while True:
+                d["at"] = now = time.time()
+                due = cut_due(cut_records(d, found, now, slept), found, wins, now)
+                ok = outage_probe(d)
+                cut_save(d)
+                steady = (steady or time.monotonic()) if ok else None
+                if not due and not d.get("outage"):
+                    break
+                if ok and time.monotonic() - steady >= CUT_STEADY:
+                    cut_continue(d)
+                    break
+                if time.monotonic() + CUT_STEP > end:
+                    break
+                time.sleep(CUT_STEP)
+            cut_save(d)
+    except Exception as e:
+        print(f"thread watch: lost connections: {e!r}", file=sys.stderr)
+
+
+def cut_continue(d):
+    """Send each due session its message. What was true a minute ago is looked at again: who is cut now, the
+    session's last entry, its prompt."""
+    ag, wins = agents(), windows()
+    found = cut_now(ag, wins)
+    recs = cut_records(d, found, time.time())
+    sent = []
+    for name in cut_due(recs, found, wins, time.time()):
+        if sent:
+            time.sleep(CUT_SPACE)
+        now, f, r, pane = time.time(), found[name], recs[name], wins[name][2]
+        e = api_error(transcript_of(f["sid"]))
+        if not e or e[0] != f["err"] or cut_blocked(name, f["fm"], pane, now):      # it moved on in the meantime
+            continue
+        code = send_to(pane, cut_text(f["err"]), name)
+        if code == 0:
+            r.update(tries=r["tries"] + 1, sent=now)
+            r["next"] = now + (CUT_WAITS[r["tries"]] if r["tries"] < len(CUT_WAITS) else CUT_LATER)
+            sent.append(f"{name} (try {r['tries']})" if r["tries"] > 1 else name)
+        elif code == 4:                                 # typed but not sent: more keys there are not safe
+            r.update(old=True, told=True)
+            cut_tell(name, f, "the message to continue it is typed but not sent: look at it")
+        cut_save(d)
+    if sent:
+        outage_log(f"{datetime.now():%Y-%m-%d %H:%M:%S} continued after a lost connection: {', '.join(sent)}")
+
+
+def cmd_outages(args):
+    """`thread outages`: the last outages and who was continued. --json for `night`: is one running, and who still
+    waits to be continued (not those that wait for an answer, the owner's typed text or a budget)."""
+    d = cut_load()
+    waits = {n: r["err"] for n, r in (d.get("sessions") or {}).items()
+             if not (r.get("ok") or r.get("old") or r.get("blocked") in ("question", "dialog", "draft", "budget"))}
+    if args == ["--json"]:
+        print(json.dumps({"at": d.get("at"), "outage": (d.get("outage") or {}).get("start"), "cut": waits}))
+        return
+    if args:
+        sys.exit("thread outages [--json]")
+    try:
+        print("".join(open(OUTAGES, encoding="utf-8").readlines()[-20:]), end="")
+    except OSError:
+        print("No outage logged yet.")
+    if d.get("outage"):
+        print(f"Running since {datetime.fromtimestamp(d['outage']['start']):%H:%M:%S}.")
+    for n, at in waits.items():
+        r = (d.get("sessions") or {}).get(n) or {}
+        print(f"{n}: cut off at {datetime.fromtimestamp(at):%H:%M}, "
+              + (f"try {r['tries']} at {datetime.fromtimestamp(r['sent']):%H:%M}, not working again yet" if r.get("sent")
+                 else "not continued yet"))
 
 # ---- thread durations: how long thread work takes, from durations.jsonl and the transcripts ------------
 
@@ -7290,6 +7667,8 @@ def main():
         cmd_result(rest)
     elif cmd == "watch":
         cmd_watch(rest)
+    elif cmd == "outages":
+        cmd_outages(rest)
     elif cmd == "durations":
         cmd_durations(rest)
     elif cmd == "week":
