@@ -30,6 +30,10 @@ hl.on("hyprland.start", function()
     -- Xft.dpi for X11 apps from the monitor scale (see look.lua's xwayland section).
     hl.exec_cmd("~/.config/scripts/xwayland-dpi.sh")
 
+    -- After a boot that `resume-on-boot` was armed for (nobody typed a password): make sure the session is
+    -- locked, then hand the main chat its plan. Does nothing at any other login.
+    hl.exec_cmd("~/.local/bin/resume-on-boot login")
+
     -- The shell: bar, notifications, OSD, launcher and the low-battery
     -- warnings, all in one Quickshell process.
     hl.exec_cmd(apps.shell)

@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""One boot that logs in by itself, locked, and hands the main chat a plan: press power, everything resumes.
+
+  resume-on-boot arm [--no-night] "<plan for the main chat>" | --file <file> | -
+        Arm the next boot, once, for at most 3 days. No sudo (the system half is set up once per machine:
+        run-logged sudo ~/.config/scripts/setup-resume-on-boot.sh). Arming again replaces the plan.
+  resume-on-boot disarm
+        Take it back.
+  resume-on-boot status [--json]
+        Armed or not, the plan, and how the last one went.
+  resume-on-boot check
+        One line per thing worth knowing (armed, armed without a plan, not used); for `agentic doctor`.
+  resume-on-boot login [--dry-run]
+        Run by Hyprland's autostart at every login; does nothing unless a plan waits. After an armed boot it
+        makes sure the session is locked (and ends it if it can't be), waits for the main chat, turns `night`
+        on and gives the plan to the main chat. After any other boot it only reports the unused plan.
+
+Armed means: whoever powers the machine on gets my lock screen instead of the login screen. Both want the same
+password, but behind the lock my session already runs. The root unit disarms before it logs in, so a crash or a
+power cut leads to a normal login. The keyring and the ssh agent stay locked until I type their password;
+GitHub over https works without them (git uses `gh auth git-credential`).
+State: ~/.local/share/agentic/resume-on-boot (plan.json, last.json, log).
+"""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "agentic/resume-on-boot")
+PLAN, LAST, LOG = (os.path.join(DATA, n) for n in ("plan.json", "last.json", "log"))
+ARM_DIR = os.environ.get("RESUME_ARM_DIR", "/var/lib/resume-on-boot/arm")
+FLAG = os.path.join(ARM_DIR, "flag")
+MARKER = os.environ.get("RESUME_MARKER", "/run/resume-on-boot/autologin")   # root wrote it: this boot logged in by itself
+BOOT_ID = os.environ.get("RESUME_BOOT_ID", "/proc/sys/kernel/random/boot_id")
+BIN = os.path.join(HOME, ".local/bin")
+MAX_AGE = 3 * 86400                                         # the root half refuses an older flag
+LOCK_WAIT = float(os.environ.get("RESUME_LOCK_WAIT", 8))
+MAIN_WAIT = float(os.environ.get("RESUME_MAIN_WAIT", 600))
+POLL = float(os.environ.get("RESUME_POLL", 5))
+LOCKERS = os.environ.get("RESUME_LOCKERS", r"^(/usr/bin/)?hyprlock|^qs -p \S*/quickshell/lock$")
+SETUP = "run-logged sudo ~/.config/scripts/setup-resume-on-boot.sh"
+DRY = False
+
+
+def log(text):
+    if DRY:
+        print(text)
+        return
+    os.makedirs(DATA, mode=0o700, exist_ok=True)
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {text}\n")
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write(path, data):
+    os.makedirs(DATA, mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def remove(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def sh(cmd, timeout=30):
+    """(return code, output); 127 when the command is missing or hangs."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+
+
+def boot_id():
+    try:
+        with open(BOOT_ID, encoding="ascii") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def armed_at():
+    """When the flag was made, or None. An expired one counts as armed until a boot removes it."""
+    try:
+        return os.lstat(FLAG).st_mtime
+    except OSError:
+        return None
+
+
+def stamp(t):
+    return f"{datetime.fromtimestamp(t):%a %d.%m. %H:%M}"
+
+
+def finish(plan, result):
+    """The plan is over (delivered or not): keep it as the last one."""
+    write(LAST, {**plan, "ended": time.time(), "result": result})
+    remove(PLAN)
+    log(result)
+
+
+# ---- arm, disarm, status
+
+def arm(args):
+    night = "--no-night" not in args
+    args = [a for a in args if a != "--no-night"]
+    if len(args) == 2 and args[0] == "--file":
+        try:
+            with open(os.path.expanduser(args[1]), encoding="utf-8") as f:
+                text = f.read()
+        except OSError as e:
+            sys.exit(f"resume-on-boot: {e}")
+    elif args == ["-"]:
+        text = sys.stdin.read()
+    elif len(args) == 1 and not args[0].startswith("-"):
+        text = args[0]
+    else:
+        sys.exit('usage: resume-on-boot arm [--no-night] "<plan for the main chat>" | --file <file> | -')
+    text = text.strip()
+    if not text:
+        sys.exit("resume-on-boot: the plan is empty")
+    if not os.access(ARM_DIR, os.W_OK | os.X_OK):
+        sys.exit(f"resume-on-boot: not armed, the system half is missing on this machine. Once, with sudo:\n  {SETUP}")
+    old = read(PLAN)
+    write(PLAN, {"text": text, "armed": time.time(), "boot_id": boot_id(), "night": night})
+    remove(FLAG)                                           # the flag last: never an armed boot without its plan
+    os.close(os.open(FLAG, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    d = os.open(ARM_DIR, os.O_RDONLY)                      # on the disk, in case the power goes right away
+    os.fsync(d)
+    os.close(d)
+    log("armed")
+    if old:
+        print(f"Replaced the plan from {stamp(old['armed'])}.")
+    print(f"Armed: the next boot logs in without a password, locked, once, until {stamp(time.time() + MAX_AGE)}. "
+          f"Then the main chat gets the plan{' and night mode goes on' if night else ''}.\n"
+          "It counts for any next boot, a restart too. `resume-on-boot disarm` takes it back.")
+
+
+def disarm():
+    plan = read(PLAN)
+    was = armed_at() is not None or plan
+    remove(FLAG)
+    if plan:
+        finish(plan, "disarmed")
+    print("Disarmed: the next boot asks for the password as always." if was else "Nothing was armed.")
+
+
+def state():
+    at, plan, last = armed_at(), read(PLAN), read(LAST)
+    return {"installed": os.path.isdir(ARM_DIR), "armed": at is not None and time.time() - at < MAX_AGE,
+            "expired": at is not None and time.time() - at >= MAX_AGE, "armed_at": at,
+            "until": at + MAX_AGE if at else None, "plan": plan, "last": last}
+
+
+def status(as_json):
+    s = state()
+    if as_json:
+        print(json.dumps(s, ensure_ascii=False))
+        return
+    if s["armed"]:
+        print(f"Armed since {stamp(s['armed_at'])}: the next boot logs in without a password, locked, once "
+              f"(until {stamp(s['until'])}).")
+    elif s["expired"]:
+        print(f"Expired: armed {stamp(s['armed_at'])}, more than 3 days ago; the next boot asks for the password.")
+    else:
+        print("Not armed." if s["installed"] else f"Not set up on this machine ({SETUP}).")
+    if s["plan"]:
+        print(f"Plan: {s['plan']['text']}")
+    if s["last"]:
+        print(f"Last: armed {stamp(s['last']['armed'])}, {s['last']['result']} ({stamp(s['last']['ended'])})")
+
+
+def check():
+    s = state()
+    if s["armed"] and not s["plan"]:
+        print("the next boot logs in without a password, but there is no plan: not armed by `resume-on-boot arm`? "
+              "(resume-on-boot disarm)")
+    elif s["armed"]:
+        print(f"resume-on-boot is armed until {stamp(s['until'])}: the next boot logs in without a password, locked "
+              "(resume-on-boot disarm)")
+    elif s["expired"]:
+        print("resume-on-boot was armed more than 3 days ago and never used (resume-on-boot disarm)")
+
+
+# ---- login
+
+def is_locked():
+    return sh(["hyprctl", "locked"], 5)[1] == "true"
+
+
+def has_locker():
+    return sh(["pgrep", "-u", str(os.getuid()), "-f", LOCKERS], 5)[0] == 0
+
+
+def ensure_lock():
+    """The armed boot starts locked. If it didn't, or nothing is there to unlock it with, start hyprlock."""
+    end = time.time() + LOCK_WAIT
+    ok, started = is_locked(), False
+    log("the session started locked" if ok else "WARNING: the session did not start locked")
+    if DRY:
+        return True
+    grace = time.time() + min(2, LOCK_WAIT / 2)            # the locker from the start may still be coming up
+    while time.time() < end:
+        if is_locked() and has_locker():
+            return True
+        if not started and (not is_locked() or time.time() > grace):
+            log("starting hyprlock")
+            try:
+                subprocess.Popen(["hyprlock"], start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                log(f"hyprlock doesn't start: {e}")
+            started = True
+        time.sleep(0.2)
+    return is_locked()                                     # locked without a locker is safe, only awkward
+
+
+def keyring_locked():
+    """True, False or None (unknown). Reads the state only, which never opens a password window."""
+    base = ["busctl", "--user", "--timeout=5", "call", "org.freedesktop.secrets", "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Service", "ReadAlias", "s", "default"]
+    path = sh(base, 10)[1].partition('"')[2].rstrip('"')
+    if len(path) < 2:
+        return None
+    out = sh(["busctl", "--user", "--timeout=5", "get-property", "org.freedesktop.secrets", path,
+              "org.freedesktop.Secret.Collection", "Locked"], 10)[1]
+    return {"b true": True, "b false": False}.get(out)
+
+
+def preamble(plan, locked_now, night):
+    keyring = {True: "locked", False: "open", None: "state unknown"}[keyring_locked()]
+    agent = "has keys" if sh(["ssh-add", "-l"], 5)[0] == 0 else "has no keys"
+    away = ("The owner is not there: do the plan without asking, and collect what needs them." if locked_now else
+            "The owner has unlocked the screen already, so they are there.")
+    return (f"The PC was powered on and logged in by itself (resume-on-boot, armed {stamp(plan['armed'])}). "
+            f"Measured now: screen {'locked' if locked_now else 'unlocked'}; night mode {night}; keyring {keyring}; "
+            f"ssh agent {agent}. {away} "
+            "While keyring and agent are locked: git to GitHub over https works (gh), ssh and ssh remotes don't, and "
+            "nothing may open a password window. "
+            + ("Unless the plan says otherwise, the PC is a server now: close the apps that the login started and "
+               "nobody uses (Firefox, mail, music, chat; through desk), keep foot/tmux, Obsidian (LiveSync), "
+               "claude-ask and Chrome, and check `night status` before you rely on it. " if locked_now else "")
+            + "The plan: " + plan["text"])
+
+
+def inbox(*args):
+    return sh([os.path.join(BIN, "inbox"), *args], 60)
+
+
+def delivered(key):
+    """Has the main chat seen the event? (The plan is safe in the inbox either way.)"""
+    path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic/inbox.jsonl")
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get("key") == key:
+                    return bool(e.get("shown") or e.get("woken"))
+    except OSError:
+        pass
+    return False
+
+
+def wait_for(test, seconds, poll=POLL):
+    end = time.time() + seconds
+    while not test():
+        if time.time() >= end:
+            return False
+        time.sleep(poll)
+    return True
+
+
+def login():
+    plan = read(PLAN)
+    if not plan or plan.get("boot_id") == boot_id():       # nothing waits, or it is for the next boot
+        return
+    os.makedirs(DATA, mode=0o700, exist_ok=True)
+    lock = open(os.path.join(DATA, "login.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)   # Hyprland restarted while the first run still waits
+    except OSError:
+        return
+
+    if not os.path.exists(MARKER):
+        stale = armed_at() is not None                     # the root half never ran: it removes the flag first
+        if DRY:
+            print("would report the plan as unused (this boot had a normal login)")
+            return
+        remove(FLAG)
+        why = ("the system half did not run (journalctl -b -u resume-on-boot)" if stale else
+               "this boot had a normal login (more than 3 days after arming, or refused: "
+               "journalctl -b -u resume-on-boot)")
+        finish(plan, f"not used: {why}")
+        inbox("add", "--long", "info", "resume-on-boot",
+              f"The plan armed {stamp(plan['armed'])} was not run: {why}. Ask the owner whether it still counts. "
+              f"It was: {plan['text']}")
+        return
+
+    # First of all, before anything waits: nobody typed a password, so this session must be locked.
+    if not ensure_lock():
+        finish(plan, "no lock screen came up, so the session was ended; the plan was not run")
+        inbox("add", "--long", "alert", "resume-on-boot",
+              "The armed boot could not lock the screen and ended its session (log: ~/.local/share/agentic/"
+              f"resume-on-boot/log). The plan was not run: {plan['text']}")
+        if sh(["hyprctl", "dispatch", "hl.dsp.exit()"], 10)[0] != 0:
+            sh(["loginctl", "terminate-session", os.environ.get("XDG_SESSION_ID", "")])
+        return
+    if DRY:
+        print("would wait for the main chat, then " + ("turn night on and " if plan.get("night") else "")
+              + "send it:\n" + preamble(plan, is_locked(), "not changed (dry run)"))
+        return
+
+    if not wait_for(lambda: sh(["tmux", "has-session", "-t", "=main"], 5)[0] == 0, MAIN_WAIT):
+        log("no tmux session main; the plan waits in the inbox")
+    night = "off (not asked for)"
+    if plan.get("night") and not is_locked():
+        night = "off (the owner unlocked first)"           # don't lock them out again
+    elif plan.get("night"):
+        code, out = sh([os.path.join(BIN, "night"), "on"], 90)
+        night = "on" if code == 0 else "FAILED to start (`night on`)"
+        log(f"night on: {code} {out}")
+    key = f"resume-{int(plan['armed'])}"
+    code, _ = inbox("add", "--wake", "--long", f"--key={key}", "info", "owner-plan",
+                    preamble(plan, is_locked(), night))
+    if code != 0:
+        log(f"the inbox did not take the plan ({code}); it stays here for the next login")
+        return
+    # At boot the main chat is often still starting, and only the stop hook of a turn repeats a missed wake.
+    got = delivered(key) or wait_for(lambda: inbox("flush") and delivered(key), MAIN_WAIT,
+                                     4 * POLL)
+    finish(plan, "delivered to the main chat" if got else "in the inbox, but the main chat hasn't read it yet")
+
+
+def main():
+    global DRY
+    args = sys.argv[1:]
+    cmd = args.pop(0) if args else "status"
+    if cmd == "arm":
+        arm(args)
+    elif cmd == "disarm" and not args:
+        disarm()
+    elif cmd == "status" and args in ([], ["--json"]):
+        status(bool(args))
+    elif cmd == "check" and not args:
+        check()
+    elif cmd == "login" and args in ([], ["--dry-run"]):
+        DRY = bool(args)
+        login()
+    else:
+        print(__doc__.strip())
+        sys.exit(0 if cmd in ("-h", "--help", "help") else 2)
+
+
+if __name__ == "__main__":
+    main()

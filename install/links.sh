@@ -38,6 +38,7 @@ LINKS=(
   ".local/bin/q1|bin"
   ".config/systemd/user/q1-light.service|bin"
   ".local/bin/session-close|bin"
+  ".local/bin/resume-on-boot|bin"
   ".config/systemd/user/session-close.service|bin"
   ".local/bin/attention|bin"
   ".local/share/attention|bin"
