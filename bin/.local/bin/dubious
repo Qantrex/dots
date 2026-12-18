@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""A throwaway Firefox for dubious links.
+
+dubious [link]    open a fresh one (each call is its own, with nothing shared)
+dubious --clip    open the link that is on the clipboard
+
+It is the installed Firefox, so it is as up to date as the system, in a bubblewrap sandbox: an empty home in RAM
+that is gone when the window closes, no session bus, no keyring, no real display, no network interface.
+- Network: only through the filter below (a SOCKS proxy on a unix socket). It looks names up at a public resolver,
+  never the local one, and refuses everything that is not a public address: this machine, the LAN, the tailnet.
+- Screen: a nested X server in a window. It has its own clipboard, so nothing gets in or out of yours.
+
+Not covered: the kernel is shared and the filter and the nested X server run as you, sites see your IP address, and
+it is no place to run a downloaded program. Use a virtual machine for that. tests/test_dubious.py proves the rest.
+"""
+import ctypes, ipaddress, json, os, re, resource, select, shutil, signal, socket, socketserver
+import struct, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
+
+MEMORY = "4G"
+DISPLAY = ":66"      # only a name (the window title is "Xwayland on :66", see hypr/lua/rules.lua)
+HOME = "/home/dubious"
+
+# JavaScript's optimising compilers are off: most browser exploits need them, and a page only gets slower.
+PREFS = {
+    "network.proxy.type": 1, "network.proxy.socks": "file:///run/net", "network.proxy.socks_port": 1080,
+    "network.proxy.socks_version": 5, "network.proxy.socks_remote_dns": True, "network.proxy.failover_direct": False,
+    "network.proxy.allow_hijacking_localhost": True, "network.http.http3.enable": False,
+    "network.trr.mode": 5, "media.peerconnection.enabled": False,
+    "network.captive-portal-service.enabled": False, "network.connectivity-service.enabled": False,
+    "javascript.options.ion": False, "javascript.options.baselinejit": False, "webgl.disabled": True,
+    "gfx.webrender.software": True, "browser.link.open_newwindow.restriction": 0, "browser.tabs.inTitlebar": 0,
+    "browser.startup.page": 0, "browser.startup.homepage": "about:blank", "browser.newtabpage.enabled": False,
+    "browser.aboutwelcome.enabled": False, "browser.startup.homepage_override.mstone": "ignore",
+    "browser.shell.checkDefaultBrowser": False, "browser.tabs.warnOnClose": False, "browser.warnOnQuit": False,
+    "datareporting.policy.dataSubmissionEnabled": False, "datareporting.healthreport.uploadEnabled": False,
+    "app.normandy.enabled": False, "signon.rememberSignons": False, "dom.push.connection.enabled": False,
+    "termsofuse.bypassNotification": True, "identity.fxaccounts.enabled": False, "extensions.pocket.enabled": False,
+    "extensions.activeThemeID": "firefox-compact-dark@mozilla.org", "browser.theme.toolbar-theme": 0,
+    "browser.theme.content-theme": 0, "toolkit.legacyUserProfileCustomizations.stylesheets": True,
+}
+
+# Black, with a striped band nobody can take for the normal Firefox.
+CHROME_CSS = """
+:root { --dub: #000; --lwt-accent-color: #000 !important; --toolbar-bgcolor: #000 !important;
+  --toolbar-field-background-color: #111 !important; --toolbar-field-focus-background-color: #111 !important;
+  --tab-selected-bgcolor: #262626 !important; --focus-outline-color: #888 !important;
+  --toolbar-field-focus-border-color: #888 !important; --color-accent-primary: #ccc !important; }
+#navigator-toolbox { background: #000 !important; border-bottom-color: #333 !important; }
+#navigator-toolbox::before { content: "DUBIOUS LINKS   never log in here, all gone on close"; display: block;
+  white-space: pre; font: bold 12px monospace; text-align: center; line-height: 20px; color: #fff;
+  text-shadow: 0 0 3px #000, 0 0 3px #000, 0 0 3px #000, 0 0 3px #000, 0 0 3px #000;
+  background: repeating-linear-gradient(135deg, #000 0 12px, #666 12px 24px); }
+.tab-background { outline-color: #666 !important; border-color: #666 !important; border-image: none !important;
+  background-image: none !important; }
+#fxa-toolbar-menu-button, #firefox-view-button, #sidebar-button { display: none !important; }
+"""
+
+
+# --- network filter ---------------------------------------------------------------------------------------------
+class Filter:
+    """What the browser may reach: public addresses that are not ours."""
+
+    def __init__(self):
+        self.names, self.ours, self.read = {}, [], 0.0
+
+    def own(self):
+        """our networks (on some LANs the addresses are public ones) and the router's public address"""
+        if time.monotonic() - self.read > 10:
+            nets = []
+            for link in json.loads(subprocess.run(["ip", "-j", "addr"], capture_output=True, check=True).stdout):
+                for a in link.get("addr_info", []):
+                    net = ipaddress.ip_network(f"{a['local']}/{a['prefixlen']}", strict=False)
+                    # a home gets a /56 or so: the next /64 is the guest Wi-Fi
+                    nets.append(net.supernet(new_prefix=56) if net.version == 6 and net.prefixlen > 56 else net)
+            try:
+                me = json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True, timeout=3).stdout)
+                for a in me["Self"].get("Addrs") or []:
+                    nets.append(ipaddress.ip_network(a.rsplit(":", 1)[0].strip("[]")))
+            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+                pass    # no tailscale here: then only the router's own public address is unknown
+            self.ours, self.read = nets, time.monotonic()
+        return self.ours
+
+    def allowed(self, address):
+        ip = ipaddress.ip_address(address)
+        if ip.version == 6 and ip not in ipaddress.ip_network("2000::/3"):
+            return False    # also the forms with an IPv4 address inside
+        return ip.is_global and not ip.is_multicast and not any(ip in n for n in self.own() if n.version == ip.version)
+
+    def lookup(self, name):
+        name = name.rstrip(".").lower()
+        if "." not in name:
+            return []       # a machine in the house or the tailnet: not for a public resolver to see
+        if name not in self.names:
+            found = []
+            for kind, code in (("A", 1), ("AAAA", 28)):
+                q = urllib.parse.urlencode({"name": name, "type": kind})
+                for url in (f"https://1.1.1.1/dns-query?{q}", f"https://8.8.8.8/resolve?{q}"):
+                    try:
+                        req = urllib.request.Request(url, headers={"accept": "application/dns-json"})
+                        answer = json.load(urllib.request.urlopen(req, timeout=5))
+                        found += [a["data"] for a in answer.get("Answer", []) if a["type"] == code]
+                        break
+                    except (OSError, ValueError):
+                        continue
+            if not found:
+                return []
+            self.names[name] = found
+        return self.names[name]
+
+    def connect(self, host, port):
+        """a connection to exactly the address that was checked, or None (always the same answer, whatever the reason)"""
+        try:
+            addresses = [str(ipaddress.ip_address(host))]
+        except ValueError:
+            addresses = self.lookup(host)
+        for a in addresses[:6]:
+            try:
+                if self.allowed(a):
+                    return socket.create_connection((a, port), timeout=10)
+            except (OSError, ValueError):
+                continue
+        return None
+
+
+class Socks(socketserver.StreamRequestHandler):
+    """SOCKS5, the CONNECT command only"""
+    rbufsize = 0
+
+    def take(self, n):
+        data = b""
+        while len(data) < n:
+            part = self.request.recv(n - len(data))
+            if not part:
+                raise EOFError
+            data += part
+        return data
+
+    def handle(self):
+        out = None
+        try:
+            self.request.settimeout(30)
+            version, n = self.take(2)
+            self.take(n)
+            if version != 5:
+                return
+            self.request.sendall(b"\5\0")
+            _, command, _, kind = self.take(4)
+            if kind == 1:
+                host = socket.inet_ntop(socket.AF_INET, self.take(4))
+            elif kind == 4:
+                host = socket.inet_ntop(socket.AF_INET6, self.take(16))
+            else:
+                host = self.take(self.take(1)[0]).decode("ascii")
+            port, = struct.unpack("!H", self.take(2))
+            out = self.server.filter.connect(host, port) if command == 1 else None
+            self.request.sendall(bytes([5, 0 if out else 4, 0, 1, 0, 0, 0, 0, 0, 0]))
+            if out:
+                self.pump(out)
+        except (OSError, EOFError, ValueError):
+            pass
+        finally:
+            if out:
+                out.close()
+
+    def pump(self, out):
+        self.request.settimeout(60)
+        out.settimeout(60)
+        other = {self.request: out, out: self.request}
+        while other:
+            for s in select.select(list(other), [], [])[0]:
+                data = s.recv(65536)
+                if data:
+                    (out if s is self.request else self.request).sendall(data)
+                else:
+                    (out if s is self.request else self.request).shutdown(socket.SHUT_WR)
+                    del other[s]
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+
+# --- inside the sandbox -----------------------------------------------------------------------------------------
+def window_manager():
+    """The nested screen has no window manager: keep every window as big as the screen and the newest one focused."""
+    X = ctypes.CDLL("libX11.so.6")
+    X.XOpenDisplay.restype = ctypes.c_void_p
+    X.XDefaultRootWindow.restype = ctypes.c_ulong
+    dpy = ctypes.c_void_p(X.XOpenDisplay(None))
+    root = ctypes.c_ulong(X.XDefaultRootWindow(dpy))
+    handler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda d, e: 0)
+    X.XSetErrorHandler(handler)     # a window that is already gone is no reason to stop
+    X.XSelectInput(dpy, root, ctypes.c_long(1 << 20 | 1 << 19 | 1 << 17))   # substructure redirect + notify, structure
+    num, cur = ctypes.c_int, ctypes.create_string_buffer(192)
+    size = [X.XDisplayWidth(dpy, 0), X.XDisplayHeight(dpy, 0)]
+    windows, dialogs = [], set()
+
+    def fit(w):
+        if w not in dialogs:
+            X.XMoveResizeWindow(dpy, ctypes.c_ulong(w), 0, 0, *size)
+
+    def focus():
+        if windows:
+            X.XRaiseWindow(dpy, ctypes.c_ulong(windows[-1]))
+            X.XSetInputFocus(dpy, ctypes.c_ulong(windows[-1]), 1, ctypes.c_ulong(0))
+
+    while True:
+        X.XNextEvent(dpy, cur)
+        kind, = struct.unpack_from("i", cur, 0)
+        w, = struct.unpack_from("L", cur, 40)
+        if kind == 20:      # MapRequest
+            owner = ctypes.c_ulong()
+            if X.XGetTransientForHint(dpy, ctypes.c_ulong(w), ctypes.byref(owner)) and owner.value not in (0, root.value):
+                dialogs.add(w)
+            windows[:] = [o for o in windows if o != w] + [w]
+            fit(w)
+            X.XMapWindow(dpy, ctypes.c_ulong(w))
+            focus()
+        elif kind == 23:    # ConfigureRequest
+            _, _, wide, high = struct.unpack_from("4i", cur, 48)
+            if w in windows and w not in dialogs:
+                fit(w)
+            else:
+                wide, high = min(wide, size[0]), min(high, size[1])
+                X.XMoveResizeWindow(dpy, ctypes.c_ulong(w), (size[0] - wide) // 2, (size[1] - high) // 2, wide, high)
+        elif kind == 22 and w == root.value:    # ConfigureNotify: the outer window changed its size
+            size[:] = struct.unpack_from("2i", cur, 56)
+            for o in windows:
+                fit(o)
+        elif kind in (17, 18) and w in windows:     # DestroyNotify, UnmapNotify
+            windows.remove(w)
+            dialogs.discard(w)
+            focus()
+
+
+def inside(link):
+    subprocess.Popen([sys.executable, "-I", "/run/dubious", "--wm"])
+    profile = HOME + "/profile"
+    os.makedirs(profile + "/chrome")
+    prefs = dict(PREFS, **{"layout.css.devPixelsPerPx": os.environ["SCALE"]})
+    with open(profile + "/user.js", "w") as f:
+        f.writelines(f"user_pref({json.dumps(k)}, {json.dumps(v)});\n" for k, v in prefs.items())
+    with open(profile + "/chrome/userChrome.css", "w") as f:
+        f.write(CHROME_CSS)
+    os.execvp("firefox", ["firefox", "--no-remote", "--profile", profile, *([link] if link else [])])
+
+
+# --- outside ----------------------------------------------------------------------------------------------------
+def sandbox(box, command, scale="1"):
+    return ["bwrap", "--unshare-all", "--new-session", "--die-with-parent", "--clearenv", "--hostname", "dubious",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+            "--symlink", "usr/bin", "/bin", "--ro-bind", "/etc/fonts", "/etc/fonts",
+            "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache", "--proc", "/proc", "--dev", "/dev",
+            "--tmpfs", "/tmp", "--size", str(2 << 30), "--tmpfs", HOME,
+            "--ro-bind", os.path.realpath(__file__), "/run/dubious",
+            "--bind", box + "/net", "/run/net", "--bind", box + "/x", "/tmp/.X11-unix/X" + DISPLAY[1:],
+            "--setenv", "HOME", HOME, "--setenv", "PATH", "/usr/bin", "--setenv", "LANG", "C.UTF-8",
+            "--setenv", "DISPLAY", DISPLAY, "--setenv", "GDK_BACKEND", "x11", "--setenv", "MOZ_ENABLE_WAYLAND", "0",
+            "--setenv", "SCALE", scale, "--chdir", HOME, *command]
+
+
+def run(command, log=subprocess.DEVNULL, xlog=subprocess.DEVNULL, env=None):
+    """start the filter, the nested screen and `command` in the sandbox; clean up when one of them ends"""
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, lambda *_: sys.exit(1))    # through the cleanup below, also at logout
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))    # a crash must not leave its memory in systemd's coredumps
+    try:
+        screens = json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True).stdout)
+        scale = str(next(m["scale"] for m in screens if m["focused"]))
+    except (OSError, ValueError, StopIteration):
+        scale = "1"
+    box = tempfile.mkdtemp(prefix="dubious-", dir=os.environ["XDG_RUNTIME_DIR"])
+    screen = browser = None
+    try:
+        net = Server(box + "/net", Socks)
+        net.filter = Filter()
+        threading.Thread(target=net.serve_forever, daemon=True).start()
+        x = socket.socket(socket.AF_UNIX)
+        x.bind(box + "/x")
+        x.listen()
+        screen = subprocess.Popen(["Xwayland", DISPLAY, "-listenfd", str(x.fileno()), "-nolisten", "unix", "-nolisten",
+                                   "local", "-nolisten", "tcp", "-hidpi", "-shm", "-terminate"],
+                                  pass_fds=[x.fileno()], stdout=xlog, stderr=xlog, env=env)
+        x.close()
+        browser = subprocess.Popen(sandbox(box, command, scale), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        while browser.poll() is None and screen.poll() is None:
+            time.sleep(0.2)
+        return browser.poll()
+    finally:
+        for p in (browser, screen):
+            if p and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        shutil.rmtree(box, ignore_errors=True)
+
+
+def clean(text):
+    """the http(s) link in `text`, or None"""
+    link = text.strip()
+    if re.fullmatch(r"[\w-]+(\.[\w-]+)+([:/?#]\S*)?", link):
+        link = "https://" + link
+    return link if re.fullmatch(r"https?://[^\s/]\S*", link, re.I) else None
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--wm"]:
+        return window_manager()
+    if args[:1] == ["--inside"]:
+        return inside(args[1])
+    if args[:1] in (["-h"], ["--help"]) or len(args) > 1:
+        print(__doc__.strip())
+        return 0
+    link = ""
+    if args:
+        text = args[0]
+        if text == "--clip":
+            text = subprocess.run(["wl-paste", "-n", "-t", "text"], capture_output=True, text=True).stdout
+        link = clean(text)
+        if not link:
+            why = "There is no http(s) link " + ("on the clipboard." if args[0] == "--clip" else "in that.")
+            subprocess.run(["notify-send", "Dubious links", why])
+            print(why, file=sys.stderr)
+            return 1
+    if "DUBIOUS_SCOPE" not in os.environ:   # a memory limit, and apart from the session like the other big apps
+        os.environ["DUBIOUS_SCOPE"] = "1"
+        os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "--slice=app.slice", "--collect", "--quiet",
+                                  f"--unit=app-dubious-{os.getpid()}", "-p", f"MemoryMax={MEMORY}", "-p", "TasksMax=2000",
+                                  sys.executable, os.path.realpath(__file__), *([link] if link else [])])
+    return run(["python3", "-I", "/run/dubious", "--inside", link])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dubious link from the clipboard
+GenericName=Throwaway browser
+Comment=Open the copied link in a fresh, sealed-off Firefox
+Exec=sh -c "exec \\$HOME/.local/bin/dubious --clip"
+Icon=security-low
+Terminal=false
+Categories=Network;
+Keywords=dubious;link;phishing;scam;safe;sandbox;firefox;browser;

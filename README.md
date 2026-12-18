@@ -832,6 +832,18 @@ key is still in Bitwarden.
 
 ---
 
+## Dubious links
+
+`dubious [link]` (launcher: "Dubious links", "Dubious link from the clipboard") opens a throwaway Firefox for
+suspicious links: the installed Firefox in a bubblewrap sandbox with an empty home in RAM, its own clipboard and no
+way to your files, this machine's ports, the LAN or the tailnet. Closing it deletes everything, downloads included.
+`python3 tests/test_dubious.py` proves it from the inside.
+
+It shares the kernel with the system and sites see your IP address: for running a downloaded program use a virtual
+machine. Names are looked up at 1.1.1.1 (else 8.8.8.8), there is no sound, and JavaScript is slower on purpose.
+
+---
+
 ## Notes
 
 - Machine-specific state (`fish_variables`, `micro/buffers`) is

@@ -68,6 +68,16 @@ hl.window_rule({
     workspace = ws.agent .. " silent",
 })
 
+-- The throwaway browser for dubious links (~/.local/bin/dubious): a thick white border that no page
+-- inside can draw or hide, so it is never mistaken for the normal Firefox.
+hl.window_rule({
+    name  = "dubious-links",
+    match = { class = "^(org.freedesktop.Xwayland)$", title = "^Xwayland on :66$" },
+
+    border_size  = 6,
+    border_color = "rgb(ffffff) rgb(ffffff)",
+})
+
 -- Quick-ask Claude (SUPER+D, ~/.config/scripts/claude-ask.sh): floating and
 -- centred on its own special workspace, so SUPER+D can hide it and bring it back.
 hl.window_rule({

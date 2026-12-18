@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dubious links
+GenericName=Throwaway browser
+Comment=A fresh, sealed-off Firefox for suspicious links; everything is gone when it closes
+Exec=sh -c "exec \\$HOME/.local/bin/dubious"
+Icon=security-low
+Terminal=false
+Categories=Network;
+Keywords=dubious;link;phishing;scam;safe;sandbox;firefox;browser;

@@ -13,7 +13,7 @@ PKG_BOOTSTRAP=(git stow base-devel pciutils jq acl python glib2-devel)
 PKG_DESKTOP=(
   hyprland hyprlock hyprpaper hyprpolkitagent
   xdg-desktop-portal-hyprland xdg-desktop-portal-gtk
-  qt5-wayland qt6-wayland xorg-xwayland
+  qt5-wayland qt6-wayland xorg-xwayland bubblewrap
   quickshell swayidle                # the shell (bar, notifications, OSD, launcher)
   cliphist wl-clipboard grim slurp playerctl brightnessctl libnotify
   polkit udisks2 upower xdg-user-dirs
