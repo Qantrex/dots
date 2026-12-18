@@ -54,7 +54,7 @@ class Env:
     def write_thread_stub(self):
         with open(os.path.join(self.bin, "thread"), "w") as f:
             f.write("#!/bin/sh\n[ \"$1 $2\" = 'list --json' ] && cat \"$(dirname \"$0\")/threads.json\" && exit 0\n"
-                    "[ \"$1 $2\" = 'budget --line' ] && { cat \"$(dirname \"$0\")/budget-line\" 2>/dev/null; exit 0; }\n"
+                    "[ \"$1 $2\" = 'budget --line' ] && { echo \"$*\" > \"$(dirname \"$0\")/budget-args\"; cat \"$(dirname \"$0\")/budget-line\" 2>/dev/null; exit 0; }\n"
                     "echo \"thread $*\" >> \"$(dirname \"$0\")/thread.log\"\n")
         os.chmod(os.path.join(self.bin, "thread"), 0o755)
         with open(os.path.join(self.bin, "threads.json"), "w") as f:
@@ -604,10 +604,13 @@ class LeadTest(unittest.TestCase):
         self.assertNotIn("machine budget", out)
         with open(os.path.join(e.bin, "budget-line"), "w") as f:          # the main chat set one: shown apart
             f.write("cap: stop at 20 % of the week until midnight, now 13 % (7 points left)\n")
-        self.assertIn("machine budget (thread budget, for all threads, not this project's): cap: stop at 20 %",
+        self.assertIn("machine budget (thread budget, not this project's share): cap: stop at 20 %",
                       e.run("status").stdout)
         st = json.loads(e.run("status", "--json").stdout)
         self.assertEqual((st["spend"]["budget"], st["machine_budget"][:15]), (10, "cap: stop at 20"))
+        asked = open(os.path.join(e.bin, "budget-args")).read().split()     # only caps that limit this project
+        self.assertEqual(asked[:3], ["budget", "--line", "--for"])
+        self.assertTrue(asked[3].startswith("/"), asked)
 
     def test_budget_thresholds_reach_the_main_chat_once_each(self):
         e = self.e

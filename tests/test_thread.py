@@ -3401,6 +3401,130 @@ class BudgetTest(WatchBase):
         self.e.run("watch")
         self.assertEqual(len(typed()), 4)
 
+    def place(self, name, folder, vs=""):
+        """Put a thread into a folder (the stub's are all in /tmp)."""
+        f = os.path.join(self.e.threads, name + ".md")
+        text = open(f).read().replace("folder: /tmp", f"folder: {folder}" + (f"\norigin: bare\nvs: {vs}" if vs else ""))
+        open(f, "w").write(text)
+
+    def scoped(self):
+        """A repo with a worktree outside it; a works in the repo, b in the worktree, c elsewhere, d bare on it."""
+        repo, tree = os.path.join(self.e.dir, "demo"), os.path.join(self.e.dir, "elsewhere", "tree")
+        os.makedirs(os.path.join(repo, "sub"))
+        git = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", *a],
+                                        capture_output=True, check=True)
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "x")
+        git("worktree", "add", "-q", tree)
+        os.makedirs(repo + "-other")
+        for n in ("c", "d"):
+            self.e.state(n, "s-" + n, progress="1/4 working")
+        self.place("a", os.path.join(repo, "sub"))
+        self.place("b", tree)
+        self.place("c", repo + "-other")                                    # the same start of the name is not inside
+        self.place("d", "/tmp", vs=repo)
+        return repo
+
+    def fails(self, *args):
+        r = subprocess.run([sys.executable, THREAD, "budget", *args], capture_output=True, text=True, env=self.e.env)
+        self.assertNotEqual(r.returncode, 0, args)
+        return r.stderr
+
+    def test_a_cap_only_for_a_folder_leaves_every_other_thread_alone(self):
+        repo = self.scoped()
+        self.meter(13, five=40)
+        self.e.run("budget", "stop", "75")
+        self.e.run("budget", "stop", "50", "5h", "--resume", "--until", "23:58", "--note", "only this one")
+        out = self.e.run("budget", "stop", "50", "5h", "--resume", "--until", "23:58", "--note", "only this one",
+                         "--only", repo)
+        self.assertIn("now: a, b. All other threads go on", out)
+        self.e.run("budget", "off", "5h", "--only", "all")                  # the one for everyone goes, the other stays
+        self.assertEqual((self.cap()["percent"], self.cap("5h")["only"], self.cap("5h")["note"]),
+                         (75, [os.path.realpath(repo)], "only this one"))
+        self.assertIn("limits now: a, b\n", self.e.run("budget"))
+        self.assertIn("cap only for ~/demo: pause at 50 %", self.e.run("progress", "--brief"))
+        self.assertNotIn("Budget", self.step("a"))
+        self.meter(13, five=51)
+        self.assertNotIn("Budget", self.step("c"))
+        self.assertIn("Budget pause", self.step("a"))
+        self.assertIn("Budget pause", self.step("b"))                       # a worktree of the repo, elsewhere
+        self.assertNotIn("Budget", self.step("c", "3/4"))
+        news = [l for l in self.inbox() if " budget " in l]                 # (d's window is closed: the watch says so)
+        self.assertEqual(len(news), 1, news)
+        self.assertIn("cap passed only for ~/demo, all other threads go on", news[0])
+        told = json.load(open(os.path.join(self.e.dir, "state", "agentic", "budget-told.json")))
+        self.assertEqual(sorted(told["caps"][self.cap("5h")["id"]]["paused"]), ["a", "b"])
+        j = json.loads(self.e.run("budget", "--json"))
+        self.assertEqual([b.get("stopped") for b in j["budgets"]], [None, ["a", "b"]])
+        self.assertEqual(j["budget"]["meter"], "week")                      # night's default end: a cap for everyone
+        line = lambda who: self.e.run("budget", "--line", "--for", who)
+        self.assertNotIn("5-hour", line("c"))
+        self.assertIn("of the week", line("c"))
+        for who in ("a", "d", repo, "c," + repo):                           # d: a review run of it
+            self.assertIn("5-hour", line(who), who)
+        self.meter(76, five=51)                                             # the one for everyone still reaches all
+        for n in ("a", "c"):
+            self.assertIn("of the week", self.step(n, "3/4"))
+
+    def test_caps_for_different_threads_stand_side_by_side_and_the_lowest_decides(self):
+        repo = self.scoped()
+        self.meter(13, five=20)
+        for args in (["70"], ["50", "--only", repo], ["30", "--only", "a"], ["40", "--only", "c"]):
+            self.e.run("budget", "stop", args[0], "5h", *args[1:], "--resume", "--until", "23:58")
+        caps = lambda: sorted(c["percent"] for c in json.load(open(self.file))["caps"])
+        self.assertEqual(caps(), [30, 40, 50, 70])
+        self.e.run("budget", "stop", "45", "5h", "--only", "c", "--until", "23:58")
+        self.assertEqual(caps(), [30, 45, 50, 70])                          # the same scope: replaced
+        self.meter(13, five=55)
+        warn = self.step("a")
+        self.assertEqual(warn.count("Budget"), 1)                           # under two passed ones: one, the lowest
+        self.assertIn("pause at 30 %", warn)
+        self.assertIn("pause at 50 %", self.step("b"))
+        self.assertIn("stop at 45 %", self.step("c"))
+        self.assertIn("No such budget", self.fails("off", "5h", "--only", "b"))
+        self.e.run("budget", "off", "5h", "--only", "c")
+        self.assertEqual(caps(), [30, 50, 70])
+        self.e.run("budget", "stop", "80", "--only", "a,c", "--until", "23:58")
+        self.e.run("budget", "off", "--only", "c,a")                        # any order
+        self.assertEqual(caps(), [30, 50, 70])
+        for bad in (["stop", "50", "--only", "nobody"], ["stop", "50", "--only", repo + "/no"], ["stop", "50", "--only", ""],
+                    ["spend", "90", "--until", "23:58", "--only", "a"], ["off", "--only"]):
+            self.fails(*bad)
+        self.assertEqual(caps(), [30, 50, 70])
+
+    def test_lifting_or_raising_a_cap_continues_whom_it_paused_unless_another_one_holds_them(self):
+        self.threads([("a", "1/4 working", "idle"), ("b", "1/4 working", "idle")])
+        for i in range(2):
+            with open(os.path.join(self.e.dir, f"screen-{i}"), "w") as f:
+                f.write("done\n❯ \n")
+        tmux, sent = os.path.join(self.bin, "tmux"), os.path.join(self.e.dir, "sent")
+        body = open(tmux).read().replace("#!/bin/sh\n", f'#!/bin/sh\n[ "$1" = send-keys ] && echo "$*" >> {sent}\n'
+                                         'for last; do :; done\n', 1).replace('"${4#%}"', '"${last#%}"')
+        open(tmux, "w").write(body)
+
+        def typed():
+            self.e.run("watch")
+            try:
+                return [l.split()[2] for l in open(sent) if "raised or lifted" in l]
+            except OSError:
+                return []
+        self.meter(13, five=55)
+        for n in ("a", "b"):
+            self.e.run("budget", "stop", "50", "5h", "--only", n, "--resume", "--until", "23:58")
+            self.assertIn("Budget pause", self.step(n))
+        self.assertEqual(typed(), [])
+        self.assertIn("continued at the next `thread watch` unless another cap holds them: a",
+                      self.e.run("budget", "stop", "52", "5h", "--only", "a", "--resume", "--until", "23:58"))
+        self.assertEqual(typed(), [])                                       # raised, and still passed
+        self.e.run("budget", "stop", "90", "5h", "--only", "a", "--resume", "--until", "23:58")
+        self.assertEqual(typed(), ["%0"])
+        self.e.run("budget", "stop", "10", "--only", "b", "--until", "23:58")
+        self.e.run("budget", "off", "5h", "--only", "b")
+        self.assertEqual(typed(), ["%0"])                                   # the weekly one holds b
+        self.e.run("budget", "off")
+        self.assertEqual(typed(), ["%0", "%1"])
+        self.assertEqual(typed(), ["%0", "%1"])                             # once
+
 
 def turn_end(sec, uid, ms=60000):
     return {"type": "system", "subtype": "turn_duration", "durationMs": ms, "timestamp": iso(sec), "uuid": uid}

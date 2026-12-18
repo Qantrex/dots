@@ -899,11 +899,13 @@ def thread_list():
         return []
 
 
-def machine_budget():
-    """The usage budget for the whole machine (`thread budget`, set by the main chat) as one line, or "".
+def machine_budget(p):
+    """The usage budget the main chat set (`thread budget`) as one line, or "": only the caps that limit this
+    project's threads, since a cap can be for another project alone.
     Shown beside the project's budget: but never merged with it: that one is the project's share of a week."""
     try:
-        return subprocess.run(["thread", "budget", "--line"], capture_output=True, text=True,
+        return subprocess.run(["thread", "budget", "--line", "--for", ",".join([p.repo, *sorted(project_threads(p))])],
+                              capture_output=True, text=True,
                               timeout=20).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -1065,7 +1067,7 @@ def cmd_status(args):
     out = {"project": p.name, "file": p.path, "lead": p.lead, "lead_state": (lead or {}).get("state", "not started"),
            "gate": gate_in(p), "base_ahead": int(ahead) if ahead else 0, "branches": rows,
            "unplanned": unplanned, "threads_without_row": loose, "landed": landed, "stops": stops, "ci_today": ci_runs,
-           "spend": sp, "machine_budget": machine_budget() or None,
+           "spend": sp, "machine_budget": machine_budget(p) or None,
            "plan": plan_total(p, {r["branch"]: r["state"] for r in rows}), "warnings": warnings}
     if as_json:
         print(json.dumps(out, indent=1))
@@ -1093,7 +1095,7 @@ def cmd_status(args):
     print(f"spend since {sp['since']}: {sp['week_percent']:g} % of a week ({sp['sessions']} sessions)"
           + (f", budget {sp['budget']:g} % ({100 * sp['week_percent'] / sp['budget']:.0f} % of it)" if sp["budget"] else ""))
     if out["machine_budget"]:
-        print(f"machine budget (thread budget, for all threads, not this project's): {out['machine_budget']}")
+        print(f"machine budget (thread budget, not this project's share): {out['machine_budget']}")
     if ci_runs is not None:
         print(f"CI today: {ci_runs} run(s) on this machine")
     for w in warnings:
@@ -1576,8 +1578,8 @@ def cmd_stopped(args):
 def budget_paused():
     """Threads a budget cap with --resume paused: `thread watch` continues them by itself."""
     try:
-        caps = json.load(open(os.path.join(STATE, "agentic", "budget-told.json"))).get("caps") or {}
-        return {n for c in caps.values() for n in (c.get("paused") or {})}
+        told = json.load(open(os.path.join(STATE, "agentic", "budget-told.json")))
+        return {n for c in (told.get("caps") or {}).values() for n in (c.get("paused") or {})} | set(told.get("lifted") or {})
     except (OSError, ValueError, AttributeError):
         return set()
 

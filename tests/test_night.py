@@ -257,6 +257,27 @@ class Night(unittest.TestCase):
         self.night("check", at=300 + 20 * 60)
         self.assertEqual(self.called()[-1], "systemctl suspend")
 
+    def test_a_cap_for_some_threads_only_holds_the_night_once_it_stopped_one(self):
+        week = {"kind": "stop", "meter": "week", "percent": 50.0, "until": T0 + 4 * 3600, "only": ["/x"], "stopped": []}
+        cap = {"kind": "stop", "meter": "5h", "percent": 50.0, "until": T0 + 9 * 3600, "only": ["/x"], "stopped": []}
+        def budget():
+            with open(self.budget, "w") as f:
+                json.dump({"budgets": [week, cap], "budget": None, "meter": {"5h": 60.0, "5h_at": T0 + 3 * 3600}}, f)
+        budget()
+        self.night()
+        self.assertIn("06:00", self.state()["until_text"])         # nor is its end the night's
+        self.sessions(busy=())
+        cap["stopped"] = ["a"]
+        budget()
+        self.night("check", at=300)
+        self.night("check", at=300 + 20 * 60)
+        self.assertNotIn("systemctl suspend", self.called())       # a waits for the reset
+        cap["stopped"] = []
+        budget()
+        self.night("check", at=300 + 25 * 60)
+        self.night("check", at=300 + 46 * 60)
+        self.assertEqual(self.called()[-1], "systemctl suspend")   # it stopped nobody
+
     def test_claude_agents_failing_never_ends_the_night_early(self):
         self.night()
         with open(self.agents, "w") as f:

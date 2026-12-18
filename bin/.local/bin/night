@@ -152,10 +152,10 @@ def budget():
 
 def default_until(t):
     """The end of the thread budget's cap when it ends within 14 h, else the next 06:00. A cap on the 5-hour
-    meter doesn't count: when it ends, work goes on."""
+    meter doesn't count: when it ends, work goes on. Nor does one for some threads only (`--only`)."""
     try:
         b = budget()
-        caps = [c for c in b.get("budgets") or [] if c.get("meter") != "5h"] if "budgets" in b else [b.get("budget") or {}]
+        caps = [c for c in b.get("budgets") or [] if c.get("meter") != "5h" and not c.get("only")] if "budgets" in b else [b.get("budget") or {}]
         until = max([float(c.get("until") or 0) for c in caps] or [0])
         if t < until <= t + 14 * 3600:
             return until
@@ -168,13 +168,15 @@ def five_hour_reset(t, until):
     """When the 5-hour window resets, if it is (nearly) used up and resets before the night's end, else None.
     Sessions the limit cut off look idle, but nothing resumes them by itself after the reset. A `thread budget`
     stop cap on the 5-hour meter stops the threads at its own percent, so it counts as used up there
-    (2026-12-04: a 90 % cap until the reset, and night would have slept through it at 85 to 94 %)."""
+    (2026-12-04: a 90 % cap until the reset, and night would have slept through it at 85 to 94 %). A cap for some
+    threads only counts once it has stopped one of them: otherwise nobody waits for the reset."""
     b = budget()
     m = b.get("meter") or {}
     try:
         used, at = float(m.get("5h") or 0), float(m.get("5h_at") or 0)
         full = min([FIVE_HOUR_FULL] + [float(c["percent"]) for c in b.get("budgets") or []
-                                       if c.get("kind") == "stop" and c.get("meter") == "5h"])
+                                       if c.get("kind") == "stop" and c.get("meter") == "5h"
+                                       and (not c.get("only") or c.get("stopped"))])
     except (TypeError, ValueError, KeyError):
         return None
     return at if used >= full and t < at < until else None

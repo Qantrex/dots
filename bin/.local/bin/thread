@@ -113,14 +113,21 @@
                                              the owner's words (never by a thread): `stop <X|+X> [5h] [--until
                                              <when>]` caps the weekly meter (5h: the 5-hour one) at X % (+X:
                                              X points above now), until midnight unless --until; `spend <X|+X>
-                                             [5h] --until <when>` is a target to use by then; `off [week|5h]`.
-                                             One per meter, both can hold at once. --note keeps the owner's words. Read from the meters in usage.log (the
+                                             [5h] --until <when>` is a target to use by then; `off [week|5h]
+                                             [--only <who>]`. --note keeps the owner's words.
+                                             `stop ... --only <folder or thread>[,...]` limits only those threads (a
+                                             folder: every thread in it or in a worktree of its repo, also ones started
+                                             later); the others get no pause, warning or mention. Any number of
+                                             caps hold side by side, one per meter and scope; a thread under
+                                             several follows the lowest. They count from the thread's next step,
+                                             and lifting or raising one continues whom it paused. Read from the meters in usage.log (the
                                              status line writes them). Past a cap or a reached target, each
                                              thread gets one warning line at its next `thread step` and the
                                              main chat one [needs] line per crossing; under a spend target
                                              the main chat hears once when 3 points or more are left in the
                                              last hour (at most the last quarter) before the deadline.
-                                             `thread progress` and the status line show it; --line, --json.
+                                             `thread progress` and the status line show it; --line, --json
+                                             (--line --for <folder or thread>[,...]: only the caps that limit those).
                                              `stop ... --resume` pauses instead: past the cap each thread ends
                                              its turn at its next step, and `thread watch` continues each with
                                              one message once the meter has reset, until the cap ends.
@@ -1730,8 +1737,8 @@ def cmd_progress(args):
 
 # The usage budget for the whole machine, set by the main chat from the owner's words (consult 2026-11-29,
 # finding 2: caps went to every thread as messages and lived only in the main chat's context). Caps and spend
-# targets in one file, at most one per meter (2026-12-04: the owner wanted a weekly cap and a 5-hour one at once,
-# and the second replaced the first), each measured against the plan's own meters, which the status line appends to usage.log
+# targets in one file, at most one per meter and scope (2026-12-04: the owner wanted a weekly cap and a 5-hour one at
+# once, and the second replaced the first; 2026-12-18: caps for some threads only, so the others keep room), each measured against the plan's own meters, which the status line appends to usage.log
 # ("<time> <5h %> <5h reset> <7d %> <7d reset>"). A project's share of a week is `lead`'s budget:, kept apart.
 STATE_DIR = os.path.dirname(PROGRESS)
 BUDGET = os.path.join(STATE_DIR, "budget.json")
@@ -1742,17 +1749,23 @@ METERS = {"week": "the week", "5h": "the 5-hour window"}
 ROOM_MIN = 3            # points left under a spend target that are worth telling the main chat
 ROOM_BEFORE = 3600      # told at most this long before the deadline, and only in the last quarter of the span
 BUDGET_USAGE = ('thread budget                                      the budget and the meters\n'
-                'thread budget stop <X|+X> [5h] [--until <when>] [--resume] [--note "<owner\'s words>"]\n'
+                'thread budget stop <X|+X> [5h] [--until <when>] [--resume] [--only <who>] [--note "<owner\'s words>"]\n'
                 'thread budget spend <X|+X> [5h] --until <when> [--note "<owner\'s words>"]\n'
-                'thread budget off [week|5h]                        all of them, or the one on that meter\n'
+                'thread budget off [week|5h] [--only <who>]         all of them, those on that meter or of that scope\n'
                 '  X: % of the weekly meter (5h: of the 5-hour one); +X: X points above the reading now.\n'
                 '  when: HH:MM (the next one), YYYY-MM-DD [HH:MM], midnight, or reset (the meter\'s reset).\n'
-                '  A cap ends at midnight unless --until says otherwise. One per meter: a new one on the same meter\n'
-                '  replaces it, one on the other meter is added.\n'
+                '  A cap ends at midnight unless --until says otherwise. One per meter and scope: a new one replaces only\n'
+                '  the one with the same meter and the same --only. A thread under several caps follows the lowest.\n'
                 '  --resume (a cap): threads pause at their next step once it is passed, and `thread watch` continues\n'
-                '  each with one message after the meter\'s reset, until the cap ends (so not --until reset).')
+                '  each with one message after the meter\'s reset, until the cap ends (so not --until reset).\n'
+                '  --only (a cap): folders or thread names, comma-separated. A folder means every thread in it or in a\n'
+                '  worktree of its repo, now and later. All other threads go on as if there were no cap. `off --only all`\n'
+                '  lifts only the cap for everyone. Bare and review runs take no steps, so no cap pauses them.\n'
+                '  Threads a --resume cap paused go on when it is raised or lifted, at the next `thread watch` (5 min).')
 RESUME_TEXT = ("The usage window has reset, so the budget pause is over. Continue where you stopped: read your state "
                "file and go on with the next step.")
+LIFTED_TEXT = ("The usage cap that paused you was raised or lifted. Continue where you stopped: read your state file and "
+               "go on with the next step.")
 
 
 def meter(now=None):
@@ -1946,7 +1959,7 @@ def load_budgets(now=None):
                 out.append(c)
         except (KeyError, TypeError, ValueError):
             pass
-    return sorted(out, key=lambda c: (c["meter"] != "week", c["until"]))
+    return sorted(out, key=lambda c: (c["meter"] != "week", bool(c.get("only")), c["until"]))
 
 
 def write_caps(caps):
@@ -1967,12 +1980,72 @@ def when_text(ts, now):
     return datetime.fromtimestamp(ts).strftime("%H:%M" if ts - now < 86400 - 60 else "%a %H:%M")
 
 
+def cap_places(fm):
+    """The folders a thread counts for under a cap's scope: its own, the repo its worktree belongs to, and what a
+    bare or review run looks at."""
+    out = []
+    for f in (fm.get("folder"), fm.get("vs")):
+        if not f:
+            continue
+        f = os.path.realpath(os.path.expanduser(f))
+        out.append(f)
+        d = f
+        while d != "/" and not os.path.lexists(os.path.join(d, ".git")):
+            d = os.path.dirname(d)
+        try:                                        # a worktree's .git is a file: "gitdir: <repo>/.git/worktrees/<x>"
+            m = re.match(r"gitdir: (.+)/\.git/worktrees/", open(os.path.join(d, ".git"), encoding="utf-8").read())
+        except (OSError, UnicodeDecodeError):
+            m = None
+        if m:
+            out.append(os.path.realpath(m.group(1)))
+    return out
+
+
+def cap_covers(b, name="", fm=None):
+    """Does this cap limit that thread? One without --only limits every thread."""
+    only = b.get("only")
+    if not only or name and name in only:
+        return True
+    fm = fm or (read(name)[0] if name else None) or {}
+    return any(p == o or p.startswith(o.rstrip("/") + "/") for o in only if o.startswith("/") for p in cap_places(fm))
+
+
+def cap_who(b):
+    """Whom a cap limits, in words; "" for all threads."""
+    return ", ".join(o.replace(HOME + "/", "~/", 1) if o.startswith("/") else o for o in b.get("only") or [])
+
+
+def cap_scope(text, gone=False):
+    """--only's value as it is stored: real folder paths and names of threads that exist (`gone`: or did, to lift)."""
+    out = []
+    for o in filter(None, (x.strip() for x in text.split(","))):
+        if "/" in o or o in (".", "~"):
+            f = os.path.realpath(os.path.expanduser(o))
+            if not gone and not os.path.isdir(f):
+                sys.exit(f"--only: no folder {o}")
+            out.append(f)
+        elif gone or read(slug(o))[0] is not None:
+            out.append(slug(o))
+        else:
+            sys.exit(f"--only: no thread '{o}' (a folder needs a path, e.g. ~/Projects/{o})")
+    if not out:
+        sys.exit("--only needs a folder or a thread name; leave it out to limit every thread.")
+    return list(dict.fromkeys(out))
+
+
+def cap_limits(b):
+    """The running threads a scoped cap limits now. Bare runs take no steps, so nothing pauses them."""
+    return sorted(t["name"] for t in all_threads() if t.get("status") == "running" and t.get("origin") != "bare"
+                  and cap_covers(b, t["name"], t))
+
+
 def budget_line(b, m, now=None):
-    """One line: what the budget is and how close the meter is."""
+    """One line: what the budget is, whom it limits and how close the meter is."""
     now = now or time.time()
-    what = (f"cap: pause at {b['percent']:g} % of {METERS[b['meter']]} and resume at its reset, until "
+    cap = f"cap only for {cap_who(b)}" if b.get("only") else "cap"
+    what = (f"{cap}: pause at {b['percent']:g} % of {METERS[b['meter']]} and resume at its reset, until "
             f"{when_text(b['until'], now)}" if b.get("resume") else
-            f"cap: stop at {b['percent']:g} % of {METERS[b['meter']]} until {when_text(b['until'], now)}"
+            f"{cap}: stop at {b['percent']:g} % of {METERS[b['meter']]} until {when_text(b['until'], now)}"
             if b["kind"] == "stop" else
             f"spend: up to {b['percent']:g} % of {METERS[b['meter']]} by {when_text(b['until'], now)}")
     if m:
@@ -2018,14 +2091,15 @@ def budget_check(name="", now=None):
         warns = []
         with open(BUDGET_TOLD + ".lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            bs = load_budgets(now)                              # again: one may have been set or lifted since
             try:
                 told = json.load(open(BUDGET_TOLD, encoding="utf-8"))
             except (OSError, ValueError):
                 told = {}
             if "id" in told:                                    # one cap's record, from before 2026-12-04
                 told = {"caps": {told["id"]: {k: told.get(k) for k in ("main", "threads", "room")}}}
-            old = told.get("caps") or {}
-            told = {"caps": {}}
+            old, hits = told.get("caps") or {}, {}
+            told = dict(told, caps={})
             for b in bs:
                 t = old.get(b.get("id")) or {"main": False, "threads": [], "room": False}
                 t["threads"] = t.get("threads") or []
@@ -2039,23 +2113,31 @@ def budget_check(name="", now=None):
                         t["room"] = budget_tell(f"room left under the spend target: {line}")
                     continue
                 back = datetime.fromtimestamp(m[b["meter"] + "_at"]).strftime("%H:%M")
+                who = f"cap passed only for {cap_who(b)}, all other threads go on: its" if b.get("only") else "cap passed,"
                 if not t.get("main"):
                     t["main"] = budget_tell(
-                        f"cap passed, threads pause at their next `thread step` and `thread watch` continues each "
+                        f"{who} threads pause at their next `thread step` and `thread watch` continues each "
                         f"after the reset at {back}; leave them paused until then: {line}"
                         if b.get("resume") else
+                        f"{who} threads are warned at their next `thread step`: {line}"
+                        if b.get("only") else
                         ("cap passed" if b["kind"] == "stop" else "spend target reached")
                         + f": {line}. Threads are warned at their next `thread step`.")
-                if name and name not in t["threads"] and b.get("resume"):
+                if name and not cap_covers(b, name):
+                    continue
+                if name and name not in t["threads"]:
                     t["threads"].append(name)
+                    hits.setdefault(b["meter"], []).append((b["percent"], not b.get("resume"), len(told["caps"]), b, t, line, back))
+            for of_meter in hits.values():          # under several caps on one meter: the lowest decides
+                *_, b, t, line, back = min(of_meter)
+                if b.get("resume"):
                     t.setdefault("paused", {})[name] = m[b["meter"] + "_at"]
                     warns.append(f"Budget pause: the owner's cap is passed ({line}). Finish or park this step now, "
                                  f"write where you are and what comes next into your state file, start nothing new "
                                  f"(no background work), and end your turn with a one-line summary that says the "
                                  f"budget paused you. `thread watch` continues you with one message after the "
                                  f"reset at {back}.")
-                elif name and name not in t["threads"]:
-                    t["threads"].append(name)
+                else:
                     warns.append(f"Budget: {'the owner' + chr(39) + 's cap' if b['kind'] == 'stop' else 'the spend target'}"
                                  f" is passed ({line}). Finish or park this step, update your state file, and stop "
                                  f"with a one-line summary that says the budget stopped you. The main chat knows.")
@@ -2090,34 +2172,43 @@ def told_update(fn):
 def budget_resume(ag, wins, now=None):
     """At `thread watch`: under a --resume cap, each thread its pause reached is continued with one message once
     the meter's reset time it saw has passed (not on a reading of 0: the status line may already have written the
-    new window's first points), while the cap is in force and no other cap is passed. Only the paused names, never
+    new window's first points), while the cap is in force and no cap that limits it is passed. Only the paused names, never
     other threads. Sent outside the lock, since typing takes seconds and every `thread step` waits on it; a
     thread with a dialog open or no room yet is tried again at the next watch. Never fails the watch."""
     try:
         now = now or time.time()
         bs, m = load_budgets(now), meter(now)
         caps = {b["id"]: b for b in bs if b.get("resume") and b.get("id")}
-        if not caps or not m or any(b["kind"] == "stop" and m[b["meter"]] >= b["percent"] for b in bs):
+        try:
+            lifted = json.load(open(BUDGET_TOLD, encoding="utf-8")).get("lifted")
+        except (OSError, ValueError, AttributeError):
+            lifted = None
+        if not (caps or lifted) or not m:
             return
+        passed = [b for b in bs if b["kind"] == "stop" and m[b["meter"]] >= b["percent"]]
 
         def take(told):
             due = []
             for cid in caps:
                 paused = (told["caps"].get(cid) or {}).get("paused") or {}
                 for n, at in list(paused.items()):
-                    if now >= at:
+                    if now >= at and not any(cap_covers(b, n) for b in passed):
                         due.append((cid, n, at))
                         del paused[n]
+            waits = told.get("lifted") or {}                # their cap was raised or lifted: no reset to wait for
+            for n in [n for n in waits if not any(cap_covers(b, n) for b in passed)]:
+                due.append(("", n, waits.pop(n)))
             return due
         due = told_update(take)
-        resumed, again, lost = [], [], []
+        resumed, again, lost, freed = [], [], [], {n for cid, n, _ in due if not cid}
         for cid, n, at in due:
             fm = read(n)[0]
             prog = re.match(r"(\d+)/(\d+)", (fm or {}).get("progress", ""))
             if fm is None or fm.get("origin") == "bare" or (prog and prog.group(1) == prog.group(2)) \
                     or live_state(fm, ag, wins) == "working":
                 continue                       # gone, a bare run, finished, or already working again
-            r = subprocess.run([sys.executable, os.path.realpath(__file__), "resume", n, "--", RESUME_TEXT],
+            r = subprocess.run([sys.executable, os.path.realpath(__file__), "resume", n, "--",
+                                RESUME_TEXT if cid else LIFTED_TEXT],
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
             if r.returncode == 0:
                 resumed.append(n)
@@ -2126,10 +2217,11 @@ def budget_resume(ag, wins, now=None):
             else:
                 again.append((cid, n, at))
         if again:
-            told_update(lambda told: [told["caps"].setdefault(cid, {}).setdefault("paused", {}).__setitem__(n, at)
-                                      for cid, n, at in again])
+            told_update(lambda told: [(told["caps"].setdefault(cid, {}).setdefault("paused", {}) if cid
+                                       else told.setdefault("lifted", {})).__setitem__(n, at) for cid, n, at in again])
         if resumed or lost:
-            budget_tell(("the usage window reset: " + (f"continued {', '.join(resumed)} with one message each"
+            why = "the cap was raised or lifted" if freed.issuperset(resumed + lost) else "the usage window reset"
+            budget_tell((f"{why}: " + (f"continued {', '.join(resumed)} with one message each"
                                                         if resumed else "")
                          + ("; " if resumed and lost else "")
                          + (f"the message to {', '.join(lost)} is typed but not sent (look at it)" if lost else "")),
@@ -2138,6 +2230,26 @@ def budget_resume(ag, wins, now=None):
             _budget_log({"event": "resumed", "thread": n})
     except Exception:
         return
+
+
+def swap_caps(gone, caps):
+    """Write the caps without those replaced or taken off: whom a --resume one paused waits no longer for the reset,
+    and `thread watch` continues them once no other cap that limits them is passed. Returns their names. Under the
+    lock, so that no `thread step` in between drops the names with the cap's record."""
+    def move(told):
+        write_caps(caps)
+        names = {}
+        for b in gone:
+            names.update((told["caps"].pop(b.get("id"), None) or {}).get("paused") or {})
+        if names:
+            told.setdefault("lifted", {}).update(names)
+        return sorted(names)
+    return told_update(move)
+
+
+def lifted_note(names):
+    return f"\nPaused until now, continued at the next `thread watch` unless another cap holds them: {', '.join(names)}" \
+        if names else ""
 
 
 def mark_told(cap_id):
@@ -2164,13 +2276,27 @@ def cmd_budget(args):
     m = meter(now)
     if not args or args[0] in ("--line", "--json"):
         bs = load_budgets(now)
+        if "--for" in args[:-1]:                        # only the caps that limit one of these threads or folders
+            whom = [x.strip() for x in args[args.index("--for") + 1].split(",") if x.strip()]
+            bs = [b for b in bs if any(cap_covers(b, fm={"folder": x}) if "/" in x else cap_covers(b, x) for x in whom)]
         if args and args[0] == "--json":                # "budget": the one that ends last (night's default end)
-            print(json.dumps({"budgets": bs, "budget": max(bs, key=lambda c: c["until"]) if bs else None,
+            try:                                        # "stopped": whom a scoped cap has stopped in this crossing
+                told = json.load(open(BUDGET_TOLD, encoding="utf-8")).get("caps") or {}
+            except (OSError, ValueError, AttributeError):
+                told = {}
+            for b in bs:
+                if b.get("only"):
+                    t = told.get(b.get("id")) or {}
+                    b["stopped"] = sorted({*(t.get("threads") or []), *(t.get("paused") or {})})
+            every = [c for c in bs if not c.get("only")]
+            print(json.dumps({"budgets": bs, "budget": max(every, key=lambda c: c["until"]) if every else None,
                               "meter": m, "line": budgets_line(bs, m, now) if bs else None}))
         elif args:
             print(budgets_line(bs, m, now) if bs else "", end="\n" if bs else "")
         else:
-            print("\n".join("Budget " + budget_line(b, m, now) for b in bs) if bs else "No budget set.")
+            print("\n".join("Budget " + budget_line(b, m, now)
+                            + (f"\n  limits now: {', '.join(cap_limits(b)) or 'no running thread'}" if b.get("only") else "")
+                            for b in bs) if bs else "No budget set.")
             if m:
                 print(f"Meters: week {m['week']:g} % (resets {datetime.fromtimestamp(m['week_at']):%a %H:%M}), "
                       f"5 h {m['5h']:g} % (resets {datetime.fromtimestamp(m['5h_at']):%H:%M})")
@@ -2181,14 +2307,22 @@ def cmd_budget(args):
         sys.exit("Only the main chat sets the budget, from the owner's words. Tell it (SendMessage main-chat).")
     kind, rest = args[0], args[1:]
     if kind == "off":
-        if rest and (len(rest) > 1 or rest[0] not in METERS):
+        which = rest.pop(0) if rest and rest[0] in METERS else None
+        if rest and (len(rest) != 2 or rest[0] != "--only"):
             sys.exit(BUDGET_USAGE)
-        keep = [c for c in load_budgets(now) if rest and c["meter"] != rest[0]]
-        write_caps(keep)
-        _budget_log({"event": "off", **({"meter": rest[0]} if rest else {})})
-        print("\n".join(["Budget " + budget_line(c, m, now) for c in keep]) if keep else "No budget any more.")
+        only = None if not rest else [] if rest[1].strip() == "all" else cap_scope(rest[1], gone=True)
+        every = load_budgets(now)
+        off = [c for c in every if (not which or c["meter"] == which)
+               and (only is None or set(c.get("only") or []) == set(only))]
+        if every and not off:
+            sys.exit("No such budget. There is:\n" + "\n".join("Budget " + budget_line(c, m, now) for c in every))
+        keep = [c for c in every if c not in off]
+        names = swap_caps(off, keep)
+        _budget_log({"event": "off", **({"meter": which} if which else {}), **({"only": only} if only is not None else {})})
+        print(("\n".join(["Budget " + budget_line(c, m, now) for c in keep]) if keep else "No budget any more.")
+              + lifted_note(names))
         return
-    note, until, which, pct, resume = "", None, "week", None, False
+    note, until, which, pct, resume, only = "", None, "week", None, False, None
     i = 0
     while i < len(rest):
         a = rest[i]
@@ -2196,8 +2330,10 @@ def cmd_budget(args):
             resume = True
             i += 1
             continue
-        if a in ("--note", "--until") and i + 1 < len(rest):
-            if a == "--note":
+        if a in ("--note", "--until", "--only") and i + 1 < len(rest):
+            if a == "--only":
+                only = rest[i + 1]
+            elif a == "--note":
                 note = " ".join(rest[i + 1].split())[:200]
             else:
                 until = rest[i + 1]
@@ -2210,7 +2346,8 @@ def cmd_budget(args):
         else:
             sys.exit(BUDGET_USAGE)
         i += 1
-    if kind not in ("stop", "spend") or pct is None or (kind == "spend" and not until) or (resume and kind != "stop"):
+    if kind not in ("stop", "spend") or pct is None or (kind == "spend" and not until) \
+            or ((resume or only is not None) and kind != "stop"):
         sys.exit(BUDGET_USAGE)
     if resume and until and until.strip().lower() == "reset":
         sys.exit("--resume continues the threads after the reset, so the cap has to last past it: give --until a "
@@ -2229,8 +2366,12 @@ def cmd_budget(args):
         b["note"] = note
     if resume:
         b["resume"] = True
-    others = [c for c in load_budgets(now) if c["meter"] != which]
-    write_caps(others + [b])
+    if only is not None:
+        b["only"] = cap_scope(only)
+    every = load_budgets(now)
+    old = [c for c in every if c["meter"] == which and set(c.get("only") or []) == set(b.get("only") or [])]
+    others = [c for c in every if c not in old]
+    names = swap_caps(old, others + [b])
     _budget_log(dict(b, event="set"))
     passed = m and m[which] >= b["percent"]
     if passed:            # the main chat sets it and reads this: no inbox line for this crossing
@@ -2243,7 +2384,9 @@ def cmd_budget(args):
              "message after the reset; you get one inbox line." if resume else
              ". Threads are warned at their next step once it is passed; you get one inbox line." if kind == "stop"
              else ". You get one inbox line if room is left near the deadline, and threads are warned if it is "
-                  "reached."))
+                  "reached.")
+          + (f" It limits only {cap_who(b)}, now: {', '.join(cap_limits(b)) or 'no running thread'}. All other "
+             "threads go on." if b.get("only") else "") + lifted_note(names))
 
 
 def _budget_log(e):
