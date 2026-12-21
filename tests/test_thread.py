@@ -1149,6 +1149,20 @@ class BackgroundStallTest(ProcWatchBase):
         self.e.run("watch")
         self.assertEqual(self.bar()["demo"]["state"], "working")
 
+    def test_work_that_moves_for_a_moment_and_stalls_again_is_stuck_again(self):
+        go, stop = os.path.join(self.e.dir, "go"), os.path.join(self.e.dir, "stop")
+        self.thread_running(f"while [ ! -e {go} ]; do sleep 2; done; while [ ! -e {stop} ]; do :; done; "
+                            "while :; do sleep 30; done")
+        self.assertEqual(len(self.lines_after_twenty_minutes()), 1)
+        open(go, "w").close()
+        time.sleep(4)
+        self.e.run("watch")
+        self.assertEqual(self.bar()["demo"]["state"], "working")
+        open(stop, "w").close()
+        time.sleep(1)
+        self.assertEqual(len(self.lines_after_twenty_minutes()), 1)          # stuck again, but no second line
+        self.assertEqual(self.bar()["demo"]["state"], "stuck")
+
     def test_a_live_monitor_or_a_named_start_time_is_waiting(self):
         self.thread_running("while :; do sleep 30; done")
         monitor = {"type": "assistant", "timestamp": now_iso(-25 * 60), "message": {"content": [
@@ -1282,6 +1296,48 @@ class HungTest(ProcWatchBase):
         self.e.run("watch")
         self.assertEqual(self.bar()["demo"]["state"], "working")
         self.assertNotIn("signal", self.bar()["demo"])
+
+    def test_a_bare_runs_hung_mark_stays_until_its_transcript_moves(self):
+        self.calling("sleep 120; true")
+        self.e.state("demo", "s-demo", origin="bare", progress="2/5 x")
+        os.makedirs(os.path.join(self.e.dir, "state", "agentic", "progress"), exist_ok=True)
+        self.five_idle_minutes()
+        self.e.run("watch")
+        self.e.run("progress", "--brief")
+        self.assertEqual((self.bar()["demo"]["state"], self.bar()["demo"]["signal"]), ("stuck", "hung"))
+        self.e.transcript("s-demo", [{**answer(0, "On it."), "timestamp": now_iso(2)}])
+        self.e.run("progress", "--brief")
+        self.assertEqual((self.bar()["demo"]["state"], self.bar()["demo"]["signal"]), ("working", "bare"))
+
+    def test_a_stuck_thread_whose_session_is_gone_is_idle(self):
+        self.calling("sleep 120; true")
+        self.five_idle_minutes()
+        self.assertEqual(self.bar()["demo"]["state"], "stuck")
+        for f, text in ((self.agents, "[]"), (self.wins, "")):
+            with open(f, "w") as h:
+                h.write(text)
+        self.e.run("watch")
+        self.assertEqual(self.bar()["demo"]["state"], "idle")
+        self.assertNotIn("signal", self.bar()["demo"])
+
+    def test_a_chats_question_that_is_gone_from_its_screen_is_dropped(self):
+        rec = os.path.join(self.e.dir, "state", "claude-sessions")
+        os.makedirs(rec, exist_ok=True)
+        os.makedirs(os.path.join(self.e.dir, "cache"), exist_ok=True)
+        summary = os.path.join(self.e.dir, "cache", "claude-waiting.json")
+        row = {"id": "c1", "name": "my-chat", "pane": "%0", "ask": True, "why": "needs your permission"}
+        for screen, left in (("❯ 1. Yes\n  2. No\nEsc to cancel\n", 1), ("⎿ Interrupted by user\n❯\n", 0)):
+            with open(os.path.join(rec, "c1.json"), "w") as f:
+                json.dump({**row, "waiting": int(time.time()) - 300}, f)
+            with open(summary, "w") as f:
+                json.dump([{**row, "since": int(time.time()) - 300}], f)
+            with open(os.path.join(self.e.dir, "screen-0"), "w") as f:
+                f.write(screen)
+            self.e.run("watch")
+            with open(summary) as f:
+                self.assertEqual(len(json.load(f)), left)
+            with open(os.path.join(rec, "c1.json")) as f:
+                self.assertEqual("ask" in json.load(f), bool(left))
 
     def test_an_idle_call_next_to_a_background_shell_is_hung_too(self):
         self.calling("sleep 120; true", footer="1 shell · esc to interrupt")

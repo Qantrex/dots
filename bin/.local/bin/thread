@@ -5198,6 +5198,67 @@ def mark_stuck(name, detail, now, signal="quiet"):
     rebuild_progress()
 
 
+def marked_stuck(name):
+    try:
+        return json.load(open(os.path.join(PROGRESS, name + ".json"))).get("state") == "stuck"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def stuck_gone(ag, wins, now):
+    """A stuck thread whose session is gone (closed window, crash, reboot) has nothing left to unstick: idle, so the
+    bar doesn't name it for hours. Its state file still says what was going on."""
+    live = {t["name"]: live_state(t, ag, wins) for t in all_threads()}
+    changed = False
+    for path in glob.glob(os.path.join(PROGRESS, "*.json")):
+        try:
+            p = json.load(open(path))
+        except (OSError, ValueError):
+            continue
+        if p.get("state") != "stuck" or live.get(p.get("name"), "stopped") not in ("stopped", "left open"):
+            continue
+        p.update(state="idle", detail="its session is gone", since=int(now))
+        p.pop("signal", None)
+        with open(path + ".tmp", "w") as f:
+            json.dump(p, f)
+        os.replace(path + ".tmp", path)
+        changed = True
+    if changed:
+        rebuild_progress()
+
+
+def asks_over(now):
+    """A chat that is no thread shows in the bar while it asks something. Esc or a no on a permission prompt runs no
+    hook that says the question is gone, and an approved long command only reports when it ends: drop the mark
+    when the chat's screen shows no dialog any more. Not in its first minute (the dialog may still be drawn)."""
+    over = set()
+    for path in glob.glob(os.path.join(RECORDS, "*.json")):
+        try:
+            d = json.load(open(path))
+        except (OSError, ValueError):
+            continue
+        if not d.get("ask") or d.get("role") == "thread" or not d.get("pane") or now - (d.get("waiting") or 0) < 60:
+            continue
+        if screen_turn(d["pane"]) in ("dialog", None):
+            continue
+        for k in ("waiting", "why", "ask"):
+            d.pop(k, None)
+        with open(path + ".tmp", "w") as f:
+            json.dump(d, f)
+        os.replace(path + ".tmp", path)
+        over.add(d.get("id"))
+    if not over:
+        return
+    summary = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "claude-waiting.json")
+    try:
+        rows = [x for x in json.load(open(summary)) if x.get("id") not in over]
+    except (OSError, ValueError):
+        return
+    with open(summary + ".tmp", "w") as f:
+        json.dump(rows, f)
+    os.replace(summary + ".tmp", summary)
+
+
 def unmark_stuck(name, signal, detail=""):
     """The watch sees what it marked with this signal move again without a tool call: working."""
     path = os.path.join(PROGRESS, name + ".json")
@@ -5814,6 +5875,10 @@ def track_bare(ag, wins, now=None):
             state = "working"
         else:
             state = p.get("state") or "working"   # starting: no turn yet
+        if p.get("state") == "stuck" and state == "working":
+            if tpath and max(last_entry_ts(tpath), newest_mtime(tpath[:-6])) <= p.get("at", 0):
+                continue                          # the watch's mark stands until its transcript moves
+            p["signal"] = "bare"
         detail = (last_tool(tpath) if tpath else "") if state == "working" else \
             "a dialog waits on its screen" if state == "needs you" else \
             answer if ended or not tpath else (turn_cut(tpath) or ("", "stopped"))[1]
@@ -6201,6 +6266,7 @@ def hung_check(name, t, ag, w, act, now, cpu, tpath):
         subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "hung", "thread", text[:400]],
                        stdin=subprocess.DEVNULL, capture_output=True)
         w["hung_told"], w["reported"] = call[0], act
+    if not marked_stuck(name):             # also when it moved for a moment and is idle again: no second line
         mark_stuck(name, f"no CPU for {int(idle // 60)} min: {call[1]}", now, "hung")
     return True
 
@@ -6216,14 +6282,17 @@ def background_stall(name, t, ag, w, act, now, cpu, tpath):
         w["busy_at"] = now
     last = max(w["busy_at"], act, waiting_until(tpath) if tpath else 0)
     if now - last < STALL_AFTER:
-        unmark_stuck(name, "stalled", "in the background: moving again")
-    if now - last >= STALL_AFTER and w.get("reported") != act:
-        lt = last_tool(tpath) if tpath else ""
+        if (cpu and pid) or now - act < STALL_AFTER:       # without a CPU snapshot nothing was seen to move
+            unmark_stuck(name, "stalled", "in the background: moving again")
+        return
+    lt = last_tool(tpath) if tpath else ""
+    if w.get("reported") != act:
         text = (f"'{name}' looks stalled since {datetime.fromtimestamp(last):%H:%M}: "
                 + (lt or "no tool call") + f" ({what}; nothing new in its transcript)")
         subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "stalled", "thread", text[:400]],
                        stdin=subprocess.DEVNULL, capture_output=True)
         w["reported"] = act
+    if not marked_stuck(name):             # also when it moved for a moment and stands still again: no second line
         mark_stuck(name, f"background work still since {datetime.fromtimestamp(last):%H:%M}: {lt or what}", now, "stalled")
 
 
@@ -6259,6 +6328,8 @@ def cmd_watch(args):
     now = time.time()
     settle(ag, wins, now)
     track_bare(ag, wins, now)
+    stuck_gone(ag, wins, now)
+    asks_over(now)
     budget_check(now=now)       # a cap passed while no thread steps, or room left near a spend deadline
     budget_resume(ag, wins, now)  # threads a --resume cap paused, once its meter has reset
     session_check(now)          # the session's end is 15 min away
