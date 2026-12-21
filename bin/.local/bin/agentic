@@ -63,10 +63,11 @@ start_main() {
     # ~ comes in through settings, not --add-dir: --add-dir asks for trust in every new session.
     # --remote-control: the same conversation continues in the Claude app on the phone.
     # --autocompact: Claude Code compacts about 32k below the flag (measured 2026-11-19: flag 100k fired at
-    # 68k, 150k at 117-120k, 240k at 207-208k), so 182000 makes it compact at about 150k.
+    # 68k, 150k at 117-120k, 240k at 207-208k), so 240000 makes it compact at about 208k, like the
+    # threads. Until 2026-12-21 it was 182000 (150k): a start is about 63k, so it compacted 28 times in 12 days.
     local loop='while :; do
         env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_SESSION_ID \
-            AGENTIC_ROLE=main SSH_AUTH_SOCK="'"$SSH_AUTH_SOCK"'" "'"$claude"'" -n main-chat --model opus --effort high --autocompact 182000 --remote-control main-chat \
+            AGENTIC_ROLE=main SSH_AUTH_SOCK="'"$SSH_AUTH_SOCK"'" "'"$claude"'" -n main-chat --model opus --effort high --autocompact 240000 --remote-control main-chat \
             --settings "{\"permissions\":{\"additionalDirectories\":[\"$HOME\"]}}"
         sleep 2
     done'
@@ -146,6 +147,8 @@ doctor)
     for h in main-start.sh main-prompt.sh session-track.sh; do
         grep -q "$h" "$HOME/.claude/settings.json" 2>/dev/null || echo "hook not registered in ~/.claude/settings.json: $h"
     done
+    grep -q 'main-start.sh"' "$HOME/.claude/settings.json" 2>/dev/null &&
+        echo "main-start.sh is one hook, so its text is cut at 10,000 characters (~/Projects/claude-config/agentic/setup.sh registers it in parts)"
     if [[ ! -e $off_flag ]]; then
         has_main_window || echo "the main chat isn't running (agentic on)"
         pgrep -f 'journal record' >/dev/null || echo "the focus recorder for journal isn't running (journal record, started at login)"
