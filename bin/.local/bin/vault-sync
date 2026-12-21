@@ -9,15 +9,18 @@
 #                            to my workspace, or it starts here
 #   vault-sync ready         exit 0 when a tool may write notes now: Obsidian has run for 2 min (LiveSync has
 #                            caught up) and the vault holds what the other machine's held at its last check
-#                            (`insync vault`), else say why and exit 1 (`atlas` skips its scheduled `moodle
-#                            sync`: on 2026-12-07 one ran against a stale vault and made 11 conflicts)
+#                            (`insync vault`), else say why and exit 1, also when that compare fails (`atlas`
+#                            skips its scheduled `moodle sync`: on 2026-12-07 one ran against a stale vault and
+#                            made 11 conflicts)
 #   vault-sync check         one line per problem, nothing when all is well (`agentic doctor`): notes changed
-#                            while Obsidian wasn't running, the keeper not running
+#                            while Obsidian wasn't running, the keeper not running, a vault compare that fails
 # The keeper starts Obsidian only once the LiveSync server's name resolves (one line in
 # ~/.config/vault-sync/server; 2026-12-17 LiveSync failed on DNS at login and never retried), and restarts it
 # out of sight when `insync vault` says the vault stayed behind the other machine for 10 min (at most every
-# 30 min, never while its window is on one of my workspaces).
-# State: ~/.local/state/vault-sync/seen (touched while Obsidian runs), restarted (the last restart).
+# 30 min, once for the same difference, never while its window is on one of my workspaces). A compare that fails
+# is neither: no restart, one line in the journal and in `vault-sync check`.
+# State: ~/.local/state/vault-sync/seen (touched while Obsidian runs), restarted (the last restart and the
+# difference it was for).
 
 set -u
 VAULT=${VAULT_SYNC_DIR:-$HOME/Notes}
@@ -59,11 +62,25 @@ hidden() {
     return 0
 }
 
-# The vault is behind the other machine (insync's compare); no insync or no config: never behind.
-behind() {
-    command -v insync >/dev/null 2>&1 || return 1
-    [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/insync/config.json ]] || return 1
-    ! insync vault >/dev/null 2>&1
+# insync's compare with the other machine's vault: 0 up to date (also without an insync config: nothing to compare
+# with), 1 behind, 2 the check itself failed. $said is what it said. Only insync's own code 3 counts as behind: a
+# crash passed for it until 2026-12-21, while the keeper, whose PATH as a service lacks ~/.local/bin, didn't find
+# insync at all and took that for up to date.
+said=""
+compare() {
+    local bin rc
+    said=""
+    [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/insync/config.json ]] || return 0
+    bin=$(command -v insync) || bin=$HOME/.local/bin/insync
+    said=$(timeout "${VAULT_SYNC_TIMEOUT:-60}" "$bin" vault 2>&1); rc=$?
+    case $rc in
+        0) return 0 ;;
+        3) return 1 ;;
+        124) said="no answer from insync vault in ${VAULT_SYNC_TIMEOUT:-60} s" ;;
+    esac
+    said=$(tail -n 1 <<<"$said")            # of a traceback, the error itself
+    [[ -n $said ]] || said="insync vault exited with $rc"
+    return 2
 }
 
 restart_hidden() {
@@ -71,7 +88,10 @@ restart_hidden() {
     last=$(stat -c %Y "$state/restarted" 2>/dev/null || echo 0)
     (( $(date +%s) - last >= RESTART_GAP )) || return 0
     hidden || return 0
-    touch "$state/restarted"
+    # The same difference after a restart: another one won't help (a note deleted here while the other machine is
+    # off counts as behind until that machine is back).
+    [[ $(cat "$state/restarted" 2>/dev/null) == "$said" ]] && return 0
+    printf '%s\n' "$said" > "$state/restarted"
     pkill -f 'obsidian/app\.asar'
     sleep 3
     start_hidden
@@ -79,13 +99,20 @@ restart_hidden() {
 
 keep() {
     mkdir -p "$state"
-    local tries=0 loops=0 late=0
+    local tries=0 loops=0 late=0 failed=""
     while :; do
         if running; then
             touch "$seen"; tries=0
             loops=$((loops + 1))
             if (( loops % CHECK_EVERY == 0 )); then
-                if behind; then late=$((late + 1)); else late=0; fi
+                compare
+                case $? in
+                    0) late=0; failed="" ;;
+                    1) late=$((late + 1)); failed="" ;;
+                    *) late=0
+                       [[ $said == "$failed" ]] || echo "vault-sync: the vault compare failed: $said" >&2
+                       failed=$said ;;
+                esac
                 if (( late >= 2 )); then restart_hidden; late=0; fi
             fi
         elif ! net_ready; then
@@ -119,14 +146,21 @@ ready() {
     if [[ -z $pid ]]; then echo "vault-sync: Obsidian isn't running, so ~/Notes may be behind the other machine" >&2; return 1; fi
     up=$(ps -o etimes= -p "$pid" | tr -d ' ')
     if (( ${up:-0} < WARM )); then echo "vault-sync: Obsidian started ${up}s ago; LiveSync may still be catching up" >&2; return 1; fi
-    if behind; then echo "vault-sync: ~/Notes is behind the other machine's vault (insync vault)" >&2; return 1; fi
-    return 0
+    compare
+    case $? in
+        0) return 0 ;;
+        1) echo "vault-sync: ~/Notes is behind the other machine's vault (insync vault)" >&2 ;;
+        *) echo "vault-sync: can't tell whether ~/Notes is up to date, the check failed: $said" >&2 ;;
+    esac
+    return 1
 }
 
 check() {
     if ! systemctl --user is-active -q vault-sync.service 2>/dev/null; then
         echo "Obsidian isn't kept running, so ~/Notes may not sync (systemctl --user start vault-sync.service)"
     fi
+    compare
+    (( $? == 2 )) && echo "Can't tell whether ~/Notes is behind the other machine, the check fails: $said (insync vault)"
     running && return 0
     [[ -d $VAULT ]] || return 0
     local n since

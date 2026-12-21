@@ -36,7 +36,8 @@ esac''',
             "systemctl": f'[ -e {self.dir}/active ]',
             "obsidian": f'echo "obsidian $*" >> {self.log}',
             "getent": f'[ -e {self.dir}/dns-ok ]',
-            "insync": f'[ -e {self.dir}/vault-behind ] && exit 1; exit 0',
+            "insync": f'[ -e {self.dir}/vault-broken ] && {{ echo Traceback >&2; echo "NameError: res" >&2; exit 1; }}; '
+                      f'[ -e {self.dir}/vault-behind ] && {{ echo "vault: 1 notes differ"; exit 3; }}; exit 0',
             "pkill": f'echo "pkill $*" >> {self.log}; rm -f {self.flag}',
         }
         for name, body in stubs.items():
@@ -162,6 +163,45 @@ esac''',
         log = self.lines()
         self.assertEqual(sum(l.startswith("pkill") for l in log), 1)       # once, then the 30-min gap
         self.assertTrue([l for l in log if "exec_cmd" in l])
+
+    def test_the_same_difference_restarts_obsidian_only_once_a_new_one_again(self):
+        self.behind_setup(CLIENTS_HIDDEN)
+        self.env["VAULT_SYNC_RESTART_GAP"] = "0"
+        os.makedirs(os.path.join(self.dir, "state", "vault-sync"))
+        done = os.path.join(self.dir, "state", "vault-sync", "restarted")
+        with open(done, "w") as f:
+            f.write("vault: 1 notes differ\n")
+        self.keep_for(1.5)
+        self.assertFalse([l for l in self.lines() if l.startswith("pkill")])
+        with open(done, "w") as f:
+            f.write("vault: 2 notes differ\n")
+        self.keep_for(1.5)
+        self.assertEqual(sum(l.startswith("pkill") for l in self.lines()), 1)
+
+    def test_a_failed_check_is_neither_behind_nor_up_to_date(self):
+        self.behind_setup(CLIENTS_HIDDEN)
+        open(os.path.join(self.dir, "active"), "w").close()
+        r = self.run_("ready")
+        self.assertIn("is behind", r.stderr)
+        self.assertEqual(self.run_("check").stdout, "")
+        open(os.path.join(self.dir, "vault-broken"), "w").close()
+        r = self.run_("ready")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the check failed: NameError: res", r.stderr)
+        self.assertNotIn("is behind", r.stderr)
+        self.assertIn("the check fails: NameError: res", self.run_("check").stdout)
+        self.keep_for(1.5)
+        self.assertFalse([l for l in self.lines() if l.startswith("pkill")])       # no restart for a broken check
+
+    def test_insync_is_found_without_local_bin_in_the_path_and_missing_is_a_failure(self):
+        self.behind_setup(CLIENTS_HIDDEN)
+        self.env["PATH"] = self.stubs + ":/usr/bin"                 # like the service
+        local = os.path.join(self.dir, ".local", "bin")
+        os.makedirs(local)
+        os.rename(os.path.join(self.stubs, "insync"), os.path.join(local, "insync"))
+        self.assertIn("is behind", self.run_("ready").stderr)
+        os.remove(os.path.join(local, "insync"))
+        self.assertIn("the check failed", self.run_("ready").stderr)
 
     def test_no_restart_while_obsidian_is_on_my_workspace(self):
         self.behind_setup('[{"address":"0xa1","class":"md.obsidian.Obsidian","workspace":{"name":"3"}}]')

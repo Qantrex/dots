@@ -1,12 +1,16 @@
 """insync: the ignores it writes, the manifest, the compare behind the arrival line, and when the tick tells the
 main chat. Everything in a throwaway HOME; Syncthing's state and the inbox are stubbed."""
+import contextlib
+import io
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from importlib.machinery import SourceFileLoader
 
 BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", ".local", "bin")
@@ -124,6 +128,36 @@ class InsyncTest(unittest.TestCase):
         self.assertIn("school: 1 files from the PC missing or older here (new.pdf)", res["line"])
         self.assertIn("vault: 1 notes differ", res["line"])
         self.assertIn("hub unreachable", res["line"])
+
+    def vault(self):
+        """`insync vault`: its exit code and what it printed."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", ["insync", "vault"]), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            try:
+                self.m.main()
+                return 0, out.getvalue()
+            except SystemExit as e:
+                return e.code or 0, out.getvalue() + err.getvalue()
+
+    def test_vault_tells_in_step_behind_and_a_failed_check_apart(self):
+        code, said = self.vault()
+        self.assertEqual(code, 1)
+        self.assertIn("no vault at", said)
+        touch(os.path.join(self.home, "Notes", "n.md"), "note", mtime=1_000_000)
+        code, said = self.vault()
+        self.assertEqual(code, 1)
+        self.assertIn("no readable state from the PC", said)
+        mine, now = self.m.build_manifest(self.m.load_conf()), int(time.time())
+        self.write_peer(mine, now - 60)
+        code, said = self.vault()
+        self.assertEqual(code, 0, said)
+        self.assertIn("in step with the PC", said)
+        mine["vault"]["new.md"] = ["0000", now - 120]
+        self.write_peer(mine, now - 60)
+        code, said = self.vault()
+        self.assertEqual(code, self.m.VAULT_BEHIND)
+        self.assertIn("1 notes differ from the PC's", said)
 
     def test_conflict_copies_are_a_note_not_a_problem(self):
         touch(self.school("a.md"), mtime=1_000_000)

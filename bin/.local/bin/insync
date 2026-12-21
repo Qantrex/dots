@@ -24,7 +24,8 @@ say in one line whether they are.
                                 worked); the other machine learns that, not the value.
                                 --check: only say which differ and whether the new one logs in, change nothing
   insync vault                  exit 0 when ~/Notes holds what the other machine's vault held at its last
-                                manifest, else one line per kind of difference (vault-sync uses it)
+                                manifest, 3 when it is behind (one line per machine); any other code: the check
+                                itself failed (vault-sync uses it)
 
 Config: ~/.config/insync/config.json (hosts, hub, work folders and what they leave out). ~/.config/insync is
 itself a Syncthing folder, so the config and every machine's manifest (state/<host>.json) reach all of them.
@@ -70,6 +71,9 @@ INSYNC_FOLDER = "insync"       # the folder that carries config.json and the man
 AGENTIC = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "agentic")
 CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
 TRAVEL = False                 # `thread travel` once per run: False = not asked yet, None = no answer (send nothing)
+
+
+VAULT_BEHIND = 3       # exit code of `insync vault`; vault-sync knows it too
 
 
 def die(msg, code=1):
@@ -1976,28 +1980,32 @@ def cmd_packages(args):
 
 
 def cmd_vault(args):
+    """Exit 0 in step, 3 behind. Everything else is a check that failed: Python itself exits 1 on a crash, so 1 must
+    never mean "behind" (until 2026-12-21 it did, and a crash here passed for a vault that was behind)."""
     c = load_conf()
-    mine = {"vault": vault_files(c)}
-    bad = False
-    rr = read_json(os.path.join(LOCAL, "repos-result.json"), {}) or {}
-    res["notes"] += rr.get("notes", [])
-    if rr.get("problems"):
-        res["ok"] = False
-        res["problems"] += rr["problems"]
-    # Conflict copies: both versions are kept, so it's a note, not a problem; someone picks one and deletes the other.
-    conflicts = [f"{fid}/{r}" for fid, mf in mine.get("folders", {}).items()
-                 for r in mf.get("files", {}) if ".sync-conflict-" in r]
-    if conflicts:
-        res["notes"].append(f"{len(conflicts)} conflict copies to sort out (insync conflicts)")
+    root = os.path.join(HOME, c.get("vault", "Notes"))
+    if not os.path.isdir(root):
+        die(f"no vault at {root}")
+    mine = vault_files(c)
+    behind, unknown = [], []
     for h in others(c):
         theirs, asof = peer_manifest(h)
-        if not theirs or not theirs.get("vault"):
+        if not theirs:
+            unknown.append(label(c, h))
             continue
-        b, _ = compare_vault(mine["vault"], theirs["vault"], asof)
+        if not theirs.get("vault"):
+            continue                    # that machine has no vault
+        b, _ = compare_vault(mine, theirs["vault"], asof)
         if b:
-            bad = True
-            print(f"vault: {len(b)} notes differ from the {label(c, h)}'s as of {when(asof)} ({short_list(b)})")
-    sys.exit(1 if bad else 0)
+            behind.append(f"{len(b)} notes differ from the {label(c, h)}'s as of {when(asof)} ({short_list(b)})")
+        else:
+            print(f"vault: in step with the {label(c, h)} as of {when(asof)}")
+    for line in behind:
+        print(f"vault: {line}")
+    if behind:
+        sys.exit(VAULT_BEHIND)
+    if unknown:
+        die(f"can't compare the vault: no readable state from the {' and the '.join(unknown)}")
 
 
 def main():
