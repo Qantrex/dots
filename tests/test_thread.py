@@ -2652,6 +2652,8 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertRegex(r.stdout, r"good +haiku +/tmp +report none +archive never +effort high +not started")
         self.assertIn("A demo.", r.stdout)
+        self.profile("builder", "model: opus\nfolder: /tmp")
+        self.assertRegex(self.run_rc("profiles").stdout, r"builder +opus .*effort medium")
         for want in ("model 'gpt-5' is not one of", "folder /no/such/place does not exist", "report 'loud'",
                      "unknown field 'colour'", "effort 'huge' is not one of", "no standing prompt"):
             self.assertIn(want, r.stdout)
@@ -2718,6 +2720,22 @@ class ProfileTest(unittest.TestCase):
         self.e.run("start", "plain", "--", "only this")
         self.assertEqual(self.launched("plain")[0], "only this")
 
+    def test_list_live_leaves_out_threads_stopped_over_a_day_ago(self):
+        stamp = lambda days: time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - days * 86400))
+        for name, days in (("fresh", 0.5), ("ancient", 3), ("older", 9)):
+            self.e.state(name, "s-" + name)
+            p = os.path.join(self.e.threads, name + ".md")
+            text = re.sub(r"(?m)^status: .*$", "status: stopped", open(p).read())
+            text = re.sub(r"(?m)^updated: .*\n", "", text).replace("status: stopped\n", f"status: stopped\nupdated: {stamp(days)}\n", 1)
+            open(p, "w").write(text)
+        out = self.e.run("list", "--live")
+        self.assertIn("fresh", out)
+        self.assertNotIn("ancient", out)
+        self.assertIn("and 2 stopped longer ago (`thread list`)", out)
+        out = self.e.run("list")
+        self.assertIn("ancient", out)
+        self.assertNotIn("longer ago", out)
+
     def test_advisor_off_switches_the_tool_off_and_a_model_overrides_it(self):
         self.profile("quiet", f"model: haiku\nfolder: {self.e.dir}\nadvisor: off")
         self.profile("other", f"model: haiku\nfolder: {self.e.dir}\nadvisor: sonnet")
@@ -2755,6 +2773,12 @@ class ProfileTest(unittest.TestCase):
         args = self.launched("planner")
         self.assertEqual(args[args.index("--effort") + 1], "high")                  # the default
         self.assertEqual(json.loads(args[args.index("--settings") + 1]), {"advisorModel": "sonnet"})
+        self.e.run("start", "builder", self.e.dir)                        # no model, no effort: Opus on its own default
+        args = self.launched("builder")
+        self.assertEqual((args[args.index("--model") + 1], args[args.index("--effort") + 1]), ("opus", "medium"))
+        self.e.run("start", "thinker", self.e.dir, "opus", "--effort", "high")
+        args = self.launched("thinker")
+        self.assertEqual(args[args.index("--effort") + 1], "high")
         ev = [json.loads(l) for l in open(self.e.log)]
         starts = [(e["thread"], e["event"], e.get("effort"), e.get("advisor")) for e in ev if e["event"] in ("start", "resume")]
         self.assertIn(("merger", "start", "medium", "off"), starts)

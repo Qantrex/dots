@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Threads: named Claude sessions for one work stream each, in tmux windows of session "main".
 
-  thread list [--all] [--json]               every thread with its live state; --all includes archived ones
+  thread list [--all] [--live] [--json]      every thread with its live state; --all includes archived ones,
+                                             --live leaves out those stopped more than a day ago
   thread start <name> <folder> [model] [-- brief...]
                                              new session in <folder> (its CLAUDE.md loads), tmux window <name>
   thread start <profile> [-- task]           a profile thread: a standing thread defined by one file,
                                              <profiles>/<profile>.md (front matter: model, folder, report,
                                              archive, effort, advisor, description, start; the body is its
-                                             standing prompt; effort low..max, default high; advisor off or a
-                                             model, default the settings' advisorModel). A new
+                                             standing prompt; effort low..max, default medium on Opus, else
+                                             high; advisor off or a model, default the settings'
+                                             advisorModel). A new
                                              session each time, one state file across them; the standing
                                              prompt and these thread rules go into the system prompt on every
                                              start and resume, so they survive compaction. start: is a standing
@@ -322,10 +324,11 @@ KEEP_OPEN = UNCOUNTED | {"fixes"}
 PROFILES = os.environ.get("AGENTIC_PROFILES") or os.path.join(DATA, "profiles")
 PROFILE_FIELDS = ("model", "folder", "report", "archive", "effort", "advisor", "description", "start")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_EFFORT = {"opus": "medium"}            # Opus 5.6's own default; what 5.5 did on high says nothing about 5.6
 ADVISORS = ("off", "fable", "opus", "sonnet")   # off, or an advisor model; left out: settings' advisorModel
 REPORTS = ("normal", "none")      # none: a silent thread, nothing it does reaches the main chat
 ARCHIVES = ("never", "auto")      # auto: archived 30 min after a done stop, like other threads
-# Threads compact at 240k: the fixed base is about 60k, so 150k (the main chat's cap) left a research thread
+# Threads compact at 240k: the fixed base is about 60k, so 150k (the first cap) left a research thread
 # about 90k and it compacted after a few fetched pages. Requests under 250k cost about half of those above it.
 AUTOCOMPACT = "240000"
 CLAUDE = os.path.join(HOME, ".local/bin/claude")
@@ -1014,7 +1017,8 @@ def load_profile(name):
     f, prompt, problems = parse_profile(file)
     p = {"name": name, "file": file, "model": f.get("model") or "opus",
          "folder": os.path.abspath(os.path.expanduser(f.get("folder") or "~")),
-         "report": f.get("report") or "normal", "archive": f.get("archive") or "never", "effort": f.get("effort") or "high",
+         "report": f.get("report") or "normal", "archive": f.get("archive") or "never",
+         "effort": f.get("effort") or DEFAULT_EFFORT.get(f.get("model") or "opus", "high"),
          "advisor": f.get("advisor", ""),
          "description": f.get("description", ""), "start": f.get("start", ""), "prompt": prompt}
     problems += [f"unknown field '{k}' (known: {', '.join(PROFILE_FIELDS)})" for k in f if k not in PROFILE_FIELDS]
@@ -1195,8 +1199,8 @@ def cmd_start(args):
         if not os.path.isdir(folder):
             sys.exit(f"No folder {folder}")
         return start_profile(role, brief, name=slug(args[0]), folder=folder, force=force)
-    effort, advisor = opts.get("effort", "high"), opts.get("advisor", "")
-    if effort not in EFFORTS:
+    effort, advisor = opts.get("effort", ""), opts.get("advisor", "")
+    if effort and effort not in EFFORTS:
         sys.exit(f"--effort: one of {', '.join(EFFORTS)}")
     if advisor and advisor not in ADVISORS:
         sys.exit(f"--advisor: one of {', '.join(ADVISORS)}")
@@ -1214,6 +1218,7 @@ def cmd_start(args):
     model = args[2] if len(args) > 2 else "opus"
     if model not in MODELS:
         sys.exit(f"model: one of {', '.join(sorted(MODELS))}")
+    effort = effort or DEFAULT_EFFORT.get(model, "high")
     if not os.path.isdir(folder):
         sys.exit(f"No folder {folder}")
     ag, wins = agents(), windows()
@@ -1236,7 +1241,8 @@ def cmd_start(args):
     prompt, para = [], project_paragraph(name, proj)
     if brief:
         prompt = [brief + "\n\n(" + protocol(name) + ")" + ("\n\n" + para if para else "")]
-    # Effort high and the settings' advisor unless --effort / --advisor say otherwise; both stay for resumes.
+    # The model's default effort and the settings' advisor unless --effort / --advisor say otherwise; both stay for
+    # resumes.
     aargs, aenv = advisor_launch(advisor)
     # Without a brief the project's rules go into the system prompt (on resume always: see cmd_resume).
     aargs += ["--append-system-prompt", para] if para and not brief else []
@@ -1495,8 +1501,13 @@ def cmd_list(args):
     if not ts:
         print("No threads. Start one: thread start <name> <folder> [model] -- <brief>")
         return
+    # --live: for the main chat's start (hooks/main-start.sh), where 75 stopped threads crowded out the rest.
+    day, left = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M"), 0
     for t in ts:
         st = live_state(t, ag, wins)
+        if "--live" in args and st == "stopped" and t.get("updated", "") < day:
+            left += 1
+            continue
         where = t.get("folder", "").replace(HOME, "~", 1)
         vs = f"   bare run vs {t.get('vs', '?').replace(HOME, '~', 1)}" if t.get("origin") == "bare" else ""
         how, note = ("", "") if vs or silent(t) else step_text(t, st, clock, working_since(t["name"]))
@@ -1507,6 +1518,8 @@ def cmd_list(args):
         q = "" if vs or silent(t) or st == "stopped" else asking_text(t["name"])
         if q:
             print(f"{'':33} {q}")
+    if left:
+        print(f"and {left} stopped longer ago (`thread list`)")
 
 
 def ago(t):
