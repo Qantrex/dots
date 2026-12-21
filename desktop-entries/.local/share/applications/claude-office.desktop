@@ -6,5 +6,6 @@ Comment=The running Claude threads as workers in a pixel office; closing the win
 Exec=sh -c "exec \\$HOME/Projects/claude-office/claude-office"
 Icon=claude-office
 Terminal=false
+StartupWMClass=com.qantrex.ClaudeOffice
 Categories=Game;
 Keywords=claude;office;pixel;threads;agents;company;
