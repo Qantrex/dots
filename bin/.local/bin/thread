@@ -325,6 +325,7 @@ PROFILE_FIELDS = ("model", "folder", "report", "archive", "effort", "advisor", "
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_EFFORT = {"opus": "medium"}            # Opus 5.6's own default; what 5.5 did on high says nothing about 5.6
 ADVISORS = ("off", "fable", "opus", "sonnet")   # off (the default), or an advisor model
+ADVISOR_OFF_SINCE = "2026-12-21 23:21"          # an advisor recorded for a thread before this doesn't come back on resume
 REPORTS = ("normal", "none")      # none: a silent thread, nothing it does reaches the main chat
 ARCHIVES = ("never", "auto")      # auto: archived 30 min after a done stop, like other threads
 # Threads compact at 240k: the fixed base is about 60k, so 150k (the first cap) left a research thread
@@ -860,8 +861,9 @@ def note_typed(name):
 
 
 # Threads run without the advisor; a fresh subagent looks at the finished result instead (owner, 2026-12-21). Its
-# model is set only in the agent's own file, ~/.claude/agents/reviewer.md. Silent threads don't get this: security
-# work never goes to another model.
+# model is set only in the agent's own file, ~/.claude/agents/reviewer.md. It goes into the system prompt on every
+# start and resume, because it is needed at the very end of a thread, after its compactions. Silent threads don't
+# get it and can't call the reviewer (profile_launch): security work never goes to another model.
 REVIEW = ("Before you report a feature, creative work, school work or a final pick (what to buy, which option to "
           "take) as done, have the finished result reviewed: one Agent call with subagent_type \"reviewer\". It "
           "knows only your prompt, so give it the goal in full (what was asked and what done means), the changed "
@@ -926,7 +928,7 @@ def protocol(name, report="normal"):
                   "`thread needs --clear` as soon as the owner's answer or OK arrives (a final done clears an older one by "
                   "itself); the main chat hears a new needs line at once. When "
                   "something the owner is waiting on breaks (a connection, a running transfer, a device), run "
-                  "`thread needs` within a minute with what broke, then look for the cause. " + REVIEW)
+                  "`thread needs` within a minute with what broke, then look for the cause.")
 
 
 def lead_project(folder):
@@ -1076,18 +1078,20 @@ def advisor_launch(advisor, settings=None):
 def profile_launch(name, p, extra=""):
     """(claude arguments, environment) that make a session a profile thread: the standing prompt and the thread
     rules in the system prompt (passed on every start and resume: after a compaction Claude Code renders the
-    system prompt again from the launch flags), for a silent thread no SendMessage and AGENTIC_SILENT, and the
+    system prompt again from the launch flags), for a silent thread no SendMessage, no reviewer (its work goes to
+    no other model) and AGENTIC_SILENT, and the
     advisor: off sets Claude Code's own switch CLAUDE_CODE_DISABLE_ADVISOR_TOOL, so the session has no advisor
     tool at all (checked in its debug log: no "[AdvisorTool]" line; advisorModel "off" only works as an invalid
     name and "" falls back to the main model); a model name overrides advisorModel for this session."""
-    args = ["--append-system-prompt", p["prompt"] + "\n\n" + protocol(name, p["report"]) + ("\n\n" + extra if extra else "")]
+    rules = [p["prompt"], protocol(name, p["report"]), "" if p["report"] == "none" else REVIEW, extra]
+    args = ["--append-system-prompt", "\n\n".join(r for r in rules if r)]
     env = {}
     if p.get("advisor") == "off":
         env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] = "1"
     elif p.get("advisor"):
         args += ["--settings", json.dumps({"advisorModel": p["advisor"]})]
     if p["report"] == "none":
-        args += ["--disallowedTools", "SendMessage"]
+        args += ["--disallowedTools", "SendMessage,Agent(reviewer)"]
         env["AGENTIC_SILENT"] = "1"
     return args, env
 
@@ -1257,8 +1261,8 @@ def cmd_start(args):
     # The model's default effort and no advisor unless --effort / --advisor say otherwise; both stay for
     # resumes.
     aargs, aenv = advisor_launch(advisor)
-    # Without a brief the project's rules go into the system prompt (on resume always: see cmd_resume).
-    aargs += ["--append-system-prompt", para] if para and not brief else []
+    # Without a brief the project's rules go into the system prompt too (on resume always: see cmd_resume).
+    aargs += ["--append-system-prompt", REVIEW + ("\n\n" + para if para and not brief else "")]
     launch(name, folder, prompt + ["-n", name, "--session-id", sid, "--model", model, "--effort", effort,
                                    "--autocompact", AUTOCOMPACT] + aargs, aenv)
     print(f"Thread '{name}' started ({model}, effort {effort}, advisor {advisor}) in {folder}: tmux window {SESSION}:{name}, `dock show {name}`.")
@@ -1309,7 +1313,9 @@ def cmd_resume(args):
     # Hub sessions had all of ~; through settings, because --add-dir asks for trust in every session.
     hub = {"permissions": {"additionalDirectories": [HOME]}} if folder.rstrip("/").endswith("/claude-hub") else {}
     pargs, env, first, effort = [], {}, [], fm.get("effort", "high")
-    extra, aenv = advisor_launch(fm.get("advisor", ""), hub)    # a profile below sets its own advisor
+    if not fm.get("profile") and fm.get("origin") != "bare" and fm.get("started", "") < ADVISOR_OFF_SINCE:
+        fm["advisor"] = "off"
+    extra, aenv = advisor_launch(fm.get("advisor") or "off", hub)    # a profile below sets its own advisor
     if fm.get("profile"):
         p = load_profile(fm["profile"])
         if p:
@@ -1332,8 +1338,9 @@ def cmd_resume(args):
         log_event(name, "resume", fm)
         print(f"Bare run '{name}' resumed in {folder}, untouched: `dock show {name}`.")
         return
-    if para and not fm.get("profile"):
-        pargs = ["--append-system-prompt", para]
+    if not fm.get("profile"):
+        rules = "\n\n".join(r for r in ("" if silent(fm) else REVIEW, para) if r)
+        pargs = ["--append-system-prompt", rules] if rules else []
     if brief and not first:
         first = [brief]
     launch(name, folder, first + ["--session-id" if fresh else "--resume", fm["session"], "-n", name,

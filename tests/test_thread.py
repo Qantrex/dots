@@ -2730,7 +2730,31 @@ class ProfileTest(unittest.TestCase):
         for n in ("builder", "loud"):
             self.assertIn('subagent_type "reviewer"', text(n))
             self.assertNotIn("fable", text(n).lower())               # its model is named only in the agent's file
-        self.assertNotIn("reviewer", text("quiet"))
+        args = self.launched("quiet")                                    # told nothing of it, and it can't call it
+        self.assertEqual(args[args.index("--disallowedTools") + 1], "SendMessage,Agent(reviewer)")
+        self.assertNotIn("reviewer", args[args.index("--append-system-prompt") + 1])
+        # In the system prompt, once, and again on resume: it has to be there after the last compaction.
+        for n in ("builder", "loud"):
+            self.assertEqual(text(n).count('subagent_type "reviewer"'), 1)
+            self.e.run("stop", n)
+            self.e.run("resume", n)
+            args = self.launched(n)
+            self.assertIn('subagent_type "reviewer"', args[args.index("--append-system-prompt") + 1])
+
+    def test_an_advisor_from_before_the_reviewer_does_not_come_back_on_resume(self):
+        self.e.run("start", "old", self.e.dir, "--advisor", "sonnet")
+        self.e.run("start", "new", self.e.dir, "--advisor", "sonnet")
+        p = os.path.join(self.e.threads, "old.md")
+        text = re.sub(r"(?m)^started: .*$", "started: 2026-12-15 12:00", open(p).read())
+        open(p, "w").write(text)
+        run = lambda n: open(os.path.join(self.e.threads, ".run", n + ".sh")).read()
+        for n in ("old", "new"):
+            self.e.run("stop", n)
+            self.e.run("resume", n)
+        self.assertIn(" CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 ", run("old"))
+        self.assertNotIn("--settings", self.launched("old"))
+        self.assertIn("advisor: off", open(p).read())
+        self.assertIn("advisorModel", " ".join(self.launched("new")))      # chosen since then: stays
 
     def test_list_live_leaves_out_threads_stopped_over_a_day_ago(self):
         stamp = lambda days: time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - days * 86400))
