@@ -4,7 +4,7 @@
 # ~/Projects/claude-config keeps the records).
 #   claude-jump.sh <session id>   that session
 #   claude-jump.sh --first        the session that has waited longest
-#   claude-jump.sh --clear        forget all waiting marks (the bar flag goes away)
+#   claude-jump.sh --clear [id]   forget all waiting marks, or that session's (the bar lets go of it)
 
 state="${XDG_STATE_HOME:-$HOME/.local/state}/claude-sessions"
 summary="${XDG_CACHE_HOME:-$HOME/.cache}/claude-waiting.json"
@@ -19,10 +19,14 @@ foot_of() {
 
 case $1 in
 --clear)
-    for r in "$state"/*.json; do
+    for r in "$state"/${2:-*}.json; do
         [[ -f $r ]] && grep -q '"waiting"' "$r" && jq 'del(.waiting, .why, .ask)' "$r" > "$r.tmp" && mv -f "$r.tmp" "$r"
     done
-    echo '[]' > "$summary"
+    if [[ -n $2 ]]; then
+        jq --arg i "$2" 'map(select(.id != $i))' "$summary" > "$summary.tmp" && mv -f "$summary.tmp" "$summary"
+    else
+        echo '[]' > "$summary"
+    fi
     exit 0 ;;
 --first) id=$(jq -r '.[0].id // empty' "$summary" 2>/dev/null) ;;
 *) id=$1 ;;

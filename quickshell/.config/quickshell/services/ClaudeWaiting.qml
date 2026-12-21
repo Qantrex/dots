@@ -14,8 +14,9 @@ Singleton {
     // Chats that are no thread (a thread's own state says more, ClaudeThreads): `asking` has a question or a
     // permission prompt open, `finished` only ended its turn.
     readonly property var chats: list.filter(s => s.role !== "thread")
-    readonly property var asking: chats.filter(s => s.ask === true)
-    readonly property var finished: chats.filter(s => s.ask !== true)
+    // A question older than 12 h counts no more, like a thread's needs (ClaudeThreads).
+    readonly property var asking: chats.filter(s => s.ask === true && Date.now() / 1000 - s.since < 12 * 3600)
+    readonly property var finished: chats.filter(s => asking.indexOf(s) < 0)
 
     readonly property string finishedTooltip: finished.map(s => {
         const mins = Math.max(0, Math.round((Date.now() / 1000 - s.since) / 60))

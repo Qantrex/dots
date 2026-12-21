@@ -9,7 +9,8 @@ import qs.components
 // A chat that is no thread (the main chat, one I opened myself) is gold only while it asks something; one that has
 // just finished its answer is listed on hover. Silent threads (profile report: none) never show here.
 // Click on a name: my terminal on tmux main shows that thread (`dock show --focus`); on the robot: the main chat.
-// Middle: the session in its own terminal; right: dismiss the "waiting" marks of the other chats.
+// Middle: the session in its own terminal. Right: on the robot, dismiss the finished answers; on a chat's name, that
+// chat (a thread's name stays until the thread moves on).
 Row {
     id: root
 
@@ -19,7 +20,7 @@ Row {
     // for `dock show`. Stuck ones first, then the one that has waited longest.
     readonly property var hot: {
         const byAge = (a, b) => (a.since || 0) - (b.since || 0);
-        const item = (t, stuck) => ({ name: t.name, target: t.pane || t.name, id: t.id || "", stuck: stuck,
+        const item = (t, stuck) => ({ name: t.name, target: t.pane || t.name, id: t.id || "", pane: t.pane || "", stuck: stuck,
                                       since: t.since, why: t.detail || t.why || "" });
         const waits = ClaudeThreads.needing.map(t => item(t, false)).concat(ClaudeWaiting.asking.map(s => item(s, false)));
         return ClaudeThreads.stuck.slice().sort(byAge).map(t => item(t, true)).concat(waits.sort(byAge));
@@ -48,16 +49,20 @@ Row {
         if (id) Quickshell.execDetached([Host.home + "/.config/scripts/claude-jump.sh", id]);
         else Agentic.show(h.target);
     }
-    function dismiss() { Quickshell.execDetached([Host.home + "/.config/scripts/claude-jump.sh", "--clear"]); }
+    // A chat outside tmux has no pane, only its session.
+    function show(h) { if (h.id && !h.pane) jump(h); else Agentic.show(h.target); }
+    function dismiss(id) { Quickshell.execDetached([Host.home + "/.config/scripts/claude-jump.sh", "--clear"].concat(id ? [id] : [])); }
+    // The end tells threads apart (apartment-3d-viewer and apartment-3d-viewer-verdict): cut in the middle.
+    function shortName(n) { return n.length > 20 ? n.slice(0, 9) + "…" + n.slice(-10) : n; }
 
     anchors.verticalCenter: parent ? parent.verticalCenter : undefined
-    visible: hot.length > 0 || calm.on
 
-    BarItem {
-        id: calm
-        readonly property bool on: root.hot.length === 0 && (ClaudeThreads.live.length > 0
-            || ClaudeWaiting.finished.length > 0 || ClaudePeers.working > 0)
-        visible: on
+    readonly property bool calm: hot.length === 0 && (ClaudeThreads.active > 0
+        || ClaudeWaiting.finished.length > 0 || ClaudePeers.working > 0)
+
+    // All three parts are made when needed, not hidden: while the whole island is hidden, a Row doesn't notice an item
+    // in it that turns visible, so the robot stayed away until something else showed up (2026-12-22).
+    Repeater { model: root.calm ? 1 : 0; delegate: BarItem {
         hpad: 6
         spacing: 4
         tip: [root.overview, "Click: the main chat · right: dismiss finished answers"].filter(x => x).join("\n\n")
@@ -74,7 +79,7 @@ Row {
             size: Theme.fontSmall
             bold: true
         }
-    }
+    } }
 
     // By index, not by the list itself: the list is new every 2 s, and rebuilt items would lose their hover.
     Repeater {
@@ -86,15 +91,15 @@ Row {
             readonly property color tint: h.stuck ? Theme.love : Theme.gold
             hpad: 6
             spacing: 7
-            tip: [root.line(h), root.overview, "Click: show it in my terminal · middle: its own terminal"].filter(x => x).join("\n\n")
-            onLeftClicked: Agentic.show(h.target)
+            tip: [root.line(h), root.overview, "Click: show it in my terminal · middle: its own terminal" + (h.id ? " · right: dismiss" : "")].filter(x => x).join("\n\n")
+            onLeftClicked: root.show(h)
             onMiddleClicked: root.jump(h)
-            onRightClicked: root.dismiss()
+            onRightClicked: if (h.id) root.dismiss(h.id)
 
             Glyph { anchors.verticalCenter: parent.verticalCenter; text: chip.h.stuck ? "󰀦" : "󰚩"; color: chip.tint }
             Label {
                 anchors.verticalCenter: parent.verticalCenter
-                text: chip.h.name.length > 20 ? chip.h.name.slice(0, 19) + "…" : chip.h.name
+                text: root.shortName(chip.h.name)
                 color: chip.tint
                 size: Theme.fontSmall + 1
                 bold: true
@@ -102,13 +107,12 @@ Row {
         }
     }
 
-    BarItem {
+    Repeater { model: root.hot.length > root.maxNames ? 1 : 0; delegate: BarItem {
         id: more
         readonly property var rest: root.hot.slice(root.maxNames)
-        visible: rest.length > 0
         hpad: 6
         tip: rest.map(root.line).join("\n") + "\n\nClick: show the first of them in my terminal"
-        onLeftClicked: Agentic.show(rest[0].target)
+        onLeftClicked: if (rest.length) root.show(rest[0])
         Label {
             anchors.verticalCenter: parent.verticalCenter
             text: "+" + more.rest.length
@@ -116,5 +120,5 @@ Row {
             size: Theme.fontSmall + 1
             bold: true
         }
-    }
+    } }
 }
