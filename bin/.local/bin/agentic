@@ -6,7 +6,8 @@
 #                          all data and transcripts. Your own (adopted) sessions keep running.
 #                          Stays off across logins until `agentic on`.
 #   agentic status         what runs right now
-#   agentic restart        fresh main chat (same as /exit inside it)
+#   agentic restart        fresh main chat in a new window, with the start options as they are in this file now
+#                          (/exit inside it keeps the ones its window was opened with); not while it answers
 #   agentic brief [--print] what needs me (school from `atlas queue`, waiting and left-open threads, failures,
 #                           inbox, usage); at login
 #   agentic doctor         check the setup; prints one line per problem, nothing when all is well
@@ -182,8 +183,16 @@ doctor)
     done
     ;;
 restart)
-    if has_main_window && main_idle_prompt; then tmux send-keys -t "$(main_pane)" '/exit' Enter
-    else echo "The main chat has something typed or a question open; restart it when it's idle."; exit 1; fi
+    # The window's loop keeps the claude command it was opened with, so the window goes too, not only the chat.
+    if ! has_main_window; then exec "$0" on; fi
+    pane=$(main_pane)
+    if ! main_idle_prompt || tmux capture-pane -p -t "$pane" | grep -v '^[[:space:]]*$' | tail -8 | grep -q 'esc to interrupt'; then
+        echo "The main chat is answering, or has something typed or a question open; restart it when it's idle."; exit 1
+    fi
+    tmux send-keys -t "$pane" '/exit' Enter; sleep 2
+    start_main                                  # before the old window goes, so the session never runs empty
+    tmux kill-window -t "$pane" 2>/dev/null
+    echo "Main chat restarted in a new window."
     ;;
 status)
     if [[ -e $off_flag ]]; then echo "off (agentic on to start)"; exit 0; fi
