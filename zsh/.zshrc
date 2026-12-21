@@ -55,8 +55,9 @@ setopt hist_find_no_dups     # When searching history, don't show duplicates
 source ~/.zsh_aliases
 
 # FZF: a preview window for files and folders, pictures, PDFs and videos too (~/.local/bin/file-preview)
+# Without its link yet (after a pull: ~/dotfiles/install-hyprland.sh --links) it shows text only.
 export FZF_DEFAULT_OPTS="--height 60% --layout=reverse --border \
---preview 'file-preview {}' \
+--preview '$([[ -x ~/.local/bin/file-preview ]] && echo file-preview || echo bat --color=always --style=numbers --line-range=:500) {}' \
 --bind 'ctrl-/:toggle-preview' --preview-window='right,60%,border-left'"
 
 # Functions

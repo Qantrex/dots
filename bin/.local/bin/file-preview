@@ -27,8 +27,8 @@ wipe() {  # blank the preview window: what comes next doesn't always remove the 
 
 draw() {  # a picture on stdin
     # Sixel comes in bands of 6 pixels, and magick fills a cut-off last one with a stray colour: only whole ones.
-    magick "${1:-}-[0]" -auto-orient -resize "${w}x$h>" -background none -extent '%[w]x%[fx:max(6,6*floor(h/6))]' sixel:- ||
-        return
+    magick "${1:-}-[0]" -auto-orient -resize "${w}x$h>" -background none -extent '%[w]x%[fx:max(6,6*floor(h/6))]' sixel:- |
+        LC_ALL=C sed '1s/^\x1bP0;0;0q/\x1bP0;1;0q/'       # tmux rounds up to whole rows: leave that rest clear, not black
     [ -z "${TMUX:-}" ] || setsid -f sh -c 'sleep 0.15; tmux list-clients -t "$1" -F "#{client_name}" |
         while read -r c; do tmux refresh-client -t "$c"; done' x "$(tmux display -p '#{session_id}')" </dev/null >/dev/null 2>&1
 }

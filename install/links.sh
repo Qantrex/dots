@@ -50,6 +50,7 @@ LINKS=(
   ".local/bin/peer|bin"
   ".local/bin/context|bin"
   ".local/bin/desk|bin"
+  ".local/bin/file-preview|bin"
   ".local/bin/journal|bin"
   ".local/bin/voice|bin"
   ".config/systemd/user/service.d/10-agentic-inbox.conf|agentic"
