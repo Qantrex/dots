@@ -892,6 +892,7 @@ hand. All of it is plain scripts in `bin/.local/bin`, usable without any agent:
 | `rbw-pinentry` | rbw's pinentry: answers the database unlock from the login keyring, everything else goes to the normal pinentry; `--save` / `--forget` |
 | `pwrot gen/copy/set/clear/mark/status` | rotate a website password with rbw without printing it: the new one goes into Bitwarden first (the old one stays in its history), then onto the clipboard marked sensitive so cliphist skips it, cleared after 45 s; `mark` updates a row of the account tracker named in `~/.config/pwrot/tracker` |
 | `dubious [link]` / `--clip` | a throwaway sandboxed Firefox for suspicious links (see [Dubious links](#dubious-links)) |
+| `file-preview <file>` | what fzf shows beside the list: pictures, PDF pages and video stills (sixel, in foot and in tmux), text, folders |
 | `clip-private` | pauses the clipboard history (SUPER+SHIFT+C) while copying passwords |
 | `hist-scrub` | removes shell history entries that look like passwords or tokens (dry run by default) |
 

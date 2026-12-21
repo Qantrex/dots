@@ -1,0 +1,46 @@
+#!/bin/sh
+# Preview of one file or folder for fzf's preview window (FZF_DEFAULT_OPTS in .zshrc): pictures, the first page of a PDF
+# and a video still as sixel, text with bat, folders with eza, anything else as `file` names it. Nothing for a line that
+# is no file (the history search).
+# tmux keeps a sixel that a program inside fzf draws, but shows it only at its next repaint, so one is asked for.
+f=${1:-}
+[ -e "$f" ] || exit 0
+case $f in /*) ;; *) f=$PWD/$f ;; esac                 # a name never reads as an option
+
+cw=8 ch=16 sixel=
+if [ -n "${TMUX:-}" ]; then
+    case $(tmux display -p '#{client_termfeatures}') in *sixel*) sixel=1 ;; esac
+    eval "$(tmux display -p 'cw=#{client_cell_width} ch=#{client_cell_height}')"
+else
+    case ${TERM:-} in foot*) sixel=1 ;; esac
+fi
+w=$((${FZF_PREVIEW_COLUMNS:-80} * cw)) h=$(((${FZF_PREVIEW_LINES:-25} - 1) * ch))
+
+wipe() {  # blank the preview window: what comes next doesn't always remove the last picture in tmux
+    [ -n "${FZF_PREVIEW_LEFT:-}" ] && [ -w /dev/tty ] || return 0
+    y=0 out='\0337'
+    while [ $y -lt "$FZF_PREVIEW_LINES" ]; do
+        y=$((y + 1)) out="$out\\033[$((FZF_PREVIEW_TOP + y));$((FZF_PREVIEW_LEFT + 1))H\\033[${FZF_PREVIEW_COLUMNS}X"
+    done
+    printf "$out\\0338" >/dev/tty                       # one short write, so fzf's own output can't fall in between
+}
+
+draw() {  # a picture on stdin
+    # Sixel comes in bands of 6 pixels, and magick fills a cut-off last one with a stray colour: only whole ones.
+    magick "${1:-}-[0]" -auto-orient -resize "${w}x$h>" -background none -extent '%[w]x%[fx:max(6,6*floor(h/6))]' sixel:- ||
+        return
+    [ -z "${TMUX:-}" ] || setsid -f sh -c 'sleep 0.15; tmux list-clients -t "$1" -F "#{client_name}" |
+        while read -r c; do tmux refresh-client -t "$c"; done' x "$(tmux display -p '#{session_id}')" </dev/null >/dev/null 2>&1
+}
+
+[ -z "$sixel" ] || wipe
+mime=$(file -Lb --mime-type "$f")
+case $sixel:$mime in
+*:inode/directory)   exec eza --tree --level=3 --icons --color=always "$f" ;;
+1:image/svg*)        draw svg: <"$f" ;;
+1:image/*)           draw <"$f" ;;
+1:application/pdf)   pdftoppm -png -singlefile -scale-to "$h" "$f" | draw ;;
+1:video/*)           ffmpegthumbnailer -i "$f" -o - -c png -s "$w" 2>/dev/null | draw ;;
+*) if [ -s "$f" ] && [ "$(file -Lb --mime-encoding "$f")" = binary ]; then file -Lb "$f"
+   else exec bat --color=always --style=numbers --line-range=:500 "$f"; fi ;;
+esac

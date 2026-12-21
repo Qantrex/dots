@@ -42,7 +42,7 @@ PKG_THEME=(
   catppuccin-cursors-mocha   # nekosec: catppuccin-mocha-pink-cursors
 )
 
-PKG_APPS=(python-pillow foot firefox nautilus yazi imv zathura zathura-pdf-mupdf ffmpegthumbnailer resvg mpv fastfetch vesktop spotify spotify-adblock spicetify-cli)
+PKG_APPS=(python-pillow foot firefox nautilus yazi imv zathura zathura-pdf-mupdf ffmpegthumbnailer imagemagick poppler resvg mpv fastfetch vesktop spotify spotify-adblock spicetify-cli)
 
 # Larp mode (larp.sh); whatever is missing is left out of the showcase.
 PKG_APPS+=(cava tty-clock cbonsai asciiquarium pipes.sh)

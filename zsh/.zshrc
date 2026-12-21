@@ -54,10 +54,9 @@ setopt hist_find_no_dups     # When searching history, don't show duplicates
 # Aliases
 source ~/.zsh_aliases
 
-# FZF: Add a preview window using bat for files and eza for directories
+# FZF: a preview window for files and folders, pictures, PDFs and videos too (~/.local/bin/file-preview)
 export FZF_DEFAULT_OPTS="--height 60% --layout=reverse --border \
---preview '([[ -d {} ]] && eza --tree --icons --color=always {}) | \
-([[ -f {} ]] && bat --color=always --style=numbers --line-range=:500 {})' \
+--preview 'file-preview {}' \
 --bind 'ctrl-/:toggle-preview' --preview-window='right,60%,border-left'"
 
 # Functions
