@@ -286,7 +286,8 @@
   thread rm <name>                           forget a thread (the transcript stays, but nothing points to it)
 
 The main chat (`agentic`) uses these; they work just as well by hand. At most MAX_RUNNING threads run;
-starting another stops the oldest idle one, which `thread resume` brings back. State files:
+starting another stops an idle one, which `thread resume` brings back: finished ones first, then the one quiet
+for longest, never one the owner wrote to in the last hour. State files:
 ~/.local/share/agentic/threads/<name>.md (facts only).
 """
 import glob
@@ -314,6 +315,7 @@ RECORDS = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".
 DURATIONS = os.path.join(DATA, "durations.jsonl")
 SESSION = "main"
 MAX_RUNNING = 8
+ROOM_OWNER = 60 * 60       # make_room never stops a thread the owner wrote to this recently (2026-12-22)
 UNCOUNTED = {"misc"}  # never counted toward MAX_RUNNING, never stopped to make room, idle between jobs
 # A thread idle this long after a done stop, with its result card written, is stopped and archived by
 # `thread watch`, except these (owner, 2026-11-21). `thread resume` brings any of them back.
@@ -533,18 +535,99 @@ def launch(name, folder, cmd_args, env=None, role="thread"):
     sh(["tmux", "set-option", "-w", "-t", pane, "allow-rename", "off"])
 
 
-def make_room(ag, wins):
+def last_activity(t):
+    """(when something last happened in the thread, when the owner last wrote to it there or answered its dialog), from
+    its transcript, 0 for never. Not the state file's `updated`: a thread that only talks hardly writes it
+    (2026-12-21, 23:59: a chat minutes old was stopped for room because its state file was from 22:23)."""
+    name, tpath = t["name"], transcript_of(t.get("session"))
+    owner, answered = owner_prompt_at(name, tpath, queued=True, last=0, wide=True) if tpath else 0, 0
+    try:
+        with open(tpath, encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        if '"assistant"' not in line and '"answers"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        at = iso_ts(e.get("timestamp", "")) or 0
+        r = e.get("toolUseResult")
+        if e.get("type") == "assistant":
+            answered = max(answered, at)
+        elif isinstance(r, dict) and r.get("answers"):      # a question dialog the owner answered
+            owner = max(owner, at)
+    if not (owner or answered):                             # nothing said yet: since its start
+        try:
+            answered = datetime.strptime(t.get("started", ""), "%Y-%m-%d %H:%M").timestamp()
+        except ValueError:
+            pass
+    return max(owner, answered), owner
+
+
+def finished(t):
+    """Done, nothing open for the owner, and not a thread that stays (KEEP_OPEN, a standing profile)."""
+    return stop_label(t["name"], t)[0] == "done" and t["name"] not in KEEP_OPEN \
+        and not (t.get("profile") and t.get("archive") != "auto")
+
+
+def background_work(name):
+    """The thread's turn is over but something it started still runs, such as its reviewer: `claude agents` calls that
+    idle, the stop hook's progress file says working."""
+    try:
+        return json.load(open(os.path.join(PROGRESS, name + ".json"))).get("state") == "working"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def make_room(ag, wins, starting):
+    """Stop idle threads until `starting` fits under MAX_RUNNING: finished ones first, then the one where nothing
+    happened for longest. Never one the owner wrote to in the last ROOM_OWNER seconds: rather refuse and name it."""
     live = running(ag, wins)
-    while len(live) >= MAX_RUNNING:
-        idle = [t for t in live if live_state(t, ag, wins) == "idle" and target(t["name"], wins)
-                and t.get("origin") != "bare" and empty_prompt(target(t["name"], wins))]
-        if not idle:
-            sys.exit(f"{len(live)} threads are working; none is idle to stop. Stop one first (thread stop <name>).")
-        oldest = min(idle, key=lambda t: t.get("updated", ""))
-        print(f"Stopping the oldest idle thread '{oldest['name']}' to stay at {MAX_RUNNING} (thread resume brings it back).")
-        if not stop(oldest["name"]):
-            sys.exit("Could not stop it safely; stop a thread yourself first.")
-        live = [t for t in live if t["name"] != oldest["name"]]
+    need = len(live) - MAX_RUNNING + 1
+    if need <= 0:
+        return
+    now, free, kept = time.time(), [], []
+    for t in live:
+        pane = target(t["name"], wins)
+        if live_state(t, ag, wins) != "idle" or not pane or t.get("origin") == "bare" or background_work(t["name"]) \
+                or not empty_prompt(pane):
+            continue
+        at, owner = last_activity(t)
+        if now - owner < ROOM_OWNER:
+            kept.append((owner, t["name"], silent(t)))
+        else:
+            free.append((not finished(t), at, t["name"], t))
+    free.sort(key=lambda x: x[:3])
+    if len(free) < need:
+        text = (f"{len(live)} threads run (at most {MAX_RUNNING}) and "
+                + (f"only {len(free)} of the {need} that would have to go" if free else "none")
+                + " can be stopped to make room: the others work, or have a dialog or typed text open.")
+        if kept:
+            text += (f" Idle, but the owner wrote there in the last {ROOM_OWNER // 60} min: " + ", ".join(
+                n + ("" if hush else f" ({datetime.fromtimestamp(at):%H:%M})") for at, n, hush in sorted(kept))
+                + ". Those only with the owner's yes: thread stop <name>.")
+        if free:
+            text += f" Free to stop: {', '.join(x[2] for x in free)}."
+        sys.exit(text)
+    for unfinished, at, name, t in free:
+        if need <= 0:
+            break
+        why = f" (last active {datetime.fromtimestamp(at):%d.%m. %H:%M})" if unfinished else " (finished)"
+        why = "" if silent(t) else why                       # of a silent thread only its name
+        print(f"Stopping '{name}'{why} to stay at {MAX_RUNNING} (thread resume brings it back).")
+        if not stop(name):
+            continue
+        need -= 1
+        # Always a line, so it never goes unnoticed; a wake unless the main chat starts the thread and reads the above.
+        subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add"]
+                       + ([] if os.environ.get("AGENTIC_ROLE") == "main" else ["--wake"])
+                       + ["info", "thread", f"'{name}' was stopped to make room for '{starting}'{why}; `thread resume {name}` brings it back"],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+    if need > 0:
+        sys.exit("Could not stop enough threads safely; stop a thread yourself first.")
 
 
 def stop(name):
@@ -1133,7 +1216,7 @@ def start_profile(p, brief, name=None, folder=None, force=False):
     if name in wins or name == "main":
         sys.exit(f"A tmux window called '{name}' already exists; close it first.")
     if name not in UNCOUNTED:
-        make_room(ag, wins)
+        make_room(ag, wins, name)
     if old:
         prev = old.get("session")
         if prev and transcript_of(prev):
@@ -1249,7 +1332,7 @@ def cmd_start(args):
     proj = lead_project(folder)
     check_cap(name, proj, ag, wins, force)
     if name not in UNCOUNTED:
-        make_room(ag, wins)
+        make_room(ag, wins, name)
     sid = str(uuid.uuid4())
     fm = {"name": name, "folder": folder, "model": model, "status": "running", "session": sid,
           "started": datetime.now().strftime("%Y-%m-%d %H:%M"), "effort": effort}
@@ -1308,7 +1391,7 @@ def cmd_resume(args):
     check_cap(name, proj, ag, wins, force)
     para = project_paragraph(name, proj)
     if name not in UNCOUNTED:
-        make_room(ag, wins)
+        make_room(ag, wins, name)
     # Never written to (no transcript yet): start it fresh under the same session id.
     fresh = not glob.glob(os.path.join(HOME, ".claude/projects/*", fm.get("session", "x") + ".jsonl"))
     # Hub sessions had all of ~; through settings, because --add-dir asks for trust in every session.
@@ -4090,17 +4173,25 @@ OWNER_TALK = 15 * 60     # the owner typed in the thread's window this long ago 
 HELD = os.path.join(os.path.dirname(PROGRESS), "held")     # threads whose lines were held while the owner talked
 
 
-def owner_prompt_at(name, tpath, queued=False):
+def owner_words(text):
+    """A prompt that looks like one of code's lines (CODE_LINES) but is the owner's: pasted text, an image or a file
+    path in front."""
+    text = text.lstrip()
+    return text.startswith(("<pasted_content", "[Image #")) or bool(re.match(r"/[^\s/]+/", text))
+
+
+def owner_prompt_at(name, tpath, queued=False, last=400, wide=False):
     """Unix time of the newest prompt the owner typed into the thread's window, else 0. Not the owner's: a peer
     message, code's lines (CODE_LINES, a relay's wording) and anything `thread send`, `thread start` or
     `thread resume` typed (note_typed, the durations log) shortly before. queued: also what they typed while a turn
-    ran."""
+    ran. last: how many of the transcript's last lines count, 0 for all. wide: rather count one too many
+    (make_room): also owner_words, and what code typed hides one prompt each, not every prompt of the next 2 minutes."""
     try:
         with open(tpath, encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()[-400:]
+            lines = f.readlines()[-last:]
     except (OSError, TypeError):
         return 0
-    prompts = []
+    prompts, hidden = [], []
     # A thread's name in front ("demo: ...") is that thread's `thread send`. Not so in the main chat, where the owner
     # may well start with a thread's name.
     names = thread_names() if name != "main" else ()
@@ -4121,15 +4212,18 @@ def owner_prompt_at(name, tpath, queued=False):
         if (e.get("origin") or {}).get("kind") != "human" and e.get("promptSource") != "typed":
             continue
         text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))
-        if text.lstrip().startswith(CODE_LINES) or relay_text(text, names):
+        at = iso_ts(e.get("timestamp", "")) or 0
+        if (text.lstrip().startswith(CODE_LINES) or relay_text(text, names)) and not (wide and owner_words(text)):
+            hidden.append(at)
             continue
-        prompts.append(iso_ts(e.get("timestamp", "")) or 0)
+        prompts.append(at)
     if not prompts:
         return 0
     try:
         typed = [x for x in json.load(open(os.path.join(TYPED, name + ".json"))) if isinstance(x, (int, float))]
     except (OSError, ValueError, TypeError):
         typed = []
+    opened = []
     try:
         with open(DURATIONS, encoding="utf-8") as f:
             tail = f.readlines()[-300:]
@@ -4141,7 +4235,14 @@ def owner_prompt_at(name, tpath, queued=False):
         except ValueError:
             continue
         if ev.get("thread") == name and ev.get("event") in ("start", "resume"):
-            typed.append(ev.get("ts") or 0)
+            (opened if wide else typed).append(ev.get("ts") or 0)
+    if wide:
+        rest = sorted([(t, True) for t in prompts] + [(t, False) for t in hidden])
+        for x, after in [(x, 120) for x in typed] + [(x, 15) for x in opened]:     # a brief is there within 3 s
+            code = next((p for p in rest if x - 10 <= p[0] <= x + after), None)
+            if code:
+                rest.remove(code)
+        return max([t for t, owner in rest if owner], default=0)
     for t in sorted(prompts, reverse=True):
         if not any(t - 120 <= x <= t + 10 for x in typed):
             return t

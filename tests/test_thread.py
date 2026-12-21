@@ -1518,6 +1518,186 @@ class InboxRetryTest(WatchBase):
             self.assertEqual(f.read(), "flush\n")
 
 
+class RoomTest(WatchBase):
+    """A start with MAX_RUNNING threads running stops an idle one: finished first, then the one quiet for longest,
+    never one the owner wrote to in the last hour."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.bin, "tmux"), "w") as f:                        # /exit closes the window
+            f.write("#!/bin/sh\n"
+                    f'[ "$1" = list-windows ] && cat {self.wins}\n'
+                    f'[ "$1" = send-keys ] && grep -v "\t$3\t" {self.wins} > {self.wins}.n; '
+                    f'[ "$1" = send-keys ] && mv {self.wins}.n {self.wins}\n'
+                    f'[ "$1" = capture-pane ] || exit 0\nfor pane; do :; done\n'
+                    f'cat {self.e.dir}/screen-"${{pane#%}}" 2>/dev/null || printf "done.\\n❯ \\n"\n'
+                    "exit 0\n")
+        self.now = time.time() - T0
+
+    def eight(self, special):
+        """Eight running threads: the special ones (name: progress, state) and working ones around them."""
+        rows = [(n, prog, st) for n, (prog, st) in special.items()]
+        self.threads(rows + [(f"busy{i}", "1/3 x", "busy") for i in range(8 - len(rows))])
+
+    def talk(self, name, *minutes, answer_at=None, then=()):
+        """A thread's transcript: prompts the owner typed so many minutes ago, each answered a minute later."""
+        es = []
+        for m in minutes:
+            es += [dict(prompt(self.now - m * 60, "and this?"), promptSource="typed"), answer(self.now - m * 60 + 60)]
+        self.e.transcript("s-" + name, es + ([answer(self.now - answer_at * 60)] if answer_at else []) + list(then))
+
+    def field(self, name, line):
+        p = os.path.join(self.e.threads, name + ".md")
+        with open(p) as f:
+            text = f.read()
+        with open(p, "w") as f:
+            f.write(text.replace("model: opus", "model: opus\n" + line))
+
+    def start(self, **env):
+        return subprocess.run([sys.executable, THREAD, "start", "extra", self.e.dir, "haiku", "--", "test it"],
+                              capture_output=True, text=True, env={**self.e.env, **env})
+
+    def stopped(self):
+        return sorted(f[:-3] for f in os.listdir(self.e.threads) if f.endswith(".md")
+                      and "\nstatus: stopped\n" in open(os.path.join(self.e.threads, f)).read())
+
+    def inbox(self):
+        try:
+            return open(self.added).read()
+        except OSError:
+            return ""
+
+    def test_a_chatty_thread_with_an_old_state_file_stays_the_finished_one_goes(self):
+        # 2026-12-21 23:59: the chat's state file was the oldest, its last answer minutes old.
+        self.eight({"chatty": ("", "idle"), "ready": ("6/6 done", "idle")})
+        self.talk("chatty", 90, 6)
+        self.talk("ready", answer_at=25)
+        p = os.path.join(self.e.threads, "ready.md")
+        text = open(p).read().replace("updated: 2026-01-05 11:00", "updated: 2026-12-21 23:35")
+        open(p, "w").write(text)
+        r = self.start()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.stopped(), ["ready"])
+        self.assertIn("add --wake info thread 'ready' was stopped to make room for 'extra' (finished); `thread resume ready`",
+                      self.inbox())
+
+    def test_a_finished_one_goes_first_even_when_it_was_active_last(self):
+        self.eight({"quiet": ("1/3 x", "idle"), "ready": ("3/3 done", "idle"), "standing": ("3/3 done", "idle")})
+        self.field("standing", "profile: demo")                          # a standing thread is never "finished"
+        self.talk("quiet", 300)
+        self.talk("standing", 400)
+        self.talk("ready", answer_at=5)
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.stopped(), ["ready"])
+
+    def test_every_way_the_owner_writes_keeps_a_thread(self):
+        typed = dict(promptSource="typed", origin={"kind": "human"})
+        ago = self.now - 300
+        ways = {
+            "path": [dict(prompt(ago, "/tmp/demo/shot.png what is wrong here?"), **typed)],
+            "pasted": [dict(prompt(ago, "<pasted_content id=\"a1\">\nerror\n</pasted_content>"), **typed)],
+            "image": [dict(prompt(ago, "[Image #1] and this?"), **typed)],
+            "midturn": [{"type": "attachment", "timestamp": iso(ago), "attachment": {
+                "type": "queued_command", "prompt": "one more thing", "origin": {"kind": "human"}}}],
+            "after": [dict(prompt(ago, "Answers from the owner: A"), **typed), dict(prompt(ago + 60, "and this?"), **typed)],
+            "resumed": [dict(prompt(ago, "carry on with the list"), **typed), dict(prompt(ago + 60, "and this?"), **typed)],
+        }
+        code = {"brief": [dict(prompt(ago, "Goal: build it"), **typed)], "sent": [dict(prompt(ago, "next job"), **typed)],
+                "round": [dict(prompt(ago, "Answers from the owner: A"), **typed)]}      # answered elsewhere
+        for n, es in {**ways, **code}.items():
+            self.e.transcript("s-" + n, es + [answer(ago + 90)])
+        self.e.events([{"ts": ago - 1, "thread": n, "event": "resume"} for n in ("resumed", "brief")])
+        d = os.path.join(self.e.dir, "state", "agentic", "typed")
+        os.makedirs(d)
+        for n in ("after", "sent", "round"):
+            with open(os.path.join(d, n + ".json"), "w") as f:
+                json.dump([T0 + ago], f)
+        self.eight({n: ("3/3 done", "idle") for n in ways})
+        r = self.start()
+        self.assertNotEqual(r.returncode, 0)
+        for n in ways:
+            self.assertIn(n + " (", r.stderr)
+        for n in code:                                                    # what code typed keeps none
+            self.eight({n: ("3/3 done", "idle"), **{w: ("3/3 done", "idle") for w in ways}})
+            r = self.start()
+            self.assertEqual((r.returncode, self.stopped()), (0, [n]), r.stderr)
+            for left in (n, "extra"):
+                os.remove(os.path.join(self.e.threads, left + ".md"))
+
+    def test_a_silent_thread_shows_nothing_but_its_name(self):
+        self.eight({"secret": ("1/3 x", "idle")})
+        self.field("secret", "report: none")
+        self.talk("secret", 10)
+        r = self.start()
+        self.assertIn("in the last 60 min: secret. ", r.stderr)
+        self.assertIn("only with the owner's yes", r.stderr)
+        self.talk("secret", 300)
+        r = self.start()
+        self.assertIn("Stopping 'secret' to stay", r.stdout)
+        self.assertIn("'secret' was stopped to make room for 'extra'; `thread resume secret`", self.inbox())
+
+    def test_typed_text_and_a_bare_run_are_left_alone(self):
+        self.eight({"typing": ("3/3 done", "idle"), "plain": ("3/3 done", "idle")})
+        self.field("plain", "origin: bare")
+        for n in ("typing", "plain"):
+            self.talk(n, 300)
+        with open(os.path.join(self.e.dir, "screen-0"), "w") as f:
+            f.write("done.\n❯ half a sentence\n")
+        r = self.start()
+        self.assertIn("8 threads run (at most 8) and none can be stopped to make room", r.stderr)
+        self.assertEqual(self.stopped(), [])
+
+    def test_with_too_few_to_stop_none_is_stopped(self):
+        self.eight({"quiet": ("1/3 x", "idle")})
+        with open(self.agents) as f:
+            ag = json.load(f)
+        with open(self.agents, "w") as f:
+            json.dump(ag + [{"sessionId": "s-ninth", "state": "busy"}], f)
+        self.e.state("ninth", "s-ninth")
+        self.talk("quiet", 300)
+        r = self.start()
+        self.assertIn("only 1 of the 2 that would have to go can be stopped", r.stderr)
+        self.assertIn("Free to stop: quiet.", r.stderr)
+        self.assertEqual(self.stopped(), [])
+
+    def test_without_a_finished_one_the_quietest_goes_by_its_transcript(self):
+        self.eight({"quiet": ("1/3 x", "idle"), "later": ("1/3 x", "idle"), "asked": ("3/3 done", "idle")})
+        self.talk("quiet", 300)
+        self.talk("later", 400, answer_at=80)                            # its own answer counts as well
+        self.talk("asked", 30)                                           # finished, but the owner just wrote there
+        r = self.start(AGENTIC_ROLE="main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.stopped(), ["quiet"])
+        self.assertIn("add info thread 'quiet' was stopped", self.inbox())       # the main chat's own start: no wake
+
+    def test_only_threads_the_owner_wrote_to_are_left_the_start_refuses_and_names_them(self):
+        self.eight({"chatty": ("", "idle"), "ready": ("3/3 done", "idle"), "dialog": ("1/3 x", "idle")})
+        self.talk("chatty", 59, then=[bash(self.now - 3000, f"b{i}", "ls") for i in range(500)])    # far up
+        self.talk("ready", 5)
+        self.talk("dialog", 200, then=[dict(result(self.now - 600, "q", "A"), toolUseResult={"answers": {"Which?": "A"}})])
+        r = self.start()
+        self.assertNotEqual(r.returncode, 0)
+        for n in ("chatty", "ready", "dialog"):
+            self.assertRegex(r.stderr, n + r" \(\d\d:\d\d\)")
+        self.assertIn("thread stop <name>", r.stderr)
+        self.assertEqual((self.stopped(), self.inbox()), ([], ""))
+        self.assertFalse(os.path.exists(os.path.join(self.e.threads, "extra.md")))
+        self.talk("chatty", 61)
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.stopped(), ["chatty"])
+
+    def test_a_thread_whose_reviewer_still_runs_and_the_ones_that_stay_open_are_no_finished_ones(self):
+        self.eight({"reviewed": ("3/3 done", "idle"), "fixes": ("3/3 done", "idle"), "quiet": ("1/3 x", "idle")})
+        for n, m in (("reviewed", 600), ("fixes", 100), ("quiet", 200)):
+            self.talk(n, answer_at=m)
+        d = os.path.join(self.e.dir, "state", "agentic", "progress")
+        os.makedirs(d)
+        with open(os.path.join(d, "reviewed.json"), "w") as f:
+            json.dump({"name": "reviewed", "state": "working", "detail": "in the background: 1 subagent", "at": 1}, f)
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.stopped(), ["quiet"])
+
+
 class SettleTest(WatchBase):
     """A turn the owner ended with Esc runs no Stop hook: its progress said 'working' until something else wrote
     to it (2026-11-26). The screen decides: no running turn and no background work is a stop."""
