@@ -89,7 +89,9 @@
                                              turn runs, the message queues until its current tool call ends (it
                                              says so, with how long the turn runs). --now (threads only) presses
                                              Esc first: the running tool stops, its command ends, and the message
-                                             arrives at once; exit 6 when the turn did not stop (nothing typed)
+                                             arrives at once; exit 6 when the turn did not stop (nothing typed).
+                                             From a Claude session the text gets its sender in front ("From the
+                                             main chat: ", "<thread>: "), not from your terminal or the launcher
   thread progress [--brief]                  what each running thread is doing right now: state, how long, its
                                              step ("step 4 of ~7, updated 40 min ago": steps are checkpoints of
                                              uneven size, so no percent), last action, its share of the weekly
@@ -274,7 +276,8 @@
                                              verbatim with keyword tags and the main chat's first answer, the last
                                              consult's decisions with their metric then and now. --close records
                                              the decisions ({"file", "decisions": [{"text", "metric", "expect",
-                                             "answer"}]}); `atlas queue` shows a consult due 7 days after.
+                                             "answer"}]}), here and as consults/<date>.json in agentic-workflow for the
+                                             other machine; `atlas queue` shows a consult due 7 days after.
                                              --around prints the exchange around a time (main chat or a session)
   thread archive <name>...                   finished thread off the lists; state and transcript stay, and
                                              `thread resume`/`thread show` still work
@@ -416,6 +419,11 @@ def log_event(name, event, fm=None, **fields):
 def body_template(goal, folder):
     return (f"\n## Goal\n{goal or '(not written yet)'}\n\n## Now\n\n## Next\n\n## Decisions\n\n"
             f"## Where things are\n- Folder: `{folder}`\n\n## Open for the owner\n")
+
+
+def thread_names():
+    """The names of all threads, archived ones too, without reading their files."""
+    return {os.path.basename(f)[:-3] for f in glob.glob(os.path.join(DIR, "*.md"))}
 
 
 def all_threads(archived=False):
@@ -611,9 +619,33 @@ def input_empty(screen_e):
 
 
 
+def sender_head():
+    """What `thread send` puts in front of a text: who sends it, when that is a Claude session, so the reader and
+    the week's numbers don't take it for the owner's typing (consult 2026-12-21). "" for the owner's own terminal
+    and the launcher. The main chat's shell has CLAUDECODE and AGENTIC_ROLE=main, but no AGENTIC_THREAD. A silent
+    thread isn't named, and neither is a session that is no thread."""
+    me = os.environ.get("AGENTIC_THREAD", "")
+    if not me and not os.environ.get("CLAUDECODE"):
+        return ""
+    if not me and os.environ.get("AGENTIC_ROLE") == "main":
+        return "From the main chat: "
+    me = slug(me) if me else session_threads().get(os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "")
+    return f"{me}: " if me and not private(read(me)[0] or {"name": me}) else "From another Claude session: "
+
+
+def with_sender(text):
+    """The text with its sender in front, unless it is a slash command or a line of code's (CODE_LINES), or says
+    itself who sends it."""
+    head = sender_head()
+    if not head or text.lstrip().startswith(CODE_LINES) or relay_text(text, thread_names()):
+        return text
+    return head + text
+
+
 def cmd_send(args):
     """Type TEXT into a session's input line and press Enter. One way in for everything that
-    sends for me (the launcher's Claude mode), with one rule: never type into a dialog or over a draft."""
+    sends for me (the launcher's Claude mode), with one rule: never type into a dialog or over a draft.
+    A text from a Claude session gets its sender in front (with_sender)."""
     now = args[:1] == ["--now"]
     args = args[1:] if now else args
     if len(args) < 2:
@@ -629,6 +661,7 @@ def cmd_send(args):
     text = message(" ".join(args[1:]))
     if not text:
         sys.exit("thread send: nothing to send")
+    text = with_sender(text)
     # Only Claude sessions: the main chat and threads with a state file, never a shell window.
     if name not in windows() or (name != "main" and read(name)[0] is None):
         print(f"thread send: no running session '{name}' (thread list)", file=sys.stderr)
@@ -4034,6 +4067,9 @@ def owner_prompt_at(name, tpath, queued=False):
     except (OSError, TypeError):
         return 0
     prompts = []
+    # A thread's name in front ("demo: ...") is that thread's `thread send`. Not so in the main chat, where the owner
+    # may well start with a thread's name.
+    names = thread_names() if name != "main" else ()
     for line in lines:
         try:
             e = json.loads(line)
@@ -4051,7 +4087,7 @@ def owner_prompt_at(name, tpath, queued=False):
         if (e.get("origin") or {}).get("kind") != "human" and e.get("promptSource") != "typed":
             continue
         text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))
-        if text.lstrip().startswith(CODE_LINES) or relay_text(text):
+        if text.lstrip().startswith(CODE_LINES) or relay_text(text, names):
             continue
         prompts.append(iso_ts(e.get("timestamp", "")) or 0)
     if not prompts:
@@ -6939,8 +6975,10 @@ def settings_advisor():
 # Consult 2026-12-07: also a lead's or the main chat's own name in front ("demo-lead: ...", "demo-lead here.",
 # "main-chat: ..."), the other machine's main chat ("From the PC main chat (host): ...") and a relay that quotes
 # the owner further in ("This session ends at ... (owner, word for word: ...").
+# Consult 2026-12-21: `thread send` puts the sender in front by itself (sender_head); the older wordings stay, for the
+# older transcripts.
 # Consult 2026-12-15: "Owner's decisions on ..." and "The owner's answers ..." relays of answers asked in the main chat.
-RELAY_TEXT = re.compile(r"^\s*(owner,? word for word|new job from the owner|from the (\w+'?s? )?main[- ]chat\b"
+RELAY_TEXT = re.compile(r"^\s*(owner,? word for word|new job from the owner|from another claude session\b|from the (\w+'?s? )?main[- ]chat\b"
                         r"|(the )?owner'?s (decisions|answers|picks)\b)"
                         r"|\bnote from (the )?main[- ]chat\b|\bowner,? word for word\b", re.I)
 SENDER_HEAD = re.compile(r"^\s*([a-z0-9][a-z0-9._-]*)(:\s| here\b)")
@@ -7228,6 +7266,9 @@ def cmd_week(args):
 # the workflow. `thread consult` writes the data pack (local only: it quotes the owner); the consult thread writes
 # its findings elsewhere and closes the consult with its decisions, which the next pack checks.
 CONSULTS = os.path.join(CONSULT, "consults.json")
+# Each closing record also lies beside its consult file (<date>.json), in the repo both machines have: consults.json
+# stays on the machine that closed it, and a pack on the other one found no last consult (consult 2026-12-21).
+CONSULT_REPO = os.path.join(HOME, "Projects", "agentic-workflow", "consults")
 TAGS = {
     "progress": re.compile(r"\b(progress|pro+g+r?e?s+|prog|how far|status|eta|still (running|working)|is it done|"
                            r"what is (still )?(open|unfinished)|in progress|still (at|on) step|"
@@ -7252,11 +7293,27 @@ PASTED = re.compile(r"<pasted_content[^>]*>.*?(</pasted_content>|$)", re.S)
 
 
 def load_consults():
-    try:
-        c = json.load(open(CONSULTS, encoding="utf-8"))
-        return c if isinstance(c, list) else []
-    except (OSError, ValueError):
-        return []
+    """The closed consults of both machines, oldest first: this one's list and the records in the repo. One record
+    per day, the one closed last."""
+    recs = {}
+    for f in [CONSULTS] + sorted(glob.glob(os.path.join(CONSULT_REPO, "????-??-??.json"))):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                c = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        for r in c if isinstance(c, list) else [c]:
+            if isinstance(r, dict) and r.get("date") and isinstance(r.get("until"), (int, float)) \
+                    and str(r.get("closed", "")) >= str(recs.get(r["date"], {}).get("closed", "")):
+                recs[r["date"]] = r
+    return sorted(recs.values(), key=lambda r: r["until"])
+
+
+def write_json(f, data):
+    with open(f + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+        fh.write("\n")
+    os.replace(f + ".tmp", f)
 
 
 def short_text(t, n=400):
@@ -7606,11 +7663,15 @@ def cmd_consult(args):
                "closed": datetime.now().isoformat(timespec="seconds")}
         cons = [c for c in cons if c.get("date") != rec["date"]] + [rec]
         os.makedirs(CONSULT, exist_ok=True)
-        with open(CONSULTS + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(cons, f, ensure_ascii=False, indent=1)
-        os.replace(CONSULTS + ".tmp", CONSULTS)
+        write_json(CONSULTS, cons)
         print(f"Closed the consult of {rec['date']} with {len(decisions)} decision(s); the next pack starts at "
               f"{datetime.fromtimestamp(rec['until']):%Y-%m-%d %H:%M} and checks them.")
+        if os.path.isdir(CONSULT_REPO):
+            f = os.path.join(CONSULT_REPO, rec["date"] + ".json")
+            write_json(f, rec)
+            print(f"The record is also in {f}: commit it with the consult file, so the other machine has it.")
+        else:
+            print(f"No {CONSULT_REPO} here, so only this machine has the record.")
         return
     prev = cons[-1] if cons else None
     until = parse_when(args[args.index("--until") + 1]) if "--until" in args else time.time()

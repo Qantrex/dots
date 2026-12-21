@@ -166,7 +166,8 @@ PanelWindow {
         const sendTo = (name, sub) => ({
             icon: "󰒊", title: "Send to " + name + (name === here ? " (this workspace)" : ""), subtitle: sub,
             run: () => Quickshell.execDetached(["sh", "-c",
-                '"$0" send "$1" "$2" || notify-send -a Claude "Not sent to $1" "It has a question open or text typed. Answer it in the terminal."',
+                // Mine, not a session's, also when a session restarted the shell: no sender in front of the text.
+                'env -u CLAUDECODE -u AGENTIC_THREAD -u AGENTIC_ROLE "$0" send "$1" "$2" || notify-send -a Claude "Not sent to $1" "It has a question open or text typed. Answer it in the terminal."',
                 win.threadBin, name, t])
         });
         const threadNames = ClaudeThreads.live.map(th => th.name);

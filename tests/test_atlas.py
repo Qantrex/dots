@@ -116,5 +116,37 @@ class ParkedTest(unittest.TestCase):
         self.assertEqual(items["noted"]["level"], "needs")            # listed once, for what it needs
 
 
+class ConsultDueTest(unittest.TestCase):
+    """A consult closed on the other machine counts here too: its record comes with the repo (consult 2026-12-21)."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="atlas-test-")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTIC_")}
+        self.env.update(HOME=self.dir, XDG_DATA_HOME=os.path.join(self.dir, "data"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def put(self, path, data):
+        path = os.path.join(self.dir, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(data, f)
+
+    def due(self):
+        code = ("import json; from importlib.machinery import SourceFileLoader; "
+                f"print(json.dumps(SourceFileLoader('atlas', {ATLAS!r}).load_module().consult_items()))")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [x["text"] for x in json.loads(r.stdout)]
+
+    def test_the_newest_record_of_either_machine_decides(self):
+        rec = lambda date, days: {"date": date, "until": time.time() - days * 86400}
+        self.assertEqual(self.due(), ["workflow consult due (none held yet)"])
+        self.put("data/agentic/consult/consults.json", [rec("2026-01-02", 12)])
+        self.assertEqual(self.due(), ["workflow consult due (last: 2026-01-02)"])
+        self.put("Projects/agentic-workflow/consults/2026-01-12.json", rec("2026-01-12", 2))
+        self.assertEqual(self.due(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

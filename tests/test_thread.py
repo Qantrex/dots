@@ -220,6 +220,12 @@ class LogTest(unittest.TestCase):
         self.assertEqual(sent(tp), "")
         tp = self.e.transcript("s-demo", [typed(now - 120, "Owner, word for word: go on"), answer(now - 100)])
         self.assertEqual(sent(tp), "")                                      # only the main chat's relay
+        self.e.state("other", "s-other")
+        for text in ("From the main chat: go on", "other: go on", "From another Claude session: go on"):
+            tp = self.e.transcript("s-demo", [typed(now - 120, text), answer(now - 100)])
+            self.assertEqual(sent(tp), "")                                  # `thread send` put the sender in front
+        tp = self.e.transcript("s-demo", [typed(now - 120, "colour: go on"), answer(now - 100)])
+        self.assertEqual(sent(tp), "owner")                                 # no thread of that name
         tp = self.e.transcript("s-demo", [prompt(now - 120), answer(now - 100)])
         self.assertEqual(sent(tp), "")                                      # not marked as typed by a person
         tp = self.e.transcript("s-demo", [typed(now - 120), answer(now - 100)])
@@ -1871,6 +1877,34 @@ class SendTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("never interrupted", r.stderr)
 
+    def test_a_session_is_named_in_front_of_its_text(self):
+        """consult 2026-12-21: the reader and the week's numbers must not take a session's text for the owner's."""
+        main = {"CLAUDECODE": 1, "AGENTIC_ROLE": "main"}                # what the main chat's shell really has
+        thread = {"CLAUDECODE": 1, "AGENTIC_ROLE": "thread", "AGENTIC_THREAD": "other"}
+        self.e.state("other", "s-other")
+        sent = lambda text, **env: self.send(text, **env)[1]["sent"]
+        self.assertEqual(sent("make the door wider", **main), ["From the main chat: make the door wider"])
+        self.assertEqual(sent("make the door wider", **thread), ["other: make the door wider"])
+        self.assertEqual(sent("make the door wider", AGENTIC_THREAD="other"), ["other: make the door wider"])
+        self.assertEqual(sent("two\nlines", **main), ["From the main chat: two\nlines"])
+        self.assertEqual(sent("make the door wider"), ["make the door wider"])      # the owner's terminal, the launcher
+        # Left alone: a slash command, a line of code's, and a text that already says who sends it.
+        for text in ("/compact", "[inbox, from code] demo line", "From the main chat: the door", "other: the door",
+                     "main-chat: the door", "Note from the main chat: the door", "Owner, word for word: the door"):
+            self.assertEqual(sent(text, **main), [text])
+            self.assertEqual(sent(text, **thread), [text])
+        self.assertEqual(sent("nobody: the door", **main), ["From the main chat: nobody: the door"])   # no such thread
+
+    def test_a_session_that_is_no_thread_or_a_silent_one_is_not_named(self):
+        anon = ["From another Claude session: make the door wider"]
+        self.assertEqual(self.send("make the door wider", CLAUDECODE=1)[1]["sent"], anon)
+        with open(os.path.join(self.e.threads, "quiet.md"), "w") as f:
+            f.write("---\nname: quiet\nfolder: /tmp\nmodel: opus\nstatus: running\nreport: none\nsession: s2\n---\n")
+        self.assertEqual(self.send("make the door wider", CLAUDECODE=1, AGENTIC_THREAD="quiet")[1]["sent"], anon)
+        self.e.state("other", "s-other")                                # an adopted session: known by its id
+        self.assertEqual(self.send("make the door wider", CLAUDECODE=1, CLAUDE_CODE_SESSION_ID="s-other")[1]["sent"],
+                         ["other: make the door wider"])
+
     def test_only_a_running_session_gets_text(self):
         code, p, err = self.send("hello")
         self.assertEqual(code, 0)
@@ -3304,6 +3338,54 @@ class ConsultTest(WeekTest):
         self.assertIn("Previous consult: 2026-01-06", p2)
         self.assertIn("push progress (owner: yes). Metric `progress_asks_per_day`: 1.0 then, 0.0 now", p2)
         self.assertNotIn("progress?", p2)
+
+    def test_a_headed_prompt_from_a_file_is_a_relay(self):
+        """consult 2026-12-21: `thread send demo "$(cat file)"` leaves no words to match, only the head tells."""
+        self.e.state("demo", "s1")
+        self.e.state("other", "s3")
+        self.main_transcript("m1", [prompt(0, "build it"), bash(10, "t1", 'thread send demo "$(cat /tmp/p.txt)"'),
+                                    result(11, "t1", "")])
+        self.e.transcript("s1", [prompt(12, "From the main chat: make the door wider"), usage(13, "r1"),
+                                 prompt(50, "other: the hinge is done"), usage(51, "r2"),
+                                 prompt(80, "From another Claude session: the paint is dry"), usage(81, "r3"),
+                                 prompt(300, "make it blue please"), usage(310, "r4")])
+        r = {t["thread"]: t for t in self.week()["threads"]}["demo"]
+        self.assertEqual(r["owner"], 1)
+        self.consult("--since", "2026-01-05", "--until", "2026-01-06")
+        p = self.pack("2026-01-06")
+        self.assertIn("make it blue please", p)
+        for relay in ("door wider", "hinge", "paint is dry"):
+            self.assertNotIn(relay, p)
+
+    def test_the_closing_record_travels_with_the_repo(self):
+        """consult 2026-12-21: the record stayed on the machine that closed, and the other one's pack found none."""
+        repo = os.path.join(self.e.dir, "Projects", "agentic-workflow", "consults")
+        local = os.path.join(self.e.dir, "data", "agentic", "consult", "consults.json")
+        self.e.state("demo", "s1")
+        self.main_transcript("m1", [prompt(0, "progress?"), usage(5, "m-r1", "Two threads run.")])
+        dec = os.path.join(self.e.dir, "decisions.json")
+        with open(dec, "w") as f:
+            json.dump({"file": "consults/2026-01-06.md", "decisions": [
+                {"text": "push progress", "metric": "progress_asks_per_day", "expect": "down", "answer": "yes"}]}, f)
+        self.consult("--since", "2026-01-05", "--until", "2026-01-06")
+        self.assertIn("only this machine", self.consult("--close", dec))    # no repo here: said, not made
+        self.assertFalse(os.path.exists(repo))
+        os.makedirs(repo)
+        self.assertIn("commit it", self.consult("--close", dec))
+        rec = json.load(open(os.path.join(repo, "2026-01-06.json")))
+        self.assertEqual(rec, json.load(open(local))[0])
+        self.assertEqual(len(json.load(open(local))), 1)
+        os.remove(local)                                                    # the other machine: only the repo
+        open(os.path.join(repo, "2026-01-07.json"), "w").write("{broken")
+        self.assertEqual(json.loads(self.consult("--last"))["date"], "2026-01-06")
+        self.consult("--until", "2026-01-08")
+        p = self.pack("2026-01-08")
+        self.assertIn("Previous consult: 2026-01-06", p)
+        self.assertIn("push progress (owner: yes). Metric `progress_asks_per_day`: 1.0 then, 0.0 now", p)
+        # An older list here doesn't hide the newer record from the repo.
+        with open(local, "w") as f:
+            json.dump([dict(rec, date="2026-01-02", until=rec["until"] - 4 * 86400)], f)
+        self.assertEqual(json.loads(self.consult("--last"))["date"], "2026-01-06")
 
     def test_the_headline_counts_wakes_the_limit_held_back_once_each(self):
         log = os.path.join(self.e.dir, "state", "agentic", "inbox.wake.log")
