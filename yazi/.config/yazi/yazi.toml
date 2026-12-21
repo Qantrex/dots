@@ -13,6 +13,9 @@ scrolloff      = 8
 wrap       = "yes"
 max_width  = 1800
 max_height = 1800
+# No wait before drawing (preset 30 ms): in tmux the first picture often stayed blank until the next file was
+# hovered. Drawn in 30 of 36 starts with 0, 12 of 32 with the preset, 0 of 18 with 300 (2026-12-21).
+image_delay = 0
 
 # What opens what. Enter = the desktop's default app in its own window
 # (text -> micro in foot, PDF -> zathura, image -> imv, video -> mpv; see
