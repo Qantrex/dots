@@ -226,7 +226,8 @@
                                              right after a resume from suspend, gives one [stuck] inbox line
                                              with a wake and progress "stuck", once per quiet period (never
                                              while background shells or agents run for it; those give [stalled]
-                                             after 20 min). A turn that ended on an API error gets the same,
+                                             after 20 min, a Bash call without CPU [hung] after 5; both are
+                                             "stuck" in the progress and the bar too, until it moves). A turn that ended on an API error gets the same,
                                              except after a lost connection (or a 5xx): then the watch continues
                                              the thread by itself, the main chat and silent threads too, once the
                                              API has answered for a minute. Five tries with growing waits, then
@@ -5074,9 +5075,13 @@ def tokens_shown(screen):
     return m[-1] if m else ""
 
 
-def mark_stuck(name, detail, now):
-    """Progress "stuck" for a thread the watch reported (signal "quiet"); its next tool call makes it working
-    again (the session hook writes every change)."""
+STUCK_WATCHED = ("quiet", "hung", "stalled")     # the watch's own stuck signals; its turn still runs
+
+
+def mark_stuck(name, detail, now, signal="quiet"):
+    """Progress "stuck" for a thread the watch reported (signal: quiet, hung = a Bash call without CPU, stalled =
+    background work that stands still), for the bar; its next tool call makes it working again (the session hook
+    writes every change)."""
     path = os.path.join(PROGRESS, name + ".json")
     try:
         p = json.load(open(path))
@@ -5084,8 +5089,25 @@ def mark_stuck(name, detail, now):
         p = {"name": name}
     if silent(read(name)[0]):
         detail = ""
-    p.update(state="stuck", detail=detail[:160], at=int(now), since=int(now), signal="quiet")
+    p.update(state="stuck", detail=detail[:160], at=int(now), since=int(now), signal=signal)
     os.makedirs(PROGRESS, exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(p, f)
+    os.replace(path + ".tmp", path)
+    rebuild_progress()
+
+
+def unmark_stuck(name, signal, detail=""):
+    """The watch sees what it marked with this signal move again without a tool call: working."""
+    path = os.path.join(PROGRESS, name + ".json")
+    try:
+        p = json.load(open(path))
+    except (OSError, ValueError):
+        return
+    if (p.get("state"), p.get("signal")) != ("stuck", signal):
+        return
+    p.update(state="working", detail=detail, at=int(time.time()), since=int(time.time()))
+    p.pop("signal")
     with open(path + ".tmp", "w") as f:
         json.dump(p, f)
     os.replace(path + ".tmp", path)
@@ -5204,7 +5226,7 @@ def in_background(screen, p):
     """Background work runs for the thread (a shell or agent in its pane's footer), or its stop said it waits on
     some (the stop hook's progress "in the background: ..."). It continues by itself when that work reports."""
     return bool(BACKGROUND.search("\n".join(screen.splitlines()[-8:]))) \
-        or str(p.get("detail", "")).startswith("in the background")
+        or str(p.get("detail", "")).startswith("in the background") or p.get("signal") == "stalled"
 
 
 def retire_finished(ag, wins, now=None):
@@ -6055,6 +6077,8 @@ def hung_check(name, t, ag, w, act, now, cpu, tpath):
     if not shell:
         for k in ("hung_call", "hung_at", "hung"):
             w.pop(k, None)
+        if pid and cpu and not call:             # answered or interrupted: no longer that call's fault
+            unmark_stuck(name, "hung")
         return False
     used = cpu["used"]
     busy, what = tree_state(subtree(shell, cpu["kids"]),
@@ -6062,6 +6086,7 @@ def hung_check(name, t, ag, w, act, now, cpu, tpath):
     if busy:
         w["hung_call"], w["hung_at"] = call[0], now
         w.pop("hung", None)
+        unmark_stuck(name, "hung")
         return True
     if w.get("hung_call") != call[0]:      # first seen idle: idle since the last snapshot or the call's start
         w["hung_call"], w["hung_at"] = call[0], now - min(cpu["awake"], max(0.0, now - call[2]))
@@ -6075,6 +6100,7 @@ def hung_check(name, t, ag, w, act, now, cpu, tpath):
         subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "hung", "thread", text[:400]],
                        stdin=subprocess.DEVNULL, capture_output=True)
         w["hung_told"], w["reported"] = call[0], act
+        mark_stuck(name, f"no CPU for {int(idle // 60)} min: {call[1]}", now, "hung")
     return True
 
 
@@ -6088,6 +6114,8 @@ def background_stall(name, t, ag, w, act, now, cpu, tpath):
     if busy or not w.get("busy_at"):
         w["busy_at"] = now
     last = max(w["busy_at"], act, waiting_until(tpath) if tpath else 0)
+    if now - last < STALL_AFTER:
+        unmark_stuck(name, "stalled", "in the background: moving again")
     if now - last >= STALL_AFTER and w.get("reported") != act:
         lt = last_tool(tpath) if tpath else ""
         text = (f"'{name}' looks stalled since {datetime.fromtimestamp(last):%H:%M}: "
@@ -6095,6 +6123,7 @@ def background_stall(name, t, ag, w, act, now, cpu, tpath):
         subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "stalled", "thread", text[:400]],
                        stdin=subprocess.DEVNULL, capture_output=True)
         w["reported"] = act
+        mark_stuck(name, f"background work still since {datetime.fromtimestamp(last):%H:%M}: {lt or what}", now, "stalled")
 
 
 def lead_waits(slept):
@@ -6168,7 +6197,7 @@ def cmd_watch(args):
                 with open(os.path.join(PROGRESS, name + ".json"), "w") as f:
                     json.dump(p, f)
                 rebuild_progress()
-        runs = p.get("state") == "working" or (p.get("state") == "stuck" and p.get("signal") == "quiet")
+        runs = p.get("state") == "working" or (p.get("state") == "stuck" and p.get("signal") in STUCK_WATCHED)
         working = st == "working" or runs
         waits = st == "waiting" or p.get("state") == "needs you" or (
             not runs and (bool(t.get("needs")) or bool(open_round(name))))

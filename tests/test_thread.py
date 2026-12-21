@@ -1086,6 +1086,11 @@ class ProcWatchBase(WatchBase):
             p.wait()
         super().tearDown()
 
+    def bar(self):
+        """What the bar reads: ~/.cache/agentic-threads.json by name."""
+        with open(os.path.join(self.e.dir, "cache", "agentic-threads.json")) as f:
+            return {p["name"]: p for p in json.load(f)}
+
     def start(self, cmd):
         p = subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs.append(p)
@@ -1136,8 +1141,13 @@ class BackgroundStallTest(ProcWatchBase):
         self.assertIn("'demo' looks stalled since", lines[0])
         self.assertIn("`sleep 30`", lines[0])
         self.assertIn("--wake stalled", lines[0])
+        self.assertEqual((self.bar()["demo"]["state"], self.bar()["demo"]["signal"]), ("stuck", "stalled"))
         self.e.run("watch")                                          # the same spell: no second line
         self.assertEqual(len(open(self.added).read().splitlines()), 1)
+        self.assertEqual(self.bar()["demo"]["state"], "stuck")
+        self.e.transcript("s-demo", [prompt(0), {**answer(0, "The next part runs."), "timestamp": now_iso()}])
+        self.e.run("watch")
+        self.assertEqual(self.bar()["demo"]["state"], "working")
 
     def test_a_live_monitor_or_a_named_start_time_is_waiting(self):
         self.thread_running("while :; do sleep 30; done")
@@ -1255,8 +1265,23 @@ class HungTest(ProcWatchBase):
         self.e.run("watch")
         self.assertEqual(len(self.lines()), 1)
         out = self.e.run("progress", "--brief")
-        self.assertIn("demo working", out)
+        self.assertIn("demo stuck", out)
+        self.assertEqual(self.bar()["demo"]["signal"], "hung")
+        self.assertIn("cargo test -q demo", self.bar()["demo"]["detail"])
         self.assertIn("hung? its Bash call used no CPU for 5+ min: `cargo test -q demo`", out)
+
+    def test_a_hung_call_that_uses_cpu_again_is_working(self):
+        flag = os.path.join(self.e.dir, "go")
+        self.calling(f"while [ ! -e {flag} ]; do sleep 1; done; while :; do :; done")
+        self.e.env["THREAD_HUNG_CPU"] = "0.05"          # the waiting loop starts a sleep a second
+        self.five_idle_minutes()
+        self.assertEqual(self.bar()["demo"]["state"], "stuck")
+        self.e.env["THREAD_HUNG_CPU"] = "0.001"
+        open(flag, "w").close()
+        time.sleep(3)
+        self.e.run("watch")
+        self.assertEqual(self.bar()["demo"]["state"], "working")
+        self.assertNotIn("signal", self.bar()["demo"])
 
     def test_an_idle_call_next_to_a_background_shell_is_hung_too(self):
         self.calling("sleep 120; true", footer="1 shell · esc to interrupt")
