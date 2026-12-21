@@ -9,8 +9,7 @@
                                              <profiles>/<profile>.md (front matter: model, folder, report,
                                              archive, effort, advisor, description, start; the body is its
                                              standing prompt; effort low..max, default medium on Opus, else
-                                             high; advisor off or a model, default the settings'
-                                             advisorModel). A new
+                                             high; advisor off or a model, default off). A new
                                              session each time, one state file across them; the standing
                                              prompt and these thread rules go into the system prompt on every
                                              start and resume, so they survive compaction. start: is a standing
@@ -325,7 +324,7 @@ PROFILES = os.environ.get("AGENTIC_PROFILES") or os.path.join(DATA, "profiles")
 PROFILE_FIELDS = ("model", "folder", "report", "archive", "effort", "advisor", "description", "start")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_EFFORT = {"opus": "medium"}            # Opus 5.6's own default; what 5.5 did on high says nothing about 5.6
-ADVISORS = ("off", "fable", "opus", "sonnet")   # off, or an advisor model; left out: settings' advisorModel
+ADVISORS = ("off", "fable", "opus", "sonnet")   # off (the default), or an advisor model
 REPORTS = ("normal", "none")      # none: a silent thread, nothing it does reaches the main chat
 ARCHIVES = ("never", "auto")      # auto: archived 30 min after a done stop, like other threads
 # Threads compact at 240k: the fixed base is about 60k, so 150k (the first cap) left a research thread
@@ -860,6 +859,20 @@ def note_typed(name):
         pass
 
 
+# Threads run without the advisor; a fresh subagent looks at the finished result instead (owner, 2026-12-21). Its
+# model is set only in the agent's own file, ~/.claude/agents/reviewer.md. Silent threads don't get this: security
+# work never goes to another model.
+REVIEW = ("Before you report a feature, creative work, school work or a final pick (what to buy, which option to "
+          "take) as done, have the finished result reviewed: one Agent call with subagent_type \"reviewer\". It "
+          "knows only your prompt, so give it the goal in full (what was asked and what done means), the changed "
+          "files or commits or the finished text, and how to check it (commands, pages, sources). Leave out your own "
+          "opinion of the work, what you are unsure about and what you already tried. Wait for its answer before the final "
+          "`thread step`, check each finding yourself, fix what holds, and say in your report in one sentence what "
+          "the review changed. One review is enough unless the fixes were a rework. Not for lookups, merging, "
+          "builds, file moves and other small jobs, and never for security work. If the reviewer can't run (a usage "
+          "limit), say in your report that the review is missing.")
+
+
 def protocol(name, report="normal"):
     """How a thread works with the main chat (or, silent, without it): sent with the brief, and for a profile
     thread attached to its system prompt, so it survives compaction and restarts."""
@@ -913,7 +926,7 @@ def protocol(name, report="normal"):
                   "`thread needs --clear` as soon as the owner's answer or OK arrives (a final done clears an older one by "
                   "itself); the main chat hears a new needs line at once. When "
                   "something the owner is waiting on breaks (a connection, a running transfer, a device), run "
-                  "`thread needs` within a minute with what broke, then look for the cause.")
+                  "`thread needs` within a minute with what broke, then look for the cause. " + REVIEW)
 
 
 def lead_project(folder):
@@ -938,7 +951,8 @@ def project_paragraph(name, proj):
             "in its Branches table (branch, module, what done means). If there is no row for it, ask the lead "
             "before you build. Work in your own worktree on your own branch, cut from the local branch "
             f"`{integ}`, and stay inside your module's paths; when you need a change in another module's files or "
-            "in a shared file, ask its owner or the lead instead of making it. When the work is done: `git rebase "
+            "in a shared file, ask its owner or the lead instead of making it. When the work is done (a feature: "
+            "reviewed, see the review before done in your thread rules): `git rebase "
             f"{integ}`, `lead check` (it runs the project's checks and takes their locks itself), `lead land`, then "
             "tell the lead in one message (branch, commit, what a teammate should know). Where the lead's brief or "
             "the project file's Decisions say otherwise (a landing order, such as telling the lead before `lead "
@@ -1019,7 +1033,7 @@ def load_profile(name):
          "folder": os.path.abspath(os.path.expanduser(f.get("folder") or "~")),
          "report": f.get("report") or "normal", "archive": f.get("archive") or "never",
          "effort": f.get("effort") or DEFAULT_EFFORT.get(f.get("model") or "opus", "high"),
-         "advisor": f.get("advisor", ""),
+         "advisor": f.get("advisor") or "off",
          "description": f.get("description", ""), "start": f.get("start", ""), "prompt": prompt}
     problems += [f"unknown field '{k}' (known: {', '.join(PROFILE_FIELDS)})" for k in f if k not in PROFILE_FIELDS]
     if p["model"] not in MODELS:
@@ -1199,10 +1213,10 @@ def cmd_start(args):
         if not os.path.isdir(folder):
             sys.exit(f"No folder {folder}")
         return start_profile(role, brief, name=slug(args[0]), folder=folder, force=force)
-    effort, advisor = opts.get("effort", ""), opts.get("advisor", "")
+    effort, advisor = opts.get("effort", ""), opts.get("advisor") or "off"
     if effort and effort not in EFFORTS:
         sys.exit(f"--effort: one of {', '.join(EFFORTS)}")
-    if advisor and advisor not in ADVISORS:
+    if advisor not in ADVISORS:
         sys.exit(f"--advisor: one of {', '.join(ADVISORS)}")
     prof = load_profile(slug(args[0])) if args else None
     if prof:
@@ -1234,21 +1248,20 @@ def cmd_start(args):
     sid = str(uuid.uuid4())
     fm = {"name": name, "folder": folder, "model": model, "status": "running", "session": sid,
           "started": datetime.now().strftime("%Y-%m-%d %H:%M"), "effort": effort}
-    if advisor:
-        fm["advisor"] = advisor
+    fm["advisor"] = advisor
     write(name, fm, body_template(brief.split("\n")[0][:300], folder))
     log_event(name, "start", fm, folder=folder)
     prompt, para = [], project_paragraph(name, proj)
     if brief:
         prompt = [brief + "\n\n(" + protocol(name) + ")" + ("\n\n" + para if para else "")]
-    # The model's default effort and the settings' advisor unless --effort / --advisor say otherwise; both stay for
+    # The model's default effort and no advisor unless --effort / --advisor say otherwise; both stay for
     # resumes.
     aargs, aenv = advisor_launch(advisor)
     # Without a brief the project's rules go into the system prompt (on resume always: see cmd_resume).
     aargs += ["--append-system-prompt", para] if para and not brief else []
     launch(name, folder, prompt + ["-n", name, "--session-id", sid, "--model", model, "--effort", effort,
                                    "--autocompact", AUTOCOMPACT] + aargs, aenv)
-    print(f"Thread '{name}' started ({model}, effort {effort}, advisor {advisor or 'from settings'}) in {folder}: tmux window {SESSION}:{name}, `dock show {name}`.")
+    print(f"Thread '{name}' started ({model}, effort {effort}, advisor {advisor}) in {folder}: tmux window {SESSION}:{name}, `dock show {name}`.")
     lead_note(name, folder, proj, ag, wins)
 
 

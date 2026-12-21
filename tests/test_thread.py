@@ -2650,7 +2650,7 @@ class ProfileTest(unittest.TestCase):
         open(os.path.join(self.prof, "README.md"), "w").write("# notes\n")
         r = self.run_rc("profiles")
         self.assertEqual(r.returncode, 1)
-        self.assertRegex(r.stdout, r"good +haiku +/tmp +report none +archive never +effort high +not started")
+        self.assertRegex(r.stdout, r"good +haiku +/tmp +report none +archive never +effort high +advisor off +not started")
         self.assertIn("A demo.", r.stdout)
         self.profile("builder", "model: opus\nfolder: /tmp")
         self.assertRegex(self.run_rc("profiles").stdout, r"builder +opus .*effort medium")
@@ -2720,6 +2720,18 @@ class ProfileTest(unittest.TestCase):
         self.e.run("start", "plain", "--", "only this")
         self.assertEqual(self.launched("plain")[0], "only this")
 
+    def test_threads_are_told_to_have_a_result_reviewed_silent_ones_are_not(self):
+        self.profile("quiet", f"model: haiku\nfolder: {self.e.dir}\nreport: none")
+        self.profile("loud", f"model: haiku\nfolder: {self.e.dir}")
+        self.e.run("start", "builder", self.e.dir, "--", "build it")
+        self.e.run("start", "loud")
+        self.e.run("start", "quiet")
+        text = lambda n: "\n".join(self.launched(n))
+        for n in ("builder", "loud"):
+            self.assertIn('subagent_type "reviewer"', text(n))
+            self.assertNotIn("fable", text(n).lower())               # its model is named only in the agent's file
+        self.assertNotIn("reviewer", text("quiet"))
+
     def test_list_live_leaves_out_threads_stopped_over_a_day_ago(self):
         stamp = lambda days: time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - days * 86400))
         for name, days in (("fresh", 0.5), ("ancient", 3), ("older", 9)):
@@ -2754,7 +2766,7 @@ class ProfileTest(unittest.TestCase):
         args = self.launched("other")
         self.assertEqual(json.loads(args[args.index("--settings") + 1]), {"advisorModel": "sonnet"})
         self.assertNotIn("ADVISOR", run("other"))
-        self.assertNotIn("ADVISOR", run("plain"))
+        self.assertIn(" CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 ", run("plain"))       # nothing said: no advisor
         self.assertNotIn("--settings", self.launched("plain"))
 
     def test_plain_start_takes_effort_and_advisor_keeps_them_on_resume_and_logs_them(self):
@@ -2776,6 +2788,8 @@ class ProfileTest(unittest.TestCase):
         self.e.run("start", "builder", self.e.dir)                        # no model, no effort: Opus on its own default
         args = self.launched("builder")
         self.assertEqual((args[args.index("--model") + 1], args[args.index("--effort") + 1]), ("opus", "medium"))
+        self.assertIn(" CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1 ", run("builder"))               # and no advisor
+        self.assertNotIn("--settings", args)
         self.e.run("start", "thinker", self.e.dir, "opus", "--effort", "high")
         args = self.launched("thinker")
         self.assertEqual(args[args.index("--effort") + 1], "high")
