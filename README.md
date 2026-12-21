@@ -298,9 +298,12 @@ dismissed. Do Not Disturb keeps critical ones only.
 
 **OSD:** volume (from anywhere), mic mute and brightness, bottom centre.
 
+**Claude threads in the bar** (`bar/AgentItem.qml`, every theme): a grey robot
+with the number of working threads while all is well; a gold name waits for me, a
+rose name with a triangle is stuck. Click a name to go to that thread.
+
 **Agentic parts** (theme `root-agentic` only, `services/Agentic.qml`): the
-agent item in the bar, the thread dots on the workspaces and the Claude mode of
-the launcher above. They exist only while the theme renders `agentic.json`; in
+thread dots on the workspaces and the Claude mode of the launcher above. They exist only while the theme renders `agentic.json`; in
 every other theme `Agentic.enabled` is false. The agent panel this theme had
 (the main chat and its threads as tabs on the right edge, with cards to answer
 permission requests) was removed on 2026-11-29: the main chat is always open in

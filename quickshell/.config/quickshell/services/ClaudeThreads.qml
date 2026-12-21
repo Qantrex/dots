@@ -5,10 +5,14 @@ import Quickshell
 import Quickshell.Io
 
 // What the main Claude chat's threads are doing, from ~/.cache/agentic-threads.json, which the session hook in
-// ~/Projects/claude-config writes on every tool call of a thread (code only). Stale entries (no news for 2 h)
-// don't count. A thread needs me while its state is "needs you" (a dialog open in its window, a permission prompt,
-// a needs or questions stop) and that began in the last 12 h; an older one is still open but listed apart
-// (`atlas queue`), not counted: left-open sessions from earlier days kept the bar at 7 (2026-12-09).
+// ~/Projects/claude-config writes on every tool call of a thread and `thread watch` when one is stuck (code only).
+// Entries without news for 2 h don't count as at work.
+//   needing  state "needs you" (a dialog open in its window, a permission prompt, a needs or questions stop) that
+//            began in the last 12 h; an older one is still open but listed apart (`atlas queue`), not counted:
+//            left-open sessions from earlier days kept the bar at 7 (2026-12-09)
+//   stuck    state "stuck" for less than 12 h: an API error, nothing new for 10 min, a hung command, stalled
+//            background work. A lost connection counts after 15 min: until then the watch continues it by itself
+// Silent threads (profile report: none) are left out of everything here.
 Singleton {
     id: root
 
@@ -16,12 +20,12 @@ Singleton {
     readonly property var live: list.filter(t => Date.now() / 1000 - t.at < 7200 && t.state !== "idle")
     readonly property int working: live.filter(t => t.state === "working").length
     readonly property int freshSeconds: 12 * 3600
+    readonly property int reconnectSeconds: 15 * 60
     function age(t) { return Date.now() / 1000 - (t.since || t.at || 0) }
-    function isThread(name) { return list.some(t => t.name === name) }
     readonly property var needing: list.filter(t => t.state === "needs you" && age(t) < freshSeconds)
     readonly property var stale: list.filter(t => t.state === "needs you" && age(t) >= freshSeconds)
-    readonly property bool needsMe: needing.length > 0
-    readonly property string first: (needing[0] || live[0] || {}).name || "main"
+    readonly property var stuck: list.filter(t => t.state === "stuck" && age(t) < freshSeconds
+        && (t.signal !== "connection" || age(t) >= reconnectSeconds))
     readonly property string staleTooltip: stale.map(t => {
         const h = Math.round(age(t) / 3600)
         return t.name + " · " + (h < 48 ? h + " h" : Math.round(h / 24) + " d")
@@ -36,7 +40,7 @@ Singleton {
     function parse() {
         try {
             const j = JSON.parse(file.text())
-            list = Array.isArray(j) ? j : []
+            list = Array.isArray(j) ? j.filter(t => !t.silent) : []
         } catch (e) {
             list = []
         }

@@ -113,35 +113,12 @@ Island {
             }
         }
 
-        // Theme root-agentic: one agent item in place of the three Claude items below (bar/AgentItem.qml).
+        // The Claude threads: a grey robot while all is well, else the names of those that wait or are stuck.
         AgentItem {}
-
-        // Claude sessions waiting for me. Click: answer the one that waited longest in my terminal on tmux main
-        // (`dock`); middle-click: go to its terminal; right-click: dismiss.
-        Flag {
-            visible: ClaudeWaiting.count > 0 && !Agentic.enabled
-            icon: "󰭹"
-            label: ClaudeWaiting.count > 1 ? String(ClaudeWaiting.count) : ""
-            tip: "Claude is waiting\n" + ClaudeWaiting.tooltip + "\nClick: answer it in my terminal · middle: go to its terminal · right: dismiss all"
-            onLeftClicked: Quickshell.execDetached([Host.home + "/.local/bin/dock", "show", "--focus", "--first"])
-            onMiddleClicked: Quickshell.execDetached([Host.home + "/.config/scripts/claude-jump.sh", "--first"])
-            onRightClicked: Quickshell.execDetached([Host.home + "/.config/scripts/claude-jump.sh", "--clear"])
-        }
-
-        // Threads of the main Claude chat at work (`thread`): how many, gold when one needs me. Tooltip: what each
-        // one does right now. Click: show it in my terminal on tmux main (`dock show --focus`).
-        Flag {
-            visible: ClaudeThreads.live.length > 0 && !Agentic.enabled
-            icon: "󰑮"
-            tint: ClaudeThreads.needsMe ? Theme.gold : Theme.fg
-            label: ClaudeThreads.working > 0 ? String(ClaudeThreads.working) : ""
-            tip: "Claude threads\n" + ClaudeThreads.tooltip + "\nClick: show it in my terminal"
-            onLeftClicked: Quickshell.execDetached([Host.home + "/.local/bin/dock", "show", "--focus", ClaudeThreads.first])
-        }
 
         // Claude plan usage: only from 70 % of the 5-hour or the weekly window.
         Flag {
-            visible: ClaudeUsage.high && !Agentic.enabled
+            visible: ClaudeUsage.high
             icon: "󰊚"
             tint: ClaudeUsage.peak >= 90 ? Theme.love : Theme.gold
             label: Math.round(ClaudeUsage.peak) + "%"

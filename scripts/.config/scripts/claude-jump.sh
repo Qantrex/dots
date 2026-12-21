@@ -20,7 +20,7 @@ foot_of() {
 case $1 in
 --clear)
     for r in "$state"/*.json; do
-        [[ -f $r ]] && grep -q '"waiting"' "$r" && jq 'del(.waiting, .why)' "$r" > "$r.tmp" && mv -f "$r.tmp" "$r"
+        [[ -f $r ]] && grep -q '"waiting"' "$r" && jq 'del(.waiting, .why, .ask)' "$r" > "$r.tmp" && mv -f "$r.tmp" "$r"
     done
     echo '[]' > "$summary"
     exit 0 ;;

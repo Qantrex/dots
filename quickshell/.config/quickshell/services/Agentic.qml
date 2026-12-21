@@ -5,8 +5,8 @@ import Quickshell
 import Quickshell.Io
 
 // Whether the theme root-agentic is on: it renders agentic.json (theme/themes/root-agentic/templates/),
-// which turns on the bar's one agent item (bar/AgentItem.qml), the thread dots on workspaces
-// (ClaudeWorkspaces) and the launcher's Claude mode. Every other theme keeps the shell it had.
+// which turns on the thread dots on workspaces (ClaudeWorkspaces) and the launcher's Claude mode. Every other
+// theme keeps the shell it had. The bar's agent item (bar/AgentItem.qml) shows in every theme and on every machine.
 // The agent panel with its chat tabs and request cards was removed on 2026-11-29: the owner answers in
 // the terminal, and clicks go there through `dock show --focus`.
 Singleton {
