@@ -34,7 +34,7 @@ Managed with [GNU Stow](https://www.gnu.org/software/stow/) for clean symlinks a
 | `homerow` | Launcher entry and icon for the homerow typing test, a Rust TUI in its own foot window (`scripts/homerow.sh`). The binary is built from `~/Projects/homerow` with `npm run deploy` |
 | `yazi` | yazi file manager: Enter steps into folders and opens files in their desktop app (Shift+Enter for every choice, e.g. edit in place), keys `gn` Nautilus here, `gT` terminal, `gv` vault, colours from the theme (`theme/templates/yazi.toml`) |
 | `nautilus` | Nautilus right-click scripts: Open in yazi, Open terminal here |
-| `desktop-entries` | `yazi.desktop` and `micro-foot.desktop`: open in a foot window, so folders / text files can default to them |
+| `desktop-entries` | `yazi.desktop` and `micro-foot.desktop`: open in a foot window, so folders / text files can default to them. `claude-office.desktop` and its icon: starts `~/Projects/claude-office` |
 | `btop` / `cava` | btop settings and `theme.theme`, cava config, both from the theme |
 | `mangohud` | In-game overlay (`theme/templates/MangoHud.conf`): one compact line, hidden until Right Shift + F12, greys with gold/love when FPS or load get bad |
 | `gamemode` | `gamemode.ini`: priority, performance CPU governor, and `scripts/game-mode.sh`, which turns Hyprland's blur, glow and animations off while a game runs and puts the saved values back after |

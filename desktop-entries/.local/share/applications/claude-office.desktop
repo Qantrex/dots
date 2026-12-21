@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Claude Office
+GenericName=Pixel office
+Comment=The running Claude threads as workers in a pixel office; closing the window ends it
+Exec=sh -c "exec \\$HOME/Projects/claude-office/claude-office"
+Icon=claude-office
+Terminal=false
+Categories=Game;
+Keywords=claude;office;pixel;threads;agents;company;
