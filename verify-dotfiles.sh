@@ -88,6 +88,21 @@ for entry in "${LINKS[@]}"; do
   echo
 done
 
+# Every file of a package has to be under one of the links, or nothing above looks at it (2026-12-22: 20 files
+# were not, and one package was never linked at all).
+echo "=== $(pad "links.sh is complete") ==="
+unlisted=0
+while IFS= read -r f; do
+  covered=0
+  for entry in "${LINKS[@]}"; do
+    p="${entry##*|}/${entry%%|*}"
+    [[ $f == "$p" || $f == "$p"/* ]] && { covered=1; break; }
+  done
+  (( covered )) || { echo "  ❌ Not in install/links.sh: $f"; unlisted=1; fail=1; }
+done < <(git -C "$REPO" ls-files -- '*/.*')
+(( unlisted == 0 )) && echo "  ✅ Every package file is under a link."
+echo
+
 # Hyprland's Lua config: catch syntax errors before they gate a login.
 if command -v luac >/dev/null 2>&1; then
   echo "=== $(pad "hypr lua") ==="
