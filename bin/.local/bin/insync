@@ -964,7 +964,9 @@ def index_tree(repo):
     gd = git(repo, "rev-parse", "--absolute-git-dir")[1]
     idx = os.path.join(gd, "insync-index")
     try:
-        shutil.copyfile(os.path.join(gd, "index"), idx)
+        # With its time: git checks a file again when it changed in the same second the index was written, so a
+        # newer copy hid an edit made right after a commit.
+        shutil.copy2(os.path.join(gd, "index"), idx)
     except OSError:
         return None
     env = dict(os.environ, GIT_INDEX_FILE=idx)

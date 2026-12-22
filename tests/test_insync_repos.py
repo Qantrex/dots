@@ -191,6 +191,26 @@ class ReposTest(unittest.TestCase):
         self.assertEqual(self.head("pc", "Projects/app"), new)
         self.assertEqual(self.g("pc", "Projects/app", "status", "--porcelain"), "")
 
+    def test_an_edit_in_the_second_the_index_was_written_is_seen(self):
+        """git's racy case made certain: same size, inode and time as the index has it (ctime is not looked at)."""
+        new = self.commit("lap", "Projects/app", "a.txt", "two")
+        self.sync("lap")
+        self.g("pc", "Projects/app", "config", "core.trustctime", "false")
+        self.g("pc", "Projects/app", "config", "core.checkStat", "minimal")
+        repo = os.path.join(self.root, "pc", "Projects/app")
+        path = os.path.join(repo, "a.txt")
+        os.utime(path, (1_700_000_000, 1_700_000_000))       # older than the index, or git marks it for a check itself
+        self.g("pc", "Projects/app", "update-index", "--refresh")
+        was = os.stat(path)
+        with open(path) as f:
+            old = f.read()
+        self.write("pc", "Projects/app", "a.txt", "two")
+        self.assertEqual(len(old), was.st_size)
+        self.assertEqual(os.stat(path).st_size, was.st_size)
+        for p in (path, os.path.join(repo, ".git", "index")):
+            os.utime(p, ns=(was.st_mtime_ns, was.st_mtime_ns))
+        self.assertEqual(self.pc.index_tree("Projects/app"), self.g("lap", "Projects/app", "rev-parse", new + "^{tree}"))
+
     def test_branches_that_went_different_ways_are_told_not_touched(self):
         self.commit("lap", "Projects/app", "a.txt", "lap")
         self.sync("lap")
