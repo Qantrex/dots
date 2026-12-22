@@ -172,7 +172,9 @@ def main():
     elif cmd == "archive" and rest[:1] == ["--before"]:
         if len(rest) != 2 or not re.fullmatch(r"\d{4}-\d\d-\d\d", rest[1]):
             sys.exit("results archive --before YYYY-MM-DD")
-        move([c for c in all_cards if not c["archived"] and c["date"] and c["date"] < rest[1]], ARCHIVE)
+        old = [c for c in all_cards if not c["archived"] and c["date"] and c["date"] < rest[1]]
+        print(f"{len(unread(old))} of them were never marked read.")
+        move(old, ARCHIVE)
     elif cmd == "unarchive" and rest == ["--last"]:
         names = last_archived()
         move([c for c in all_cards if c["archived"] and c["card"] in names], RESULTS)

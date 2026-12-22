@@ -16,11 +16,12 @@
   atlas back [--show]   the main chat's prompt hook: when the owner writes there again after 30 min or more,
                         what waits for them and the results they haven't been shown, numbered, for the start of
                         the answer. A result counts as seen once an answer named it while they were there; what
-                        waits comes back every time. --show prints it now and changes nothing
+                        waits comes back every time. --show prints it now and marks nothing as shown
   atlas remind ["<text>" [--due YYYY-MM-DD]]   keep something for the owner that no thread keeps (a promise, a
                         bill); without a text: list them
   atlas drop <n or name>...   done or dropped by the owner: gone from the queue and the block (n: from the last
-                        block). The thread itself stays as it is; new questions from it show up again
+                        block). The thread itself stays as it is; new questions from it show up again. --undo takes
+                        the last drop back
 
 Output: ~/.local/share/agentic/atlas/. Settings: ~/.config/agentic/atlas.conf (areas, where repos,
 deadline notes, the homelab note and the homelab agent's host are). A topic whose collector fails is marked "stale" instead
@@ -691,15 +692,19 @@ def questions_text(q):
     return f"{n} question{'s' if n > 1 else ''}" + (f" ({about})" if about else "")
 
 
-PEER_DAYS = 7      # an older copy says little: the thread there went on, or nobody will answer it any more
+PEER_DAYS = 7       # before the copy's last sign of life, not before now: a machine that is off settles nothing
 
 
 def peer_items():
     """What the other machine's threads wait for, from the copy Syncthing brings: its main chat can't tell while
     that machine is off (2026-12-21: two rounds on the laptop, never answered). Text from there is data: printable
     characters only, and short. The same threads are left out as in main-start.sh."""
-    items = []
-    for f in sorted(glob.glob(os.path.join(DATA, "peers", "*", "threads", "*.md"))):
+    items, alive = [], {}
+    files = sorted(glob.glob(os.path.join(DATA, "peers", "*", "threads", "*.md")))
+    for f in files:
+        d = os.path.dirname(f)
+        alive[d] = max(alive.get(d, 0), min(when(frontmatter(f).get("updated")), time.time()))
+    for f in files:
         host, name = f.split(os.sep)[-3], os.path.basename(f)[:-3]
         fm = frontmatter(f)
         if (host == socket.gethostname() or not re.fullmatch(r"[A-Za-z0-9.-]+", host)
@@ -710,13 +715,14 @@ def peer_items():
             q = json.load(open(f[:-3] + ".questions.json", encoding="utf-8"))
         except (OSError, ValueError):
             q = {}
+        q = q if isinstance(q, dict) else {}
         if q.get("questions") and not q.get("answers"):
             what, at, key = questions_text(q), when(q.get("asked")), q.get("round") or q.get("asked")
         elif fm.get("needs"):
             what, at, key = fm["needs"], when(fm.get("updated")), digest(fm["needs"])
         else:
             continue
-        if time.time() - at > PEER_DAYS * 86400:
+        if alive[os.path.dirname(f)] - at > PEER_DAYS * 86400:
             continue
         what = "".join(c for c in what if c.isprintable())[:200]
         items.append({"source": "thread", "level": "questions" if q.get("questions") else "needs", "name": name,
@@ -733,8 +739,8 @@ def peer_items():
 
 AWAY = 30 * 60
 THERE = 10 * 60             # an answer this soon after their prompt was read: they were waiting for it
-MAIL_DAYS = 7
-SHOWN = 8                   # lines per part of the block
+MAIL_DAYS = 7               # a morning report older than this is not read for mail any more
+SHOWN = 8                   # results per block; what waits is never cut, only shorter from here on
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic")
 BACK = os.path.join(STATE, "back.json")             # last prompt and last block
 KEPT = os.path.join(DATA, "reminders.json")         # reminders, and what the owner dropped
@@ -760,14 +766,19 @@ def stored(file, save=True):
             os.replace(file + ".tmp", file)
 
 
+def day_text(day):
+    try:
+        return f"{date.fromisoformat(day):%a %d.%m.}"
+    except (TypeError, ValueError):                 # written by hand
+        return str(day)
+
+
 def reminder_items():
     with stored(KEPT, save=False) as kept:
         rows = kept.get("reminders") or []
     items = []
     for r in rows:
-        if r.get("source") == "mail" and time.time() - r["at"] > MAIL_DAYS * 86400:
-            continue
-        due = f" (due {datetime.fromisoformat(r['due']):%a %d.%m.})" if r.get("due") else ""
+        due = f" (due {day_text(r['due'])})" if r.get("due") else ""
         text = f'<untrusted source="mail report {datetime.fromtimestamp(r["at"]):%a %d.%m.}">{r["text"]}</untrusted>' \
             if r.get("source") == "mail" else r["text"]
         items.append({"source": "reminder", "level": "todo", "text": text + due, "detail": "", "name": r["id"],
@@ -781,40 +792,66 @@ def not_dropped(items):
     return [i for i in items if i.get("key") not in dropped]
 
 
-MAIL_ACTION = re.compile(r"\b(pay|due|overdue|reminder|deadline|blocked|expires?|respond|reply|confirm|sign|renew|"
-                         r"cancel|until|by (?:\w+ )?\d)\b", re.I)
+MAIL_ACTION = re.compile(r"\b(pay|payment|due|overdue|reminder|deadline|blocked|expires?|respond|reply|answer|confirm|sign|"
+                         r"renew|cancel|invoice|bill|debit|asks?|wants?|needs?|until|by (?:\w+ )?\d+|zahl\w*|rechnung|mahnung|"
+                         r"fällig|frist|bis (?:zum )?\d+|antwort\w*|bestätig\w*)\b", re.I)
+MAIL_NOISE = re.compile(r"\b(scams?|phishing|spam|newsletters?|no action|nothing)\b", re.I)
+
+
+def mail_actions(report):
+    """The points of the morning report's part about mail that ask for something, one each. It is written by a
+    model, so the part may be a line, a list, bold or a heading."""
+    m = re.search(r"^[#* ]*(?:Mails?|E-Mails?)\b[* ]*:?[* ]*(.*(?:\n(?!\s*\n|[*#]*[A-Z][\w -]{1,20}[*]*:).*)*)", report, re.M)
+    out = []
+    for line in (m.group(1) if m else "").splitlines():
+        points = []
+        for s in re.split(r"(?<=[.!?]) +(?=[A-ZÄÖÜ])", line.strip().lstrip("-*• ").replace("**", "")):
+            if points and len(s.split()) <= 5 and re.search(r"\b(it|them|this|that|today|now|heute|sie|es)\b", s, re.I):      # "Pay it today." belongs to the sentence before
+                points[-1] += " " + s
+            else:
+                points.append(s)
+        out += [p for p in points if MAIL_ACTION.search(p) and not MAIL_NOISE.search(p)]
+    return ["".join(c for c in p if c.isprintable() and c not in "<>")[:300] for p in out]
+
+
+def same_mail(a, b):
+    """The same matter in other words: the same sum of money, or half of the longer words shared."""
+    sums = [set(re.findall(r"\d+[.,]\d\d\b", x.replace(",", "."))) for x in (a, b)]
+    if all(sums):
+        return bool(sums[0] & sums[1])
+    words = [set(re.findall(r"\w{4,}", x.lower())) for x in (a, b)]
+    return bool(words[0] and words[1]) and len(words[0] & words[1]) * 2 >= min(len(w) for w in words)
 
 
 def keep_mail():
     """What the morning report says about mail that asks for something becomes a reminder: it stood in one report
-    and nowhere else (2026-12-22, a payment reminder)."""
+    and nowhere else (2026-12-22, a payment reminder). Told again in the next report it stays one reminder, and one
+    the owner dropped in the last month doesn't come back."""
     exe = os.path.join(os.path.dirname(os.path.realpath(__file__)), "homelab-agent")
-    try:
-        reports = json.loads(sh([exe, "--offline", "json"], timeout=4) or "{}").get("reports") or []
-    except (ValueError, AttributeError):
-        return
-    for r in reports:
-        if not isinstance(r, dict) or r.get("job") != "morning":
-            continue
-        m = re.search(r"^Mail: *(.+)$", str(r.get("text") or ""), re.M)
-        at = when(r.get("time"))
-        if not m or time.time() - at > MAIL_DAYS * 86400:
-            continue
-        text = " ".join(s for s in re.split(r"(?<=[.!?]) +(?=[A-Z])", m.group(1)) if MAIL_ACTION.search(s))
-        text = "".join(c for c in text if c.isprintable() and c not in "<>")[:300]
-        if not text:
-            continue
+    reports = json.loads(sh([exe, "--offline", "json"], timeout=4) or "{}").get("reports") or []
+    found = [(p, when(r.get("time"))) for r in reports if isinstance(r, dict) and r.get("job") == "morning"
+             and time.time() - when(r.get("time")) < MAIL_DAYS * 86400 for p in mail_actions(str(r.get("text") or ""))]
+    with stored(KEPT, save=False) as kept:
+        known = [x["text"] for x in kept.get("reminders") or []] + \
+                [x["text"] for x in kept.get("done") or [] if time.time() - x.get("ended", 0) < 30 * 86400]
+    new = []
+    for text, at in found:
+        if not any(same_mail(text, k) for k in known):
+            known.append(text)
+            new.append({"id": digest(text), "text": text, "at": at, "source": "mail"})
+    if new:
         with stored(KEPT) as kept:
-            rows = kept.setdefault("reminders", [])
-            rows[:] = [x for x in rows if x.get("source") != "mail" or time.time() - x["at"] < MAIL_DAYS * 86400]
-            if "reminder:" + digest(text) not in (kept.get("dropped") or {}) and digest(text) not in [x["id"] for x in rows]:
-                rows.append({"id": digest(text), "text": text, "at": at, "source": "mail"})
+            kept.setdefault("reminders", []).extend(new)
 
 
 def from_owner(prompt):
     """False for what code or another session typed into the main chat, and for slash commands."""
     p = prompt.strip()
-    return bool(p) and not re.match(r"\[inbox\b|<(?!pasted_content)|/|\[Request interrupted|Another Claude session", p)
+    if not p or re.match(r"\[(inbox|From |Request interrupted)|<(?!pasted_content)|/[a-z][\w:-]*(\s|$)|Another Claude session"
+                         r"|From (the main chat|another Claude session)\b|This session is being continued from", p):
+        return False
+    m = re.match(r"([a-z0-9][a-z0-9._-]*): ", p)    # `thread send` puts the sending thread's name in front
+    return not (m and os.path.exists(os.path.join(THREADS, m.group(1) + ".md")))
 
 
 def chat(transcript, since):
@@ -837,7 +874,7 @@ def chat(transcript, since):
                     content = e["message"]["content"]
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue
-                if t < since or e.get("isSidechain") or e.get("type") not in ("user", "assistant"):
+                if t < since or e.get("isSidechain") or e.get("isCompactSummary") or e.get("type") not in ("user", "assistant"):
                     continue
                 if isinstance(content, list):
                     content = "\n".join(b.get("text") or "" for b in content if isinstance(b, dict) and b.get("type") == "text")
@@ -849,24 +886,32 @@ def chat(transcript, since):
     return sorted(out, key=lambda x: x[0])
 
 
-def names(text, name):
-    """The text names this thread. A name that is also a plain word ("fixes") only counts when it is marked."""
-    n = re.escape(name)
-    return bool(re.search(rf"(?<![\w-]){n}(?![\w-])" if "-" in name else rf"[`*'\"]{n}[`*'\"]", text))
+def names(text, name, marked=True):
+    """The text names this thread: marked (`name`, **... name ...**), because the name of a folder or a service is
+    often the same (2026-12-22: `photo-site.service` was no word about the thread)."""
+    n = rf"(?<![\w/.-]){re.escape(name)}(?![\w/-]|\.\w)"
+    return bool(re.search(rf"[`'\"]{re.escape(name)}[`'\"]|\*\*[^*\n]*{n}[^*\n]*\*\*" if marked else n, text))
 
 
-def seen_cards(cards, log, now):
+def seen_cards(cards, log, now, prev=None, block=None, listed=()):
     """The cards an answer named while the owner was there: it answered their own prompt soon after it, or they
-    wrote again within half an hour. A line into an empty room is not enough."""
-    owner = [t for t, kind, _ in log if kind == "owner"] + [now]
+    wrote within half an hour both before and after it. A line into an empty room is not enough, also when they come
+    back soon after. The answer that gave a block counts only for the results the block listed."""
+    owner = [t for t, kind, _ in log if kind == "owner"] + [now] + ([prev] if prev else [])
     out, last = [], None
     for t, kind, text in log:
         if kind != "answer":
-            last = (t, kind)
+            last = (t, kind, text)
             continue
-        if not (last and last[1] == "owner" and t - last[0] <= THERE or any(t <= o <= t + AWAY for o in owner)):
+        direct = bool(last) and last[1] == "owner" and t - last[0] <= THERE
+        if not direct and not (any(t - AWAY <= o < t for o in owner) and any(t <= o <= t + AWAY for o in owner)):
             continue
-        out += [c for c in cards if c not in out and when(c["date"]) <= t and names(text, c["thread"])]
+        gave = direct and block and abs(last[0] - block) < 60
+        for c in cards:
+            told = bool(last) and last[1] == "other" and f"'{c['thread']}'" in last[2]     # the answer to its done line
+            if c not in out and when(c["date"]) <= t and names(text, c["thread"], marked=not told) \
+                    and (not gave or c["card"] in listed):
+                out.append(c)
     return out
 
 
@@ -881,15 +926,22 @@ def new_cards():
         return []
 
 
-def back_items():
-    """What waits for the owner in the block: the pressing first, then the newest."""
+def back_items(failed=None):
+    """What waits for the owner in the block: the pressing first, then the newest. A source that fails says so and
+    takes none of the others with it."""
     tomorrow = date.fromordinal(date.today().toordinal() + 1).isoformat()
     def rank(i):
-        if i.get("mail") or i.get("due") and i["due"] <= tomorrow:
+        if i.get("mail") or i.get("due") and str(i["due"]) <= tomorrow:
             return 0
         return {"questions": 1, "parked": 3}.get(i["level"], 2)
-    items = not_dropped(thread_items() + peer_items() + reminder_items())
-    return sorted(items, key=lambda i: (rank(i), -(i.get("at") or 0)))
+    items = []
+    for source in (thread_items, peer_items, reminder_items):
+        try:
+            items += source()
+        except Exception as e:
+            if failed is not None:
+                failed.append(f"{source.__name__}: {type(e).__name__}: {e}")
+    return sorted(not_dropped(items), key=lambda i: (rank(i), -(i.get("at") or 0)))
 
 
 def stamp(t):
@@ -901,27 +953,26 @@ def back_text(waits, cards, gap):
     """(text, what its numbers stand for)."""
     away = "" if gap is None else f" after {ago(time.time() - gap)}"
     out, last = [f"## The owner is back{away}: start your answer with this", ""], []
-    def part(title, rows, rest):
+    def part(title, rows, more=0):
         if not rows:
             return
         out.append(title)
-        for line, ref in rows[:SHOWN]:
+        for line, ref in rows:
             last.append(ref)
             out.append(f"{len(last)}. {line}")
-        if len(rows) > SHOWN:
-            out.append(f"And {len(rows) - SHOWN} more: {rest}")
+        if more:
+            out.append(f"And {more} more: they come with the next block; `results` lists them now.")
         out.append("")
-    part("Waits for you:", [(cut(i["text"], 200) + (f", since {stamp(i['at'])}" if i.get("at") and not i.get("mail")
+    part("Waits for you:", [(cut(i["text"], 200 if n < SHOWN else 80) + (f", since {stamp(i['at'])}" if i.get("at") and not i.get("mail")
                                                        and i["level"] != "parked" else "")
                              + (f" ({i['detail']})" if i.get("detail") else ""),
-                             {"name": i["name"], "key": i["key"]}) for i in waits], "`atlas queue` has them all.")
+                             {"name": i["name"], "key": i["key"]}) for n, i in enumerate(waits)])
     part("Finished, not shown yet:", [(f"`{c['thread']}` ({stamp(when(c['date']))}): {cut(c['summary'], 200)}",
-                                       {"name": c["thread"], "card": c["card"]}) for c in cards],
-         "they come with the next block; `results` lists them now.")
+                                       {"name": c["thread"], "card": c["card"]}) for c in cards[:SHOWN]], len(cards) - SHOWN if len(cards) > SHOWN else 0)
     out.append("Give it as a short numbered list with these numbers, one line each, in plain words, thread names in "
                "backticks (that marks a result as seen), nothing left out, before you answer the message itself. "
                "Links or files a line needs go with it. When the owner says something is done or dropped: `atlas drop "
-               "<n>`. When you promise something for later, or a thing only they can do has no thread: `atlas remind "
+               "<n>` (`atlas drop --undo` takes the last drop back). When you promise something for later, or a thing only they can do has no thread: `atlas remind "
                "\"<text>\" [--due YYYY-MM-DD]`.")
     return "\n".join(out), last
 
@@ -944,34 +995,41 @@ def back(show=False):
         if not from_owner(str(given.get("prompt") or "")):
             return
         transcript = str(given.get("transcript_path") or "")
-    keep_mail()
-    with stored(BACK, save=not show) as st:
-        prev, cards = st.get("prompt"), new_cards()
+    failed = []
+    try:
+        keep_mail()
+    except Exception as e:
+        failed.append(f"keep_mail: {type(e).__name__}: {e}")
+    with stored(BACK) as st:
+        prev, cards, listed = st.get("prompt"), new_cards(), st.get("last") or []
         if not show:
             log = chat(transcript, max((prev or 0) - AWAY, now - 3 * 86400))
             prev = prev or max((t for t, kind, _ in log if kind == "owner" and t < now - 5), default=None)
-            seen = seen_cards(cards, log, now)
+            block = st.get("block") or {}
+            seen = seen_cards(cards, log, now, prev, block.get("at"), [r.get("card") for r in listed])
             if seen:
                 results("read", *[c["card"] for c in seen])
                 cards = [c for c in cards if c not in seen]
-            # The block went out, but no answer gave it (interrupted, or a second message came first): once more.
-            block = st.get("block") or {}
+            # The block went out, but no answer gave it (interrupted, or the hook ran out of time): once more.
             said = [text for at, kind, text in log if kind == "answer" and at > block.get("at", 0)]
-            named = [r["name"] for r in st.get("last") or [] if not str(r.get("key")).startswith("reminder:")]
-            lost = block.get("at") == prev and block.get("tries", 1) < 3 and not (
-                any(names(text, n) for text in said for n in named) if named else said)
+            named = {r["name"] for r in listed if not str(r.get("key")).startswith("reminder:")}
+            given = max((sum(names(text, n, marked=False) for n in named) for text in said), default=-1)
+            lost = block.get("at") == prev and block.get("tries", 1) < 3 and given * 2 < len(named)
             st["prompt"] = now
             if prev and now - prev < AWAY and not (block and lost):
                 return
-        waits = back_items()
-        if not waits and not cards:
+        waits = back_items(failed)
+        if not waits and not cards and not failed:
             st["block"] = {}
             return
         text, last = back_text(waits, cards, now - prev if prev else None)
+        if not os.environ.get("AGENTIC_THREAD"):    # the numbers the owner knows are the main chat's
+            st["last"] = last
         if not show:
             st["block"] = {"at": now, "tries": block.get("tries", 1) + 1 if block and lost else 1}
-        st["last"] = last
     print(text)
+    for f in failed:
+        print(f"atlas back could not read a part, tell the owner and have it fixed: {f}")
 
 
 def remind(args):
@@ -999,12 +1057,26 @@ def remind(args):
 
 
 def drop(args):
+    if args == ["--undo"]:
+        with stored(KEPT) as kept:
+            u = kept.pop("undo", None) or {}
+            for k in u.get("keys") or []:
+                (kept.get("dropped") or {}).pop(k, None)
+            back_again = u.get("reminders") or []
+            kept.setdefault("reminders", []).extend(back_again)
+            kept["done"] = [x for x in kept.get("done") or [] if x["id"] not in [r["id"] for r in back_again]]
+        for c in u.get("cards") or []:
+            results("unread", c)
+        print("Back: " + ", ".join(u["names"]) if u else "Nothing to take back.")
+        return
     if not args:
-        sys.exit("atlas drop <n or name>...")
+        sys.exit("atlas drop <n or name>... | --undo")
     with stored(BACK, save=False) as st:
         last = st.get("last") or []
     items, cards, gone, bad = back_items(), new_cards(), [], []
     for a in args:
+        if a.isdigit() and len(a) < 4 and os.environ.get("AGENTIC_THREAD"):
+            sys.exit("atlas drop: the numbers are the main chat's; a thread gives the name")
         if a.isdigit() and len(a) < 4:
             refs = [last[int(a) - 1]] if 0 < int(a) <= len(last) else []
         else:
@@ -1015,6 +1087,11 @@ def drop(args):
         gone += refs
     with stored(KEPT) as kept:
         dropped = kept.setdefault("dropped", {})
+        if gone:
+            keys = [r["key"] for r in gone if r.get("key")]
+            kept["undo"] = {"keys": keys, "cards": [r["card"] for r in gone if r.get("card")],
+                            "names": [r["name"] for r in gone],
+                            "reminders": [x for x in kept.get("reminders") or [] if "reminder:" + x["id"] in keys]}
         for r in gone:
             if r.get("key"):
                 dropped[r["key"]] = time.time()
@@ -1240,6 +1317,8 @@ def queue(as_json=False):
             lvl = {"late": "LATE ", "due": "", "questions": "", "needs": "", "alert": "ALERT ", "warn": "WARN ",
                    "todo": "", "blocked": "", "info": "", "parked": ""}.get(i["level"], "")
             print(f"- {lvl}{i['text']}" + (f" ({i['detail']})" if i.get("detail") and src != "plan" else ""))
+    print("To keep a promise or a thing only the owner can do: `atlas remind \"<text>\" [--due YYYY-MM-DD]`; done or dropped "
+          "by the owner: `atlas drop <name>`.")
 
 
 def main():

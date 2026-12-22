@@ -140,7 +140,7 @@ class Back(unittest.TestCase):
         self.state(3 * 3600)
         self.assertIn("`room-scan`", self.prompt())
         self.assertFalse(self.is_read(f))                               # only an answer that names it counts
-        self.state(2 * 3600, block={"at": self.now - 2 * 3600, "tries": 1}, last=[{"name": "room-scan", "card": "x"}])
+        self.state(2 * 3600, block={"at": self.now - 2 * 3600, "tries": 1}, last=[{"name": "room-scan", "card": os.path.basename(f)[:-3]}])
         self.say("owner", "hi", 2 * 3600)
         self.say("answer", "1. homelab-check waits.\n2. `room-scan`: finished.", 2 * 3600 - 30)
         out = self.prompt()
@@ -165,9 +165,111 @@ class Back(unittest.TestCase):
         self.assertEqual(self.prompt(), "")                             # 20 minutes are no absence
         self.assertTrue(self.is_read(f))
 
+    def test_a_thread_neither_changes_nor_uses_the_numbers(self):
+        self.thread("homelab-check", "needs: press the button\n")
+        self.state(5 * MIN, last=[{"name": "other", "key": "thread:other"}])
+        self.env["AGENTIC_THREAD"] = "demo"
+        self.assertIn("press the button", self.run_("atlas", "back", "--show").stdout)
+        self.assertEqual(self.state()["last"][0]["name"], "other")
+        self.assertIn("gives the name", self.run_("atlas", "drop", "1").stderr)
+        self.assertEqual(self.run_("atlas", "drop", "homelab-check").stdout, "Dropped: homelab-check\n")
+
+    def test_a_result_told_shortly_before_they_come_back_is_shown(self):
+        f = self.card("room-scan", 20 * MIN)
+        self.state(3 * 3600)
+        self.say("other", "[inbox, from code] Tue 10:00 [done] thread: 'room-scan': finished", 20 * MIN)
+        self.say("answer", "`room-scan` is finished.", 19 * MIN)
+        self.assertIn("`room-scan`", self.prompt())
+        self.assertFalse(self.is_read(f))
+
+    def test_a_compaction_is_not_the_owner(self):
+        f = self.card("room-scan", 2 * 3600)
+        self.state(5 * 3600)
+        self.say("owner", "This session is being continued from a previous conversation that ran out", 7000)
+        self.log[-1].pop("origin")
+        self.log[-1]["isCompactSummary"] = True
+        self.say("answer", "`room-scan` is finished.", 6950)
+        self.assertIn("`room-scan`", self.prompt())
+        self.assertFalse(self.is_read(f))
+
+    def test_a_folder_or_service_of_that_name_is_no_word_about_the_thread(self):
+        f = self.card("photo-site", 10 * MIN)
+        self.state(20 * MIN)
+        self.say("owner", "restart it", 6 * MIN)
+        self.say("answer", "Committed in ~/Projects/photo-site/src and restarted photo-site.service.", 5 * MIN)
+        self.prompt()
+        self.assertFalse(self.is_read(f))
+
+    def test_a_block_marks_only_the_results_it_listed(self):
+        cards = [self.card(f"job-{i}", 2 * 3600 + i) for i in range(9)]
+        self.state(3 * 3600)
+        self.prompt()
+        st = self.state()
+        at = self.now - 5 * MIN
+        self.state(5 * MIN, block={"at": at, "tries": 1}, last=st["last"])
+        self.say("owner", "hi", 5 * MIN)
+        self.say("answer", " ".join(f"`job-{i}`" for i in range(9)), 4 * MIN)
+        self.prompt()
+        listed = {r["card"] for r in st["last"]}
+        self.assertEqual(len(listed), 8)
+        for f in cards:
+            self.assertEqual(self.is_read(f), os.path.basename(f)[:-3] in listed)
+
+    def test_everything_that_waits_is_named(self):
+        for i in range(12):
+            self.thread(f"wait-{i}", f"needs: press button {i}\n")
+        self.state(3 * 3600)
+        out = self.prompt()
+        for i in range(12):
+            self.assertIn(f"press button {i},", out)
+
+    def test_what_waits_does_not_end_by_itself(self):
+        self.thread("web-beta", asked=self.now - 40 * 86400, base=os.path.join(self.data, "peers", "laptop"))
+        f = os.path.join(self.data, "peers", "laptop", "threads", "web-beta.md")
+        text = read(f).replace(f"{datetime.now():%Y-%m-%d}", f"{datetime.fromtimestamp(self.now - 39 * 86400):%Y-%m-%d}")
+        with open(f, "w") as fh:
+            fh.write(text)                                              # the laptop is off since then
+        with open(os.path.join(self.data, "reminders.json"), "w") as fh:
+            json.dump({"reminders": [{"id": "a", "text": "Pay the bill.", "at": self.now - 30 * 86400, "source": "mail"}]}, fh)
+        self.state(3 * 3600)
+        out = self.prompt()
+        self.assertIn("web-beta on laptop", out)
+        self.assertIn("Pay the bill.", out)
+
+    def test_a_source_that_fails_says_so_and_the_rest_is_there(self):
+        self.thread("homelab-check", "needs: press the button\n")
+        with open(os.path.join(self.data, "reminders.json"), "w") as fh:
+            json.dump({"reminders": [{"text": "no id"}]}, fh)
+        self.state(3 * 3600)
+        out = self.prompt()
+        self.assertIn("press the button", out)
+        self.assertIn("could not read a part", out)
+
+    def test_mail_in_other_shapes_and_other_words(self):
+        for text, want in (("Mail:\n- ACME bill of 10.50 EUR, pay it by Friday.\n- Two newsletters.\n\nParcel: none", 1),
+                           ("**Mail:** The landlord asks whether Friday 10:00 works.", 1),
+                           ("Mail: Rechnung von A1 über 30,00 EUR fällig am 28.12.", 1),
+                           ("Mail: Pay ACME 10.50 EUR. Pay it today. A separate ACME invoice of 41.00 EUR is due 29.12.\n"
+                            "Two mails look like scams (fake invoice).", 2),
+                           ("Mail: nothing that needs you.", 0)):
+            shutil.rmtree(self.data)
+            os.makedirs(os.path.join(self.data, "threads"))
+            self.report("Overcast.\n\n" + text)
+            self.state(3 * 3600)
+            out = self.prompt()
+            self.assertEqual(out.count("<untrusted"), want, text + "\n" + out)
+        self.report("Mail: Pay ACME 10.50 EUR.\n")
+        self.state(3 * 3600)
+        self.prompt()
+        self.run_("atlas", "drop", "1")
+        self.report("Mail: ACME sent a last reminder about 10.50 EUR.\n")
+        self.state(3 * 3600)
+        self.assertEqual(self.prompt(), "")
+
     def test_a_plain_word_as_a_name_needs_marks(self):
         f = self.card("fixes", 10 * MIN)
         self.state(20 * MIN)
+        self.say("owner", "how is the build?", 20 * MIN)
         self.say("answer", "The build has two fixes now.", 5 * MIN)
         self.prompt()
         self.assertFalse(self.is_read(f))
@@ -179,7 +281,8 @@ class Back(unittest.TestCase):
         self.thread("homelab-check", "needs: press the button\n")
         self.state(3 * 3600)
         for text in ("[inbox, from code] Tue 22:42 [done] thread: 'x': y", "<task-notification>x</task-notification>",
-                     "Another Claude session sent a message: hi", "/recap", ""):
+                     "Another Claude session sent a message: hi", "/recap", "",
+                     "homelab-check: the check is finished", "From the main chat: go on", "[From claude-hub-84 in main:3] x"):
             self.assertEqual(self.prompt(text), "", text)
         self.assertAlmostEqual(self.state()["prompt"], self.now - 3 * 3600, delta=1)
         self.assertIn("homelab-check", self.prompt("so what's new"))
@@ -190,6 +293,12 @@ class Back(unittest.TestCase):
         self.say("owner", "hi", 5 * MIN)
         self.assertEqual(self.prompt("\n<pasted_content id=\"1\">x</pasted_content>"), "")
         self.assertAlmostEqual(self.state()["prompt"], self.now, delta=20)
+
+    def test_a_path_or_a_word_with_a_colon_is_the_owner(self):
+        self.thread("homelab-check", "needs: press the button\n")
+        for text in ("/home/me/a.txt look at this", "question: what is new"):
+            self.state(3 * 3600)
+            self.assertIn("press the button", self.prompt(text))
 
     def test_a_block_no_answer_gave_comes_again_twice_at_most(self):
         self.thread("homelab-check", "needs: press the button\n")
@@ -250,7 +359,11 @@ class Back(unittest.TestCase):
         self.state(5 * MIN)
         before = self.state()
         self.assertIn("press the button", self.run_("atlas", "back", "--show").stdout)
-        self.assertEqual(self.state(), before)
+        after = self.state()
+        self.assertEqual((after["prompt"], after.get("block")), (before["prompt"], None))
+        self.assertEqual(self.run_("atlas", "drop", "1").stdout, "Dropped: homelab-check\n")   # its numbers count
+        self.assertEqual(self.run_("atlas", "drop", "--undo").stdout, "Back: homelab-check\n")
+        self.assertIn("press the button", self.run_("atlas", "back", "--show").stdout)
 
     def test_archived_cards_keep_everything_and_are_not_unread(self):
         old, new = self.card("old-job", 20 * 86400), self.card("new-job", 60)
