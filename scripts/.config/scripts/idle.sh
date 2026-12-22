@@ -5,14 +5,15 @@
 #   5:00   lock                      (agentic-lock: the Quickshell lock in root-agentic,
 #                                     hyprlock in every other theme and as its fallback)
 #   5:30   screen off                (OLED: a static lock screen must not stay lit)
-#   15:00  suspend                   only on battery, and not while media plays
+#   15:00  suspend                   only on battery, and not while media plays; checked again every
+#                                     5 minutes until there is input
 #
 # The desktop (bauarch-pc) never suspends from here: it is the AI node, and
 # only pc-guard or an armed `night on --from` may put it to sleep (Homelab/AI-Node.md). Before 2026-11-04 the
 # battery check below read "no AC adapter" as "on battery", so the PC suspended
 # after 15 idle minutes, even in the middle of an Ollama request. On the PC:
 #   5:00   `away --idle`              lock + quiet mode (pc-quiet)
-#   5:30   screens off
+#   5:30   screens off               (not AGENT, the virtual screen Claude's Chrome lives on)
 # The PC keeps hyprlock until the Quickshell lock has passed its check there: the check writes
 # ~/.local/state/agentic/lock-checked, and from then on `away` and the lock event use agentic-lock
 # (agentic-os.md, stage 3). `away` runs in the background like the laptop's lock: it waits for the unlock,
@@ -35,7 +36,11 @@
 #
 # Usage:
 #   idle.sh           start swayidle (autostart)
-#   idle.sh suspend   the 15-minute step: suspend if on battery and nothing plays
+#   idle.sh suspend   the 15-minute step: suspend once on battery with nothing playing, looking again every
+#                     5 minutes (2026-12-22: it looked once, so a charger pulled or music ending later left the
+#                     laptop on until it was empty)
+#   idle.sh suspend-stop   input came: that step ends
+#   idle.sh screens-off    every real screen off
 #   idle.sh before-sleep   lock and wait until the lock is up
 
 set -uo pipefail
@@ -46,9 +51,25 @@ readonly LOCK="$HOME/.local/bin/agentic-lock"
 
 dpms() { printf "hyprctl dispatch 'hl.dsp.dpms({ action = \"%s\" })' >/dev/null" "$1"; }
 
+readonly WAITING="${XDG_RUNTIME_DIR:-/tmp}/idle-suspend.pid"
+readonly POWER="${IDLE_POWER_DIR:-/sys/class/power_supply}"     # tests set these two
+readonly RETRY="${IDLE_RETRY:-300}"
+
+# End a waiting suspend step, if one runs. The command line is checked, so a reused pid is never hit.
+suspend_stop() {
+    local pid
+    pid=$(cat "$WAITING" 2>/dev/null) || return 0
+    rm -f "$WAITING"
+    [[ $pid =~ ^[0-9]+$ ]] && tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'idle\.sh suspend ' && kill "$pid"
+    return 0
+}
+
 case "${1:-start}" in
     start)
-        if [[ $(cat /etc/hostname 2>/dev/null) == bauarch-pc ]]; then
+        suspend_stop       # one left from the session before
+        # A night the machine went down in: `night` ends it (profile back) whenever it runs, so also with status.
+        [[ -e ${XDG_STATE_HOME:-$HOME/.local/state}/night/state.json ]] && "$HOME/.local/bin/night" status >/dev/null 2>&1
+        if [[ ${IDLE_HOST:-$(cat /etc/hostname 2>/dev/null)} == bauarch-pc ]]; then
             pc_lock='pidof hyprlock >/dev/null || hyprlock &'
             pc_sleep='pidof hyprlock >/dev/null || hyprlock & sleep 1'
             if [[ -e ${XDG_STATE_HOME:-$HOME/.local/state}/agentic/lock-checked ]]; then
@@ -56,7 +77,7 @@ case "${1:-start}" in
             fi
             exec swayidle -w \
                 timeout 300 "$HOME/.local/bin/away --idle &" \
-                timeout 330 "$(dpms off)" resume "$(dpms on)" \
+                timeout 330 "$0 screens-off" resume "$(dpms on)" \
                 before-sleep "$pc_sleep" \
                 after-resume "$(dpms on)" \
                 lock "$pc_lock"
@@ -64,8 +85,8 @@ case "${1:-start}" in
         exec swayidle -w \
             timeout 270 'brightnessctl -q -s set 10%' resume 'brightnessctl -q -r' \
             timeout 300 "$LOCK &" \
-            timeout 330 "$(dpms off)" resume "$(dpms on)" \
-            timeout 900 "$0 suspend" \
+            timeout 330 "$0 screens-off" resume "$(dpms on)" \
+            timeout 900 "$0 suspend &" resume "$0 suspend-stop" \
             before-sleep "$0 before-sleep" \
             after-resume "$(dpms on)" \
             lock "$LOCK &"
@@ -88,13 +109,33 @@ case "${1:-start}" in
         ;;
     suspend)
         # Only machines with a battery suspend on idle.
-        compgen -G '/sys/class/power_supply/BAT*' >/dev/null || exit 0
-        [[ $(cat /sys/class/power_supply/A*/online 2>/dev/null) == 1 ]] && exit 0
-        playerctl -a status 2>/dev/null | grep -qx Playing && exit 0
-        systemctl suspend
+        compgen -G "$POWER/BAT*" >/dev/null || exit 0
+        suspend_stop
+        echo $$ >"$WAITING"
+        # Only while swayidle runs: without it nothing would say that there is input again (logged out).
+        while pgrep -u "$UID" -x swayidle >/dev/null && [[ $(cat "$WAITING" 2>/dev/null) == "$$" ]]; do
+            if ! grep -qx 1 "$POWER"/A*/online 2>/dev/null && ! playerctl -a status 2>/dev/null | grep -qx Playing; then
+                systemctl suspend
+            fi
+            sleep "$RETRY"
+        done
+        ;;
+    suspend-stop)
+        suspend_stop
+        ;;
+    screens-off)
+        # Not AGENT: Claude's Chrome draws there, and its screenshots stall while that screen is off.
+        mapfile -t screens < <(hyprctl monitors -j 2>/dev/null | jq -r '.[].name | select(. != "AGENT")' 2>/dev/null)
+        if ((${#screens[@]})); then
+            for s in "${screens[@]}"; do
+                hyprctl dispatch "hl.dsp.dpms({ action = \"off\", monitor = \"$s\" })" >/dev/null
+            done
+        else
+            eval "$(dpms off)"
+        fi
         ;;
     *)
-        echo "usage: ${0##*/} [suspend|before-sleep]" >&2
+        echo "usage: ${0##*/} [suspend|suspend-stop|screens-off|before-sleep]" >&2
         exit 2
         ;;
 esac
