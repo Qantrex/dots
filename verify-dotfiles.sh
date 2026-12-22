@@ -92,14 +92,14 @@ done
 # were not, and one package was never linked at all).
 echo "=== $(pad "links.sh is complete") ==="
 unlisted=0
-while IFS= read -r f; do
+while IFS= read -r -d '' f; do
   covered=0
   for entry in "${LINKS[@]}"; do
     p="${entry##*|}/${entry%%|*}"
     [[ $f == "$p" || $f == "$p"/* ]] && { covered=1; break; }
   done
   (( covered )) || { echo "  ❌ Not in install/links.sh: $f"; unlisted=1; fail=1; }
-done < <(git -C "$REPO" ls-files -- '*/.*')
+done < <(git -C "$REPO" ls-files -z -- '*/.*')
 (( unlisted == 0 )) && echo "  ✅ Every package file is under a link."
 echo
 

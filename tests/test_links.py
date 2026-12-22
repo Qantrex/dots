@@ -17,8 +17,8 @@ class LinksTest(unittest.TestCase):
                              capture_output=True, text=True, check=True).stdout.split("\n")
         links = [f"{pkg}/{path}" for path, pkg in (l.split("|") for l in out if l)]
         self.assertEqual(len(links), len(set(links)))
-        files = subprocess.run(["git", "ls-files", "--", "*/.*"], cwd=REPO, capture_output=True, text=True,
-                               check=True).stdout.split("\n")
+        files = subprocess.run(["git", "ls-files", "-z", "--", "*/.*"], cwd=REPO, capture_output=True, text=True,
+                               check=True).stdout.split("\0")
         files = [f for f in files if f and os.path.lexists(os.path.join(REPO, f))]
         self.assertGreater(len(files), 100)
         under = lambda f, l: f == l or f.startswith(l + "/")
