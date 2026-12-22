@@ -525,7 +525,7 @@ class Night(unittest.TestCase):
         self.night("on")
         self.assertIn("on since", self.night("status", at=3600).stdout)       # same boot: goes on
         self.reboot()
-        self.assertIn("ends with the next", self.night("status", "--dry-run", at=2 * 3600).stdout)
+        self.assertIn("ends with the next", self.night("status", "--dry-run", at=2 * 3600).stderr)
         self.assertIsNotNone(self.state())                                    # a dry run changes nothing
         self.assertIn("Night mode is off", self.night("status", at=2 * 3600).stdout)
         self.assertIsNone(self.state())

@@ -360,7 +360,8 @@ def end_left_over():
         if "boot_id" not in st and float(st.get("since") or 0) >= booted_at():
             continue                                  # written by an older `night`, in this boot
         if DRY:
-            print(f"a night left over from an earlier boot (since {st['since_text']}): it ends with the next `night`")
+            print(f"a night left over from an earlier boot (since {st['since_text']}): it ends with the next `night`",
+                  file=sys.stderr)
             continue
         end_night(st, "the machine went down", action=None)
 
