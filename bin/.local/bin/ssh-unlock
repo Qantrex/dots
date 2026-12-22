@@ -37,6 +37,11 @@ ask() {  # ask TITLE: the passphrase window; empty on cancel
     "$HOME/.local/bin/attention" clear ssh-unlock >/dev/null 2>&1
     return $rc
 }
+agent_up() { local rc=0; ssh-add -l >/dev/null 2>&1 || rc=$?; (( rc != 2 )); }   # 2: no agent answers
+pass_ok() {  # pass_ok KEY: $pass opens the key, checked without the agent
+    SSH_UNLOCK_ASKPASS=1 SSH_ASKPASS="$0" SSH_ASKPASS_REQUIRE=force ssh-keygen -y -f "$1" </dev/null >/dev/null 2>&1 \
+        3< <(printf '%s' "$pass")
+}
 save() {  # save KEY: store $pass for KEY in the login keyring
     printf '%s' "$pass" | secret-tool store --label="ssh passphrase ${1/#$HOME/\~}" \
         application ssh-unlock key "$1" 2>/dev/null
@@ -93,14 +98,21 @@ case ${1:-} in
 esac
 
 (( ${#missing[@]} )) || { [[ ${1:-} == --login ]] || echo "all configured keys are loaded"; exit 0; }
+# Without an agent no passphrase can load a key: don't look one up, and don't ask for one.
+agent_up || { echo "no ssh agent answers (SSH_AUTH_SOCK=${SSH_AUTH_SOCK:-unset}); nothing loaded" >&2; exit 1; }
 status=0
 for key in "${missing[@]}"; do
-    # 1. The saved passphrase, if there is one. A wrong one (the key's passphrase changed) is removed.
+    # 1. The saved passphrase, if there is one. A wrong one (the key's passphrase changed) is removed; when it
+    # opens the key and ssh-add failed for another reason, it stays (until 2026-12-22 any failure deleted it).
     if (( have_keyring )); then
         pass=$(secret-tool lookup application ssh-unlock key "$key" 2>/dev/null) || pass=
         if [[ -n $pass ]]; then
             if add_key "$key"; then
                 pass=; [[ ${1:-} == --login ]] || echo "loaded $(short "$key")"; continue
+            fi
+            if pass_ok "$key"; then
+                pass=; echo "not loaded: $(short "$key") (the saved passphrase is right, but ssh-add failed)" >&2
+                status=1; continue
             fi
             secret-tool clear application ssh-unlock key "$key" 2>/dev/null
         fi
