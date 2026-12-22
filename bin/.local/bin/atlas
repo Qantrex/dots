@@ -10,15 +10,26 @@
                         (Moodle, cached for 6 hours and refreshed in the background together with `moodle
                         sync`; tracker notes marked done or dropped are left out), threads with a `needs:`
                         line or open questions, homelab reports at ALERT or WARN, the open items of a plan
-                        note, blocked sessions, and a workflow consult when the last one closed more than
+                        note, reminders (below), open questions on the other machine (from its synced
+                        copy), blocked sessions, and a workflow consult when the last one closed more than
                         7 days ago (`thread consult`; no timer, it just shows up here). With a warm cache it answers in about a second.
+  atlas back [--show]   the main chat's prompt hook: when the owner writes there again after 30 min or more,
+                        what waits for them and the results they haven't been shown, numbered, for the start of
+                        the answer. A result counts as seen once an answer named it while they were there; what
+                        waits comes back every time. --show prints it now and changes nothing
+  atlas remind ["<text>" [--due YYYY-MM-DD]]   keep something for the owner that no thread keeps (a promise, a
+                        bill); without a text: list them
+  atlas drop <n or name>...   done or dropped by the owner: gone from the queue and the block (n: from the last
+                        block). The thread itself stays as it is; new questions from it show up again
 
 Output: ~/.local/share/agentic/atlas/. Settings: ~/.config/agentic/atlas.conf (areas, where repos,
 deadline notes, the homelab note and the homelab agent's host are). A topic whose collector fails is marked "stale" instead
 of breaking the rest.
 """
 import configparser
+import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -27,6 +38,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import date, datetime
 
 HOME = os.path.expanduser("~")
@@ -632,15 +644,16 @@ def thread_items():
         except (OSError, ValueError):
             pass
         if q and q.get("questions") and not q.get("answers"):
-            n = len(q["questions"])
-            items.append({"source": "thread", "level": "questions", "text": f"{name}: {n} question{'s' if n > 1 else ''}",
-                          "detail": f"thread questions {name}", "since": q.get("asked")})
+            items.append({"source": "thread", "level": "questions", "text": f"{name}: {questions_text(q)}",
+                          "detail": f"thread questions {name}", "since": q.get("asked"), "name": name,
+                          "key": f"thread:{name}:{q.get('round') or q.get('asked')}", "at": when(q.get("asked"))})
         elif fm.get("needs"):          # a silent thread (report: none) shows only that it needs the owner
             what = "needs you" if fm.get("report") == "none" else fm["needs"]
             if len(what) > 240:            # kept whole in the state file
                 what = what[:210].rstrip() + f" (…, thread show {name})"
             items.append({"source": "thread", "level": "needs", "text": f"{name}: {what}",
-                          "detail": f"thread status {fm.get('status', '?')}"})
+                          "detail": f"thread status {fm.get('status', '?')}", "name": name,
+                          "key": f"thread:{name}:{digest(fm['needs'])}", "at": when(fm.get("updated"))})
         elif fm.get("status") == "running" and name in parked:
             at = parked[name]
             try:
@@ -653,8 +666,369 @@ def thread_items():
             items.append({"source": "thread", "level": "parked", "since": at["ts"],
                           "text": f"{name}: parked since {datetime.fromtimestamp(at['ts']):%a %m-%d %H:%M} at "
                                   f"{at.get('detail')}" + (f": {line}" if line else ""),
-                          "detail": f"thread resume {name}"})
+                          "detail": f"thread resume {name}", "name": name,
+                          "key": f"parked:{name}:{int(at['ts'])}", "at": at["ts"]})
     return items
+
+
+def digest(text):
+    return hashlib.sha1(" ".join(str(text).split()).encode()).hexdigest()[:10]
+
+
+def when(stamp):
+    """Unix time of a state file's or a round's time stamp, 0 when it has none."""
+    try:
+        return datetime.fromisoformat(str(stamp)).timestamp()
+    except ValueError:
+        return 0
+
+
+def questions_text(q):
+    """"2 questions (Music, Cut)": how many, and what they are about."""
+    qs = [x for x in q["questions"] if isinstance(x, dict)]
+    about = ", ".join(str(x.get("header") or "").strip() for x in qs if x.get("header"))
+    n = len(q["questions"])
+    return f"{n} question{'s' if n > 1 else ''}" + (f" ({about})" if about else "")
+
+
+PEER_DAYS = 7      # an older copy says little: the thread there went on, or nobody will answer it any more
+
+
+def peer_items():
+    """What the other machine's threads wait for, from the copy Syncthing brings: its main chat can't tell while
+    that machine is off (2026-12-21: two rounds on the laptop, never answered). Text from there is data: printable
+    characters only, and short. The same threads are left out as in main-start.sh."""
+    items = []
+    for f in sorted(glob.glob(os.path.join(DATA, "peers", "*", "threads", "*.md"))):
+        host, name = f.split(os.sep)[-3], os.path.basename(f)[:-3]
+        fm = frontmatter(f)
+        if (host == socket.gethostname() or not re.fullmatch(r"[A-Za-z0-9.-]+", host)
+                or not re.fullmatch(r"[a-z0-9-]+", name) or fm.get("status") in ("archived", "moved")
+                or fm.get("report") == "none" or fm.get("home") not in (None, "", host)):
+            continue
+        try:
+            q = json.load(open(f[:-3] + ".questions.json", encoding="utf-8"))
+        except (OSError, ValueError):
+            q = {}
+        if q.get("questions") and not q.get("answers"):
+            what, at, key = questions_text(q), when(q.get("asked")), q.get("round") or q.get("asked")
+        elif fm.get("needs"):
+            what, at, key = fm["needs"], when(fm.get("updated")), digest(fm["needs"])
+        else:
+            continue
+        if time.time() - at > PEER_DAYS * 86400:
+            continue
+        what = "".join(c for c in what if c.isprintable())[:200]
+        items.append({"source": "thread", "level": "questions" if q.get("questions") else "needs", "name": name,
+                      "text": f"{name} on {host}: {what}", "detail": f"copy from {host}, answer it there",
+                      "key": f"{host}:{name}:{key}", "at": at})
+    return items
+
+
+# ---- back: what the owner would miss --------------------------------------------------------------------
+#
+# The owner, 2026-12-22: "i stop missing results that i got". A result was told once, also into an empty room, and
+# then nothing kept it. Their picks: a block at the start of the first answer after 30+ min away; a result is shown
+# once, what waits for them comes back until it is done or dropped. No schedule, no push, no number in the bar.
+
+AWAY = 30 * 60
+THERE = 10 * 60             # an answer this soon after their prompt was read: they were waiting for it
+MAIL_DAYS = 7
+SHOWN = 8                   # lines per part of the block
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic")
+BACK = os.path.join(STATE, "back.json")             # last prompt and last block
+KEPT = os.path.join(DATA, "reminders.json")         # reminders, and what the owner dropped
+
+
+@contextmanager
+def stored(file, save=True):
+    """The JSON object in `file`, written back at the end (one writer at a time)."""
+    os.makedirs(os.path.dirname(file), exist_ok=True)
+    with open(file + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            d = json.load(open(file, encoding="utf-8"))
+        except FileNotFoundError:
+            d = {}
+        except ValueError:                          # never write over reminders that can't be read
+            os.replace(file, file + ".broken")
+            d = {}
+        yield d
+        if save:
+            with open(file + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=1)
+            os.replace(file + ".tmp", file)
+
+
+def reminder_items():
+    with stored(KEPT, save=False) as kept:
+        rows = kept.get("reminders") or []
+    items = []
+    for r in rows:
+        if r.get("source") == "mail" and time.time() - r["at"] > MAIL_DAYS * 86400:
+            continue
+        due = f" (due {datetime.fromisoformat(r['due']):%a %d.%m.})" if r.get("due") else ""
+        text = f'<untrusted source="mail report {datetime.fromtimestamp(r["at"]):%a %d.%m.}">{r["text"]}</untrusted>' \
+            if r.get("source") == "mail" else r["text"]
+        items.append({"source": "reminder", "level": "todo", "text": text + due, "detail": "", "name": r["id"],
+                      "key": "reminder:" + r["id"], "at": r["at"], "due": r.get("due"), "mail": r.get("source") == "mail"})
+    return items
+
+
+def not_dropped(items):
+    with stored(KEPT, save=False) as kept:
+        dropped = kept.get("dropped") or {}
+    return [i for i in items if i.get("key") not in dropped]
+
+
+MAIL_ACTION = re.compile(r"\b(pay|due|overdue|reminder|deadline|blocked|expires?|respond|reply|confirm|sign|renew|"
+                         r"cancel|until|by (?:\w+ )?\d)\b", re.I)
+
+
+def keep_mail():
+    """What the morning report says about mail that asks for something becomes a reminder: it stood in one report
+    and nowhere else (2026-12-22, a payment reminder)."""
+    exe = os.path.join(os.path.dirname(os.path.realpath(__file__)), "homelab-agent")
+    try:
+        reports = json.loads(sh([exe, "--offline", "json"], timeout=4) or "{}").get("reports") or []
+    except (ValueError, AttributeError):
+        return
+    for r in reports:
+        if not isinstance(r, dict) or r.get("job") != "morning":
+            continue
+        m = re.search(r"^Mail: *(.+)$", str(r.get("text") or ""), re.M)
+        at = when(r.get("time"))
+        if not m or time.time() - at > MAIL_DAYS * 86400:
+            continue
+        text = " ".join(s for s in re.split(r"(?<=[.!?]) +(?=[A-Z])", m.group(1)) if MAIL_ACTION.search(s))
+        text = "".join(c for c in text if c.isprintable() and c not in "<>")[:300]
+        if not text:
+            continue
+        with stored(KEPT) as kept:
+            rows = kept.setdefault("reminders", [])
+            rows[:] = [x for x in rows if x.get("source") != "mail" or time.time() - x["at"] < MAIL_DAYS * 86400]
+            if "reminder:" + digest(text) not in (kept.get("dropped") or {}) and digest(text) not in [x["id"] for x in rows]:
+                rows.append({"id": digest(text), "text": text, "at": at, "source": "mail"})
+
+
+def from_owner(prompt):
+    """False for what code or another session typed into the main chat, and for slash commands."""
+    p = prompt.strip()
+    return bool(p) and not re.match(r"\[inbox\b|<(?!pasted_content)|/|\[Request interrupted|Another Claude session", p)
+
+
+def chat(transcript, since):
+    """The main chat since then: [(time, "owner" | "other" | "answer", text)], also from a chat before this one."""
+    out = []
+    for f in glob.glob(os.path.join(glob.escape(os.path.dirname(transcript)), "*.jsonl")) if transcript else []:
+        try:
+            if os.path.getmtime(f) < since:
+                continue
+            lines = open(f, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with lines:
+            for line in lines:
+                if '"tool_result"' in line or '"text"' not in line and '"user"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                    t = datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")).timestamp()
+                    content = e["message"]["content"]
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                if t < since or e.get("isSidechain") or e.get("type") not in ("user", "assistant"):
+                    continue
+                if isinstance(content, list):
+                    content = "\n".join(b.get("text") or "" for b in content if isinstance(b, dict) and b.get("type") == "text")
+                if not content or e["type"] == "user" and e.get("isMeta") and (e.get("origin") or {}).get("kind") != "peer":
+                    continue
+                kind = "answer" if e["type"] == "assistant" else \
+                    "owner" if from_owner(content) and (e.get("origin") or {}).get("kind") in (None, "human") else "other"
+                out.append((t, kind, content))
+    return sorted(out, key=lambda x: x[0])
+
+
+def names(text, name):
+    """The text names this thread. A name that is also a plain word ("fixes") only counts when it is marked."""
+    n = re.escape(name)
+    return bool(re.search(rf"(?<![\w-]){n}(?![\w-])" if "-" in name else rf"[`*'\"]{n}[`*'\"]", text))
+
+
+def seen_cards(cards, log, now):
+    """The cards an answer named while the owner was there: it answered their own prompt soon after it, or they
+    wrote again within half an hour. A line into an empty room is not enough."""
+    owner = [t for t, kind, _ in log if kind == "owner"] + [now]
+    out, last = [], None
+    for t, kind, text in log:
+        if kind != "answer":
+            last = (t, kind)
+            continue
+        if not (last and last[1] == "owner" and t - last[0] <= THERE or any(t <= o <= t + AWAY for o in owner)):
+            continue
+        out += [c for c in cards if c not in out and when(c["date"]) <= t and names(text, c["thread"])]
+    return out
+
+
+def results(*args):
+    return sh([os.path.join(os.path.dirname(os.path.realpath(__file__)), "results"), *args], timeout=8)
+
+
+def new_cards():
+    try:
+        return json.loads(results("--json") or "[]")
+    except ValueError:
+        return []
+
+
+def back_items():
+    """What waits for the owner in the block: the pressing first, then the newest."""
+    tomorrow = date.fromordinal(date.today().toordinal() + 1).isoformat()
+    def rank(i):
+        if i.get("mail") or i.get("due") and i["due"] <= tomorrow:
+            return 0
+        return {"questions": 1, "parked": 3}.get(i["level"], 2)
+    items = not_dropped(thread_items() + peer_items() + reminder_items())
+    return sorted(items, key=lambda i: (rank(i), -(i.get("at") or 0)))
+
+
+def stamp(t):
+    d = datetime.fromtimestamp(t)
+    return f"{d:%H:%M}" if d.date() == date.today() else f"{d:%a %d.%m. %H:%M}"
+
+
+def back_text(waits, cards, gap):
+    """(text, what its numbers stand for)."""
+    away = "" if gap is None else f" after {ago(time.time() - gap)}"
+    out, last = [f"## The owner is back{away}: start your answer with this", ""], []
+    def part(title, rows, rest):
+        if not rows:
+            return
+        out.append(title)
+        for line, ref in rows[:SHOWN]:
+            last.append(ref)
+            out.append(f"{len(last)}. {line}")
+        if len(rows) > SHOWN:
+            out.append(f"And {len(rows) - SHOWN} more: {rest}")
+        out.append("")
+    part("Waits for you:", [(cut(i["text"], 200) + (f", since {stamp(i['at'])}" if i.get("at") and not i.get("mail")
+                                                       and i["level"] != "parked" else "")
+                             + (f" ({i['detail']})" if i.get("detail") else ""),
+                             {"name": i["name"], "key": i["key"]}) for i in waits], "`atlas queue` has them all.")
+    part("Finished, not shown yet:", [(f"`{c['thread']}` ({stamp(when(c['date']))}): {cut(c['summary'], 200)}",
+                                       {"name": c["thread"], "card": c["card"]}) for c in cards],
+         "they come with the next block; `results` lists them now.")
+    out.append("Give it as a short numbered list with these numbers, one line each, in plain words, thread names in "
+               "backticks (that marks a result as seen), nothing left out, before you answer the message itself. "
+               "Links or files a line needs go with it. When the owner says something is done or dropped: `atlas drop "
+               "<n>`. When you promise something for later, or a thing only they can do has no thread: `atlas remind "
+               "\"<text>\" [--due YYYY-MM-DD]`.")
+    return "\n".join(out), last
+
+
+def cut(text, n):
+    """At most n characters; an <untrusted> mark stays whole."""
+    m = re.fullmatch(r"(<untrusted [^>]*>)(.*)(</untrusted>.*)", text, re.S)
+    if m:
+        return m.group(1) + m.group(2) + m.group(3)
+    return text if len(text) <= n else text[:n - 2].rstrip() + " …"
+
+
+def back(show=False):
+    now, transcript = time.time(), ""
+    if not show:
+        try:
+            given = json.load(sys.stdin)
+        except ValueError:
+            return
+        if not from_owner(str(given.get("prompt") or "")):
+            return
+        transcript = str(given.get("transcript_path") or "")
+    keep_mail()
+    with stored(BACK, save=not show) as st:
+        prev, cards = st.get("prompt"), new_cards()
+        if not show:
+            log = chat(transcript, max((prev or 0) - AWAY, now - 3 * 86400))
+            prev = prev or max((t for t, kind, _ in log if kind == "owner" and t < now - 5), default=None)
+            seen = seen_cards(cards, log, now)
+            if seen:
+                results("read", *[c["card"] for c in seen])
+                cards = [c for c in cards if c not in seen]
+            # The block went out, but no answer gave it (interrupted, or a second message came first): once more.
+            block = st.get("block") or {}
+            said = [text for at, kind, text in log if kind == "answer" and at > block.get("at", 0)]
+            named = [r["name"] for r in st.get("last") or [] if not str(r.get("key")).startswith("reminder:")]
+            lost = block.get("at") == prev and block.get("tries", 1) < 3 and not (
+                any(names(text, n) for text in said for n in named) if named else said)
+            st["prompt"] = now
+            if prev and now - prev < AWAY and not (block and lost):
+                return
+        waits = back_items()
+        if not waits and not cards:
+            st["block"] = {}
+            return
+        text, last = back_text(waits, cards, now - prev if prev else None)
+        if not show:
+            st["block"] = {"at": now, "tries": block.get("tries", 1) + 1 if block and lost else 1}
+        st["last"] = last
+    print(text)
+
+
+def remind(args):
+    due = None
+    if "--due" in args:
+        i = args.index("--due")
+        try:
+            due = date.fromisoformat(args[i + 1]).isoformat()
+        except (IndexError, ValueError):
+            sys.exit("atlas remind: --due needs a date like 2026-12-24")
+        args = args[:i] + args[i + 2:]
+    text = " ".join(" ".join(args).split())
+    if not text:
+        for i in not_dropped(reminder_items()):
+            print(f"{i['name']}  {i['text']}")
+        return
+    if text.startswith("-"):
+        sys.exit('atlas remind ["<text>" [--due YYYY-MM-DD]]')
+    with stored(KEPT) as kept:
+        rows = kept.setdefault("reminders", [])
+        rows[:] = [r for r in rows if r["id"] != digest(text)]
+        rows.append({"id": digest(text), "text": text, "at": time.time(), "due": due})
+        (kept.get("dropped") or {}).pop("reminder:" + digest(text), None)
+    print(f"Kept for the owner: {text}" + (f" (due {due})" if due else "") + f". `atlas drop {digest(text)}` ends it.")
+
+
+def drop(args):
+    if not args:
+        sys.exit("atlas drop <n or name>...")
+    with stored(BACK, save=False) as st:
+        last = st.get("last") or []
+    items, cards, gone, bad = back_items(), new_cards(), [], []
+    for a in args:
+        if a.isdigit() and len(a) < 4:
+            refs = [last[int(a) - 1]] if 0 < int(a) <= len(last) else []
+        else:
+            refs = [{"name": a, "key": i["key"]} for i in items if i["name"] == a] or \
+                   [{"name": a, "card": c["card"]} for c in cards if a in (c["thread"], c["card"])]
+        if not refs:
+            bad.append(a)
+        gone += refs
+    with stored(KEPT) as kept:
+        dropped = kept.setdefault("dropped", {})
+        for r in gone:
+            if r.get("key"):
+                dropped[r["key"]] = time.time()
+                for x in kept.get("reminders") or []:
+                    if "reminder:" + x["id"] == r["key"]:
+                        r["name"] = x["text"]
+                        kept.setdefault("done", []).append(dict(x, ended=time.time()))
+                kept["reminders"] = [x for x in kept.get("reminders") or [] if "reminder:" + x["id"] != r["key"]]
+    for r in gone:
+        if r.get("card"):
+            results("read", r["card"])
+        print(f"Dropped: {r['name']}")
+    if bad:
+        sys.exit(f"atlas drop: nothing open called {', '.join(bad)} (`atlas back --show`)")
 
 
 def parked_threads():
@@ -836,7 +1210,8 @@ def queue(as_json=False):
     c = conf()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=5) as pool:
-        futs = [pool.submit(f, *a) for f, a in ((school_items, (c,)), (thread_items, ()), (homelab_items, ()),
+        futs = [pool.submit(f, *a) for f, a in ((school_items, (c,)), (thread_items, ()), (peer_items, ()),
+                                                 (reminder_items, ()), (homelab_items, ()),
                                                  (plan_items, (c,)), (session_items, ()),
                                                  (consult_items, ()), (night_items, ()), (resume_items, ()),
                                                  (session_items, ()))]
@@ -847,16 +1222,16 @@ def queue(as_json=False):
             except Exception as e:
                 groups.append([{"source": "atlas", "level": "info", "text": f"a queue source failed ({type(e).__name__})",
                                 "detail": ""}])
-    items = [i for g in groups for i in g]
+    items = not_dropped([i for g in groups for i in g])
     if as_json:
         print(json.dumps({"generated": datetime.now().isoformat(timespec="seconds"), "items": items},
                          ensure_ascii=False))
         return
-    titles = {"school": "School", "thread": "Threads", "homelab": "Homelab", "plan": "Plan (waiting on me)",
+    titles = {"school": "School", "thread": "Threads", "reminder": "Reminders (`atlas drop <name>`)", "homelab": "Homelab", "plan": "Plan (waiting on me)",
               "session": "Sessions", "workflow": "Workflow"}
     print(f"What waits on the owner ({datetime.now():%a %H:%M}, `atlas queue`):" if items
           else "Nothing waits on the owner (`atlas queue`).")
-    for src in ("school", "thread", "homelab", "plan", "session", "workflow", "atlas"):
+    for src in ("school", "thread", "reminder", "homelab", "plan", "session", "workflow", "atlas"):
         g = [i for i in items if i["source"] == src]
         if not g:
             continue
@@ -880,6 +1255,12 @@ def main():
             school_refresh()
         else:
             queue("--json" in a)
+    elif a[0] == "back":
+        back("--show" in a)
+    elif a[0] == "remind":
+        remind(a[1:])
+    elif a[0] == "drop":
+        drop(a[1:])
     elif a[0] == "topics":
         print(" ".join(TOPICS))
     else:

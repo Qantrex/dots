@@ -4734,6 +4734,17 @@ def card_asked(turns, sender):
     return asked
 
 
+def inner_step(name, fm):
+    """True for a building thread of a project with a lead: its done is a step, the lead says when it is finished."""
+    try:
+        out = subprocess.run(["lead", "project", os.path.expanduser(fm.get("folder") or "/"), "--json"],
+                             capture_output=True, text=True, timeout=10).stdout
+        lead = json.loads(out or "{}").get("lead")
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return False
+    return lead not in (None, "", "none", name)
+
+
 def card_sender(name):
     """What a thread that wrote to the main chat has for the owner now: (key, why), or None. A building thread's
     done is no finished project: its lead says when that is."""
@@ -4744,13 +4755,7 @@ def card_sender(name):
     if label in ("needs", "questions"):
         return f"{name} {label} {detail}", f"{name} has {label} open for the owner"
     if label == "done":
-        try:
-            out = subprocess.run(["lead", "project", os.path.expanduser(fm.get("folder") or "/"), "--json"],
-                                 capture_output=True, text=True, timeout=10).stdout
-            lead = json.loads(out or "{}").get("lead")
-        except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-            lead = None
-        if lead in (None, "", "none", name):
+        if not inner_step(name, fm):
             return f"{name} done {fm.get('progress')} {fm.get('updated')}", f"{name} is finished"
     return None
 
@@ -4879,6 +4884,7 @@ def cmd_card(args):
 
 VAULT = os.path.join(HOME, "Notes")
 RESULTS = os.path.join(VAULT, "Results")
+ARCHIVE = os.path.join(RESULTS, "Archive")          # old cards (`results archive`); a new result brings its card back
 RESULT_DATA = os.path.join(DATA, "results")       # one JSON per thread session: every result it gave
 COPY_MAX = 20 * 1024 * 1024                       # LiveSync takes 50 MB per file; keep the vault light
 # Places that don't last: session scratchpads, /tmp, ~/temp, and ~/Downloads (an inbox for a couple of weeks).
@@ -5136,7 +5142,7 @@ def relink(text, rewrites):
 
 def find_card(session):
     """The card of a thread session, by its `session:` property (it may have been renamed in Obsidian)."""
-    for f in glob.glob(os.path.join(RESULTS, "*.md")):
+    for f in glob.glob(os.path.join(RESULTS, "*.md")) + glob.glob(os.path.join(ARCHIVE, "*.md")):
         try:
             head = open(f, encoding="utf-8").read(4000)
         except OSError:
@@ -5158,7 +5164,8 @@ def card_is_read(card):
 def write_card(name, fm, tpath, until=None, read_flag=None):
     """The thread's result card in ~/Notes/Results: one per thread session, its newest answer on top, earlier
     ones below. Called at every done stop; an answer it already has changes nothing, and a card the owner
-    marked read stays read. read_flag: read or not for a new answer (backfill); default unread.
+    marked read stays read. read_flag: read or not for a new answer (backfill); default unread, and
+    read for a building thread's step (`kind: step`). A card in the Archive comes back with a new answer.
     Returns the card's path, or None when there is no answer."""
     session = fm.get("session") or ""
     got = answers(tpath, until)
@@ -5178,9 +5185,10 @@ def write_card(name, fm, tpath, until=None, read_flag=None):
     when = datetime.fromtimestamp(ts or time.time())
     if not card:
         stem, n = f"{when:%Y-%m-%d}-{name}", 2
-        while os.path.exists(os.path.join(RESULTS, stem + ".md")):
+        while any(os.path.exists(os.path.join(d, stem + ".md")) for d in (RESULTS, ARCHIVE)):
             stem, n = f"{when:%Y-%m-%d}-{name}-{n}", n + 1
         card = os.path.join(RESULTS, stem + ".md")
+    old, card = card, os.path.join(RESULTS, os.path.basename(card))
     stem = os.path.basename(card)[:-3]
     body = read(name)[1] or ""
     rewrites, entries = collect_files(text, body, tpath, stem, session, copy=not security_thread(name, fm, body))
@@ -5191,11 +5199,15 @@ def write_card(name, fm, tpath, until=None, read_flag=None):
     else:                       # the card was deleted: write it again as it was
         rec["results"][-1] = entry
         unread = read_flag is not True
+    step = inner_step(name, fm)     # its lead reports the project: a step is on file, but not news for the owner
+    if step and read_flag is None:
+        unread = False
     rec["card"] = os.path.basename(card)
     newest = rec["results"][-1]
     folder = fm.get("folder", "")
     q = lambda s: json.dumps(s, ensure_ascii=False)
-    props = [("type", "result"), ("thread", name), ("date", newest["at"]), ("updated", newest["at"][:10]),
+    props = [("type", "result")] + ([("kind", "step")] if step else []) + [
+             ("thread", name), ("date", newest["at"]), ("updated", newest["at"][:10]),
              ("area", q(area_of(folder))), ("status", "done"), ("read", "false" if unread else "true"),
              ("summary", q(first_line(newest["text"]))), ("folder", q(folder.replace(HOME, "~", 1))),
              ("session", session)]
@@ -5218,6 +5230,8 @@ def write_card(name, fm, tpath, until=None, read_flag=None):
     with open(card + ".tmp", "w", encoding="utf-8") as f:
         f.write("\n".join(out))
     os.replace(card + ".tmp", card)
+    if old != card and os.path.exists(old):
+        os.remove(old)              # it came back from the Archive: the new file holds all of it
     os.makedirs(RESULT_DATA, exist_ok=True)
     with open(rec_path + ".tmp", "w", encoding="utf-8") as f:
         json.dump(rec, f, ensure_ascii=False, indent=1)

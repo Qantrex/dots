@@ -3484,6 +3484,36 @@ class ResultCardTest(unittest.TestCase):
         self.assertLess(c.index("## Earlier results"), c.index("> First result."))
         self.assertIn('summary: "Second result."', c)
 
+    def test_an_archived_card_stays_there_until_a_new_answer_brings_it_back(self):
+        tp = self.e.transcript("s-demo", [prompt(0), answer(60, "First answer.")])
+        self.e.run("signal", "demo", "--transcript", tp)
+        self.results("archive", "demo")
+        self.assertIsNone(self.card())
+        self.e.run("signal", "demo", "--transcript", tp)                    # the same answer: nothing new
+        self.assertIsNone(self.card())
+        tp = self.e.transcript("s-demo", [prompt(0), answer(60, "First answer."), prompt(90), answer(120, "Second one.")])
+        self.e.run("signal", "demo", "--transcript", tp)
+        c = self.card()
+        self.assertIn("read: false", c)
+        self.assertIn("Second one.", c)
+        self.assertIn("First answer.", c)                                  # below, as an earlier result
+        self.assertEqual(os.listdir(os.path.join(self.results_dir, "Archive")), [])
+
+    def test_a_building_threads_step_is_on_file_but_not_unread(self):
+        local = os.path.join(self.e.dir, "bin")
+        os.makedirs(local)
+        with open(os.path.join(local, "lead"), "w") as f:
+            f.write("""#!/bin/sh\n[ "$1" = project ] && echo '{"project": "game", "lead": "game-lead"}'\n""")
+        os.chmod(os.path.join(local, "lead"), 0o755)
+        self.e.env["PATH"] = local + os.pathsep + self.e.env["PATH"]
+        for name, step in (("demo", True), ("game-lead", False)):
+            self.e.state(name, "s-" + name, progress="3/3 done")
+            tp = self.e.transcript("s-" + name, [prompt(0), answer(60, "Step landed.")])
+            self.e.run("signal", name, "--transcript", tp)
+            self.assertEqual("kind: step" in self.card(name), step)
+            self.assertIn("read: true" if step else "read: false", self.card(name))
+        self.assertEqual(self.results("count"), "1\n")
+
     def test_a_short_follow_up_keeps_the_files_and_links_of_the_first_answer(self):
         first = f"Report ready.\n`{self.pdf}`"
         tp = self.e.transcript("s-demo", [prompt(0), answer(5, first)])
