@@ -82,7 +82,7 @@ source ~/.config/zsh/colors.zsh
 # Greeting - Runs only in interactive shells
 if [[ $- == *i* ]]; then
   autoload -U colors && colors
-  echo -n "${fg[white]}${THEME_GREET_NAME:-$USER${reset_color}@bauarch}${reset_color} on "
+  echo -n "${fg[white]}${THEME_GREET_NAME:-$USER${reset_color}@$HOST}${reset_color} on "
   echo -n "$(grep '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"')"
   echo -n " - uptime: "
   echo "$(uptime -p | sed 's/up //')"
