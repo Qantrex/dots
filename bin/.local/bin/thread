@@ -191,6 +191,9 @@
                                              | ["<label>", ...] | "<free text>"}}; stored beside the questions
                                              and sent into the thread as one message. A second answer to the
                                              same round is refused (exit 4); stored but not delivered: exit 3
+  thread withdraw [<name>]                   closes the open round without an answer (the thread no longer needs
+                                             it, or the owner answered in words in its window); the main chat gets
+                                             a line. Nothing else closes a round but its answer
   thread signal <name> [--transcript <file>] for the stop hook: label<TAB>detail<TAB>sent, label one of done,
                                              questions, needs, paused, idle (misc with no step done: waits for
                                              its next job) (sent: the last turn, begun by a prompt or
@@ -233,8 +236,7 @@
                                              API has answered for a minute. Five tries with growing waits, then
                                              one [stuck] line. Never over a question, a dialog, typed text or a
                                              budget pause
-                                             A question round the thread got a prompt after is closed
-                                             (superseded), so it no longer counts as waiting. Also stops and
+                                             Also stops and
                                              archives a finished thread: idle 30 min after a done stop whose
                                              result card exists (never misc, fixes or a profile thread without archive: auto; one
                                              quiet inbox line). Silent threads are never watched
@@ -1007,7 +1009,8 @@ def protocol(name, report="normal"):
                   "that you wait. While the owner is away (screen locked, night mode) the dialog is refused: then "
                   "write the same questions as JSON with `thread ask`, carry on with whatever does not depend on "
                   "the answers, and end your turn; the main chat asks the owner (also on the phone) and the answers "
-                  "arrive as a message starting with \"Answers from the owner:\". When the "
+                  "arrive as a message starting with \"Answers from the owner:\". A round stays open until then: when "
+                  "the owner answered it in words in your window, or you no longer need it, run `thread withdraw`. When the "
                   "owner has to do something else (run a script, say promote), `thread needs \"<what>\"`, and "
                   "`thread needs --clear` as soon as the owner's answer or OK arrives (a final done clears an older one by "
                   "itself); the main chat hears a new needs line at once. When "
@@ -1490,7 +1493,6 @@ def settle(ag, wins, now=None):
             continue
         if turn not in ("interrupted", "ended"):
             continue
-        supersede_round(name)
         label, detail = stop_label(name, t)
         p.update(state="needs you" if label in ("questions", "needs") else "idle",
                  detail="" if silent(t) else turn, at=int(now), since=int(now),
@@ -2889,7 +2891,8 @@ def load_round(name):
 
 def open_round(name):
     r = load_round(name)
-    return r if r and r.get("questions") and not r.get("answers") and not r.get("superseded") else None
+    closed = r and (r.get("answers") or r.get("withdrawn") or r.get("superseded"))    # superseded: until 2026-12-22
+    return r if r and r.get("questions") and not closed else None
 
 
 def prompt_after(tpath, ts):
@@ -2933,31 +2936,41 @@ def prompt_after(tpath, ts):
     return False
 
 
-def supersede_round(name, tpath=None):
-    """A round the thread has moved past: it got a prompt or message after asking (the main chat passed on the
-    owner's answer in words, or moved it on) without `thread answer`. Marked superseded, with the "N questions"
-    needs line it set, so the thread no longer counts as waiting: such a round kept a working thread out of
-    `thread watch` for an hour, turned its done stop into a questions stop and refused its next `thread ask`
-    (2026-12-15). The round file stays, `thread answer` still delivers to it. True when it did."""
-    r = open_round(name)
-    if not r:
-        return False
-    fm = read(name)[0] or {}
-    tpath = tpath or transcript_of(fm.get("session", ""))
+def went_on(name):
+    """Whether the thread got a prompt or a message after it asked its open round: its turn since then is work of
+    its own. The round itself stays open (cmd_withdraw)."""
+    r, fm = open_round(name), read(name)[0] or {}
+    tpath = transcript_of(fm.get("session", ""))
     try:
-        asked = datetime.fromisoformat(r["asked"]).timestamp()
+        return bool(r and tpath and prompt_after(tpath, datetime.fromisoformat(r["asked"]).timestamp()))
     except (KeyError, TypeError, ValueError):
         return False
-    if not tpath or not prompt_after(tpath, asked):
-        return False
-    r["superseded"] = datetime.now().isoformat(timespec="seconds")
+
+
+def cmd_withdraw(args):
+    """`thread withdraw [<name>]`: close the open round without an answer. Besides `thread answer` this is the only
+    thing that closes one. From 2026-12-15 on any prompt or message after the question did (the owner's answer
+    passed on in words): on 2026-12-22 another thread's report closed a round while the owner was answering it."""
+    if any(a.startswith("-") for a in args) or len(args) > 1:
+        sys.exit("thread withdraw [<name>]   (inside a thread the name is known)")
+    name = slug(args[0]) if args else os.environ.get("AGENTIC_THREAD", "")
+    if not name or read(name)[0] is None:
+        sys.exit("thread withdraw [<name>]   (inside a thread the name is known)")
+    r = open_round(name)
+    if not r:
+        sys.exit(f"thread withdraw: '{name}' has no open round.")
+    r["withdrawn"] = datetime.now().isoformat(timespec="seconds")
     with open(qpath(name) + ".tmp", "w", encoding="utf-8") as f:
         json.dump(r, f, ensure_ascii=False, indent=1)
     os.replace(qpath(name) + ".tmp", qpath(name))
     n = len(r["questions"])
-    if fm.get("needs") == f"{n} question{'s' if n > 1 else ''}":
+    if (read(name)[0] or {}).get("needs") == f"{n} question{'s' if n > 1 else ''}":
         clear_needs(name)
-    return True
+    if r.get("notified"):                            # the main chat may have it in front of the owner
+        subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "info", "thread",
+                        f"'{name}' withdrew its question round {r['round']}: don't ask it any more"],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+    print(f"{name}: round {r['round']} withdrawn")
 
 
 def check_questions(data):
@@ -3027,9 +3040,9 @@ def cmd_ask(args):
     except ValueError as e:
         sys.exit(f"thread ask: not valid JSON ({e})")
     qs = check_questions(data)
-    supersede_round(name)
     if open_round(name):
-        sys.exit(f"thread ask: '{name}' already has an open round; wait for its answers (thread questions {name}).")
+        sys.exit(f"thread ask: '{name}' already has an open round; wait for its answers (thread questions {name}). If it "
+                 "was answered in words or is no longer needed, close it with `thread withdraw`, then ask again.")
     rnd = {"thread": name, "round": "r" + datetime.now().strftime("%m%d-%H%M%S"),
            "asked": datetime.now().isoformat(timespec="seconds"), "questions": qs}
     with open(qpath(name) + ".tmp", "w", encoding="utf-8") as f:
@@ -3053,7 +3066,8 @@ def cmd_ask(args):
     print(f"{name}: {len(qs)} question(s) stored as round {rnd['round']}"
           + (f" and the main chat on {host} is told (the owner is there)" if rnd.get("forwarded")
              else " and the main chat is told" if rnd.get("notified") else "")
-          + ". End your turn now; the main chat asks the owner and the answers arrive as a message.")
+          + ". End your turn now; the main chat asks the owner and the answers arrive as a message. The round stays open "
+            "until then; if you no longer need it, `thread withdraw`.")
     note = night_note()
     if note:
         print(note + " Expect no answer before then; work on what doesn't depend on it.")
@@ -4011,7 +4025,6 @@ def cmd_questions(args):
         r = r if r.get("round") else None
     else:
         name = slug(args[0])
-        supersede_round(name)
         r = open_round(name)
     if "--json" in args:
         print(json.dumps({"thread": name, "round": r["round"] if r else None, "asked": r.get("asked") if r else None,
@@ -4072,6 +4085,10 @@ def cmd_answer(args):
         if r.get("answers"):
             print(f"thread answer: round {r['round']} of '{name}' was already answered at {r.get('answered')}; "
                   "a second answer is refused.", file=sys.stderr)
+            sys.exit(4)
+        if r.get("withdrawn"):
+            print(f"thread answer: '{name}' withdrew round {r['round']} at {r['withdrawn']}; if it still needs to know, "
+                  "use `thread send`.", file=sys.stderr)
             sys.exit(4)
         ans = data.get("answers", data) if isinstance(data, dict) else None
         if isinstance(ans, dict):
@@ -4505,7 +4522,6 @@ def cmd_signal(args):
     sent = "sent" if sent else ""
     if silent(fm):
         sent = "silent"         # the stop hook sends nothing to the main chat, only a desktop notification
-    supersede_round(name, tpath)
     r = open_round(name)
     if r and r.get("notified"):
         sent = "notified"               # `thread ask` already told the main chat: the stop hook sends no line
@@ -6362,18 +6378,8 @@ def cmd_watch(args):
         # Only a turn that is still running can stall. A thread idle at its prompt ended its turn on purpose
         # (done, paused, waiting for something): its stop already reached the main chat (owner, 2026-11-21).
         # A needs line or an open round means waiting only once the turn is over: a thread that asked and works
-        # on can stall like any other, and a round it has moved past is closed (supersede_round).
+        # on can stall like any other.
         tpath = (glob.glob(os.path.join(HOME, ".claude/projects/*", t.get("session", "x") + ".jsonl")) or [""])[0]
-        if supersede_round(name, tpath):
-            t = read(name)[0] or t
-            if p.get("state") == "needs you" and p.get("signal") == "questions":   # its stop counted the round
-                label, detail = stop_label(name, t)
-                p.update(state="needs you" if label in ("questions", "needs") else "idle", at=int(now),
-                         signal=f"paused {detail}".strip() if label == "paused" else label,
-                         detail="" if label != "needs" else p.get("detail", ""))
-                with open(os.path.join(PROGRESS, name + ".json"), "w") as f:
-                    json.dump(p, f)
-                rebuild_progress()
         runs = p.get("state") == "working" or (p.get("state") == "stuck" and p.get("signal") in STUCK_WATCHED)
         working = st == "working" or runs
         waits = st == "waiting" or p.get("state") == "needs you" or (
@@ -6594,8 +6600,7 @@ def cut_now(ag, wins):
 def cut_blocked(name, fm, pane, now):
     """Why a cut session must not get a message now, or ""."""
     if name != "main":
-        supersede_round(name)
-        if open_round(name):
+        if open_round(name) and not went_on(name):
             return "question"
         try:
             told = json.load(open(BUDGET_TOLD, encoding="utf-8"))
@@ -8008,6 +8013,8 @@ def main():
         cmd_questions(rest)
     elif cmd == "answer":
         cmd_answer(rest)
+    elif cmd == "withdraw":
+        cmd_withdraw(rest)
     elif cmd == "signal":
         cmd_signal(rest)
     elif cmd == "card":

@@ -507,6 +507,22 @@ class CutTest(WatchBase):
                 self.e.run("watch")
                 self.assertEqual(bool(self.sent()), lost)
 
+    def test_a_cut_thread_with_an_open_round_goes_on_only_if_it_had_new_work(self):
+        for later, sent in (([], []), ([dict(prompt(0, "another thread's report"), origin={"kind": "peer"})], ["%0"])):
+            with self.subTest(later=bool(later)):
+                self.cut(["a"])
+                tp = os.path.join(self.e.projects, "s-a.jsonl")
+                entries = [json.loads(l) for l in open(tp)]
+                for e in later:
+                    e["timestamp"] = datetime.fromtimestamp(time.time() - 400).astimezone().isoformat()
+                self.e.transcript("s-a", entries[:1] + later + entries[1:])      # the report, then the cut
+                asked = datetime.fromtimestamp(time.time() - 3600).isoformat(timespec="seconds")
+                with open(os.path.join(self.e.threads, "a.questions.json"), "w") as f:
+                    json.dump({"thread": "a", "round": "r1", "asked": asked if later else
+                               datetime.now().isoformat(timespec="seconds"), "questions": ROUND["questions"]}, f)
+                self.e.run("watch")
+                self.assertEqual(self.sent(), sent)
+
     def test_nothing_is_sent_while_the_api_is_away(self):
         self.cut(["a"])
         self.flag("api-down"), self.flag("inet-down")
@@ -1504,57 +1520,48 @@ class StuckTest(WatchBase):
         self.e.run("watch")
         self.assertEqual(sum("'dead'" in l for l in self.lines()), 1)  # one line per quiet spell
 
-    def test_a_round_the_thread_got_a_prompt_after_is_closed_and_watched(self):
-        # 2026-12-15: asked 09:36, the main chat passed on the owner's answer in words at 09:57
-        self.threads([("moved", "1/6 x", "busy"), ("notice", "1/6 x", "busy"), ("waits", "1/6 x", "idle")])
-        for n in ("moved", "notice", "waits"):
+    def open_rounds(self, *names):
+        return [n for n in names if json.loads(self.e.run("questions", n, "--json"))["round"]]
+
+    def test_a_round_stays_open_whatever_the_thread_gets_and_a_working_thread_is_watched(self):
+        # 2026-12-22: another thread's report woke the asker and closed the round while the owner was answering it
+        self.threads([("peer", "1/6 x", "busy"), ("main", "1/6 x", "idle"), ("notice", "1/6 x", "idle"),
+                      ("waits", "1/6 x", "idle")])
+        names = ("peer", "main", "notice", "waits")
+        for n in names:
             self.round(n, 100)
-        self.set_progress("moved", "working")
+        self.set_progress("peer", "working")
         self.screen(0, "✻ Working… (3m 2s · ↓ 1.2k tokens)", *self.RUNNING)
-        self.set_progress("notice", "needs you")
-        self.set_progress("waits", "needs you")
-        self.e.transcript("s-moved", [prompt(0), answer(90),
-                                      dict(prompt(200, "Owner's direction, word for word: ..."), origin={"kind": "human"}),
-                                      {"type": "user", "timestamp": iso(210), "toolUseResult": {},   # a big image
-                                       "message": {"content": [{"type": "tool_result", "content": "x" * 700_000}]}}])
-        self.e.transcript("s-notice", [prompt(0), answer(90),     # a background task reporting is no answer
-                                       dict(prompt(200, "<task-notification> done"),
-                                            origin={"kind": "task-notification"})])
+        for n in names[1:]:
+            self.set_progress(n, "needs you")
+        for n, text, kind in (("peer", "Another thread: step 33 is landed", "peer"),
+                              ("main", "From the main chat: new work", "human"),
+                              ("notice", "<task-notification> done", "task-notification")):
+            self.e.transcript("s-" + n, [prompt(0), answer(90), dict(prompt(200, text), origin={"kind": kind})])
         self.e.transcript("s-waits", [prompt(0), answer(90)])
-        self.assertEqual(self.stalled_after_ten_minutes(), ["moved"])
-        r = json.load(open(os.path.join(self.e.threads, "moved.questions.json")))
-        self.assertIn("superseded", r)
-        self.assertNotIn("needs:", open(os.path.join(self.e.threads, "moved.md")).read())
-        self.assertIsNone(json.loads(self.e.run("questions", "moved", "--json"))["round"])
-        for n in ("notice", "waits"):
-            self.assertEqual(self.progress(n)["state"], "needs you")
-            self.assertNotIn("superseded", json.load(open(os.path.join(self.e.threads, n + ".questions.json"))))
+        self.assertEqual(self.stalled_after_ten_minutes(), ["peer"])          # at work on something else: watched
+        self.assertEqual(self.open_rounds(*names), list(names))
+        for n in names:
             self.assertIn("needs: 2 questions", open(os.path.join(self.e.threads, n + ".md")).read())
+        self.assertEqual(self.e.run("signal", "main").split("\t")[0], "questions")
 
-    def test_a_stop_that_counted_a_stale_round_is_corrected_by_the_watch(self):
-        # 2026-12-15 11:16: done 6/6, but its stop said "4 questions" from the round of 09:36
+    def test_withdraw_closes_a_round_and_tells_the_main_chat(self):
         self.threads([("demo", "6/6 finished", "idle")])
         self.round("demo", 100)
-        self.e.transcript("s-demo", [prompt(0), answer(90),
-                                     dict(prompt(200, "Owner's answer: A"), origin={"kind": "human"}), answer(400)])
-        d = os.path.join(self.e.dir, "state", "agentic", "progress")
-        os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "demo.json"), "w") as f:
-            json.dump({"name": "demo", "state": "needs you", "detail": "2 questions", "signal": "questions",
-                       "at": 1, "since": 1}, f)
-        self.e.run("watch")
-        p = self.progress("demo")
-        self.assertEqual((p["state"], p["signal"]), ("idle", "done"))
-        self.assertEqual(self.lines(), [])
-
-    def test_a_done_stop_after_a_stale_round_is_done_not_questions(self):
-        self.threads([("demo", "6/6 finished", "idle")])
-        self.round("demo", 100)
-        tp = self.e.transcript("s-demo", [prompt(0), answer(90),
-                                          dict(prompt(200, "Owner's answer: A"), origin={"kind": "human"}),
-                                          answer(400, "All done.")])
+        p = os.path.join(self.e.threads, "demo.questions.json")
+        r = json.load(open(p))
+        with open(p, "w") as f:
+            json.dump(dict(r, notified="2026-01-05T11:02:00"), f)
+        self.e.transcript("s-demo", [prompt(0), answer(90), prompt(200, "Owner's answer: A"), answer(400, "Done.")])
+        self.assertEqual(self.e.run("signal", "demo").split("\t")[0], "questions")
+        self.e.run("withdraw", "demo")
+        self.assertEqual(self.open_rounds("demo"), [])
+        self.assertNotIn("needs:", open(os.path.join(self.e.threads, "demo.md")).read())
         self.assertEqual(self.e.run("signal", "demo").split("\t")[0], "done")
-        self.assertEqual(self.e.run("signal", "demo", "--transcript", tp).split("\t")[0], "done")
+        self.assertEqual(self.lines(), ["add info thread 'demo' withdrew its question round r1: don't ask it any more"])
+        again = subprocess.run([sys.executable, THREAD, "withdraw", "demo"], capture_output=True, text=True,
+                               env=self.e.env)
+        self.assertIn("no open round", again.stderr)
 
 
 class InboxRetryTest(WatchBase):
@@ -2375,7 +2382,7 @@ class AskTest(unittest.TestCase):
         tp = self.e.transcript("s-demo", [prompt(0), answer(5)])
         self.assertEqual(self.e.run("signal", "demo", "--transcript", tp), "questions\t2 questions\tnotified\tquiet\n")
 
-    def test_a_second_ask_waits_for_answers_unless_the_thread_got_a_prompt_since(self):
+    def test_a_second_ask_waits_for_the_answers_or_a_withdraw(self):
         self.inbox()
         _, first = self.ask()
         r = subprocess.run([sys.executable, THREAD, "ask", "demo"], input=json.dumps(ROUND), capture_output=True,
@@ -2386,8 +2393,17 @@ class AskTest(unittest.TestCase):
         self.e.transcript("s-demo", [prompt(0), {"type": "user", "timestamp": later.isoformat().replace("+00:00", "Z"),
                                                  "origin": {"kind": "human"},
                                                  "message": {"role": "user", "content": "the owner said: A"}}])
+        r = subprocess.run([sys.executable, THREAD, "ask", "demo", "--main"], input=json.dumps(ROUND),
+                           capture_output=True, text=True, env=self.e.env)
+        self.assertNotEqual(r.returncode, 0)                            # answered in words: the thread says so
+        self.assertIn("thread withdraw", r.stderr)
+        self.e.run("withdraw", "demo")
+        late = subprocess.run([sys.executable, THREAD, "answer", "demo"], capture_output=True, text=True, env=self.e.env,
+                              input=json.dumps({"round": first["round"], "answers": {"x": "y"}}))
+        self.assertEqual(late.returncode, 4)
+        self.assertIn("withdrew", late.stderr)
         time.sleep(1.1)                                                 # round ids are per second
-        _, second = self.ask("--main")                                  # the owner typed to it: the guard's way
+        _, second = self.ask("--main")
         self.assertNotEqual(second["round"], first["round"])
 
     def test_without_an_inbox_or_when_it_fails_the_stop_still_sends_it(self):
