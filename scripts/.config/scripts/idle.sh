@@ -86,7 +86,7 @@ case "${1:-start}" in
             timeout 270 'brightnessctl -q -s set 10%' resume 'brightnessctl -q -r' \
             timeout 300 "$LOCK &" \
             timeout 330 "$0 screens-off" resume "$(dpms on)" \
-            timeout 900 "$0 suspend &" resume "$0 suspend-stop" \
+            timeout 900 "$0 suspend" resume "$0 suspend-stop" \
             before-sleep "$0 before-sleep" \
             after-resume "$(dpms on)" \
             lock "$LOCK &"
@@ -111,14 +111,15 @@ case "${1:-start}" in
         # Only machines with a battery suspend on idle.
         compgen -G "$POWER/BAT*" >/dev/null || exit 0
         suspend_stop
-        echo $$ >"$WAITING"
+        # In the background, with its pid written before this returns: swayidle -w runs suspend-stop only after that.
         # Only while swayidle runs: without it nothing would say that there is input again (logged out).
-        while pgrep -u "$UID" -x swayidle >/dev/null && [[ $(cat "$WAITING" 2>/dev/null) == "$$" ]]; do
+        while pgrep -u "$UID" -x swayidle >/dev/null; do
             if ! grep -qx 1 "$POWER"/A*/online 2>/dev/null && ! playerctl -a status 2>/dev/null | grep -qx Playing; then
                 systemctl suspend
             fi
             sleep "$RETRY"
-        done
+        done >/dev/null 2>&1 &
+        echo $! >"$WAITING"
         ;;
     suspend-stop)
         suspend_stop

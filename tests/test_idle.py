@@ -37,12 +37,9 @@ class IdleTest(unittest.TestCase):
         self.env.update(HOME=self.dir, XDG_RUNTIME_DIR=self.dir, IDLE_POWER_DIR=self.power, IDLE_RETRY="0.2",
                         IDLE_HOST="demo-laptop", PATH=bin_ + os.pathsep + os.environ["PATH"])
         self.charger(False)
-        self.steps = []
 
     def tearDown(self):
-        for p in self.steps:
-            p.kill()
-            p.wait()
+        subprocess.run([IDLE, "suspend-stop"], env=self.env)
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def write(self, name, text):
@@ -60,8 +57,16 @@ class IdleTest(unittest.TestCase):
             return 0
 
     def step(self):
-        self.steps.append(subprocess.Popen([IDLE, "suspend"], env=self.env))
-        return self.steps[-1]
+        """Run the step as swayidle -w does, until it returns; True when it goes on looking in the background."""
+        subprocess.run([IDLE, "suspend"], env=self.env, timeout=5)
+        return self.runs()
+
+    def runs(self):
+        try:
+            with open(os.path.join(self.dir, "idle-suspend.pid")) as f, open(f"/proc/{f.read().strip()}/stat") as s:
+                return s.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
 
     def soon(self, what):
         end = time.time() + 10
@@ -83,10 +88,8 @@ class IdleTest(unittest.TestCase):
 
     def test_input_ends_the_step(self):
         self.charger(True)
-        p = self.step()
-        self.soon(lambda: os.path.exists(os.path.join(self.dir, "idle-suspend.pid")))
+        self.assertTrue(self.step())
         subprocess.run([IDLE, "suspend-stop"], env=self.env, check=True)
-        p.wait(timeout=5)
         self.charger(False)
         time.sleep(0.5)
         self.assertEqual(self.suspends(), 0)
@@ -94,14 +97,13 @@ class IdleTest(unittest.TestCase):
 
     def test_the_step_ends_with_swayidle_and_does_nothing_without_a_battery(self):
         self.charger(True)
-        p = self.step()
-        time.sleep(0.3)
+        self.assertTrue(self.step())
         self.write("logged-out", "")
-        self.assertEqual(p.wait(timeout=5), 0)
+        self.soon(lambda: not self.runs())
         os.remove(os.path.join(self.dir, "logged-out"))
         self.charger(False)
         os.rmdir(os.path.join(self.power, "BAT0"))
-        self.assertEqual(self.step().wait(timeout=5), 0)
+        self.assertFalse(self.step())
         self.assertEqual(self.suspends(), 0)
 
     def test_the_screens_go_off_but_the_agents_one(self):
@@ -125,7 +127,7 @@ class IdleTest(unittest.TestCase):
     def test_the_laptop_suspends_and_stops_on_input_the_pc_never_suspends(self):
         a = self.start("demo-laptop")
         i = a.index("900")
-        self.assertEqual(a[i + 1:i + 4], [f"{IDLE} suspend &", "resume", f"{IDLE} suspend-stop"])
+        self.assertEqual(a[i + 1:i + 4], [f"{IDLE} suspend", "resume", f"{IDLE} suspend-stop"])
         self.assertEqual(a[a.index("330") + 1], f"{IDLE} screens-off")
         a = self.start("bauarch-pc")
         self.assertNotIn("900", a)
