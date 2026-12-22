@@ -234,10 +234,9 @@
                                              except after a lost connection (or a 5xx): then the watch continues
                                              the thread by itself, the main chat and silent threads too, once the
                                              API has answered for a minute. Five tries with growing waits, then
-                                             one [stuck] line. Never over a question, a dialog, typed text or a
-                                             budget pause
-                                             Also stops and
-                                             archives a finished thread: idle 30 min after a done stop whose
+                                             one [stuck] line. Never over a question (unless the thread had
+                                             gone on with other work), a dialog, typed text or a budget pause.
+                                             Also stops and archives a finished thread: idle 30 min after a done stop whose
                                              result card exists (never misc, fixes or a profile thread without archive: auto; one
                                              quiet inbox line). Silent threads are never watched
   thread outages [--json]                    the last internet outages (start, end, did the router answer) and the
@@ -2947,6 +2946,57 @@ def went_on(name):
         return False
 
 
+def worked_on(name):
+    """Whether the thread used a tool after it asked its open round ("carry on with what doesn't depend on it")."""
+    r, fm = open_round(name), read(name)[0] or {}
+    try:
+        asked = datetime.fromisoformat(r["asked"]).timestamp()
+        with open(transcript_of(fm.get("session", "")), "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 4_000_000))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        at = iso_ts(e.get("timestamp", "")) if isinstance(e, dict) else None
+        if at is None:
+            continue
+        if at <= asked:
+            return False
+        content = (e.get("message") or {}).get("content") if e.get("type") == "assistant" else None
+        if isinstance(content, list) and any(isinstance(c, dict) and c.get("type") == "tool_use" for c in content):
+            return True
+    return False
+
+
+def tell_other_work(name, fm, tpath, r, sent, handoff):
+    """A stop after work that came once the round was asked. The thread still waits for the owner, so the stop is
+    labelled `questions` and the hook sends nothing (the round was told); this line says how the other work ended."""
+    n = len(r["questions"])
+    asked = f"{n} question{'s' if n > 1 else ''}"
+    rest = {k: v for k, v in fm.items() if not (k == "needs" and v == asked)}
+    label, detail = stop_label(name, rest, rounds=False)
+    if label not in ("done", "paused") or label == "paused" and handoff:
+        return
+    level = f"{label} {detail}".strip() if label == "paused" else label
+    text = f"{label} {detail}".strip() + f" with its other work; its {asked} (round {r['round']}) are still open"
+    try:
+        led = subprocess.run([os.path.join(HOME, ".local/bin/lead"), "stopped", name, level, text, "--folder",
+                              os.path.expanduser(fm.get("folder", "~"))], stdin=subprocess.DEVNULL,
+                             capture_output=True).returncode == 0
+    except OSError:
+        led = False
+    if not led:
+        wake = ["--wake"] if label == "done" and not sent else []
+        subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", *wake, level, "thread", f"'{name}': {text}"],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+    if label == "done":
+        write_card(name, fm, tpath)
+
+
 def cmd_withdraw(args):
     """`thread withdraw [<name>]`: close the open round without an answer. Besides `thread answer` this is the only
     thing that closes one. From 2026-12-15 on any prompt or message after the question did (the owner's answer
@@ -2966,9 +3016,23 @@ def cmd_withdraw(args):
     n = len(r["questions"])
     if (read(name)[0] or {}).get("needs") == f"{n} question{'s' if n > 1 else ''}":
         clear_needs(name)
+    path = os.path.join(PROGRESS, name + ".json")
+    try:
+        p = json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        p = {}
+    if p.get("state") == "needs you" and p.get("signal") == "questions":       # its last stop counted the round
+        label, detail = stop_label(name, read(name)[0])
+        p.update(state="needs you" if label == "needs" else "idle", at=int(time.time()),
+                 detail=detail if label == "needs" else "",
+                 signal=f"paused {detail}".strip() if label == "paused" else label)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(p, f)
+        os.replace(path + ".tmp", path)
+        rebuild_progress()
     if r.get("notified"):                            # the main chat may have it in front of the owner
         subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "info", "thread",
-                        f"'{name}' withdrew its question round {r['round']}: don't ask it any more"],
+                        f"'{name}': its question round {r['round']} was withdrawn: don't ask it any more"],
                        stdin=subprocess.DEVNULL, capture_output=True)
     print(f"{name}: round {r['round']} withdrawn")
 
@@ -4087,7 +4151,7 @@ def cmd_answer(args):
                   "a second answer is refused.", file=sys.stderr)
             sys.exit(4)
         if r.get("withdrawn"):
-            print(f"thread answer: '{name}' withdrew round {r['round']} at {r['withdrawn']}; if it still needs to know, "
+            print(f"thread answer: round {r['round']} of '{name}' was withdrawn at {r['withdrawn']}; if it still needs to know, "
                   "use `thread send`.", file=sys.stderr)
             sys.exit(4)
         ans = data.get("answers", data) if isinstance(data, dict) else None
@@ -4493,9 +4557,9 @@ def asking_text(name):
             f"`thread questions {name} --json`")
 
 
-def stop_label(name, fm):
+def stop_label(name, fm, rounds=True):
     """(label, detail) of a thread whose turn ended: questions, needs, done, idle or paused."""
-    r = open_round(name)
+    r = open_round(name) if rounds else None
     st = steps(fm)
     if r:
         n = len(r["questions"])
@@ -4519,11 +4583,12 @@ def cmd_signal(args):
         sys.exit(f"No thread '{name}'.")
     tpath = args[args.index("--transcript") + 1] if "--transcript" in args[:-1] else ""
     sent, handoff = last_turn(tpath) if tpath else (False, False)
+    messaged = sent
     sent = "sent" if sent else ""
     if silent(fm):
         sent = "silent"         # the stop hook sends nothing to the main chat, only a desktop notification
     r = open_round(name)
-    if r and r.get("notified"):
+    if r and r.get("notified") and sent != "silent":
         sent = "notified"               # `thread ask` already told the main chat: the stop hook sends no line
     label, detail = stop_label(name, fm)
     rest = {k: v for k, v in fm.items() if k != "needs"}
@@ -4554,6 +4619,11 @@ def cmd_signal(args):
     # Only the stop hook passes --transcript: a look by hand is not a stop.
     if tpath:
         log_event(name, "stop", fm, label=label, detail=detail)
+        if r and r.get("notified") and sent == "notified" and went_on(name):
+            try:
+                tell_other_work(name, fm, tpath, r, messaged, handoff)
+            except Exception as e:
+                print(f"thread signal: '{name}': {e}", file=sys.stderr)
     # The hook makes an inbox line of it: a long needs line goes there shortened, whole in the state file.
     print(f"{label}\t{short_needs(name, detail) if label == 'needs' else detail}\t{sent}" + ("\t" + bell if bell else ""), flush=True)
     # A done stop leaves its result card in the vault. The hook reads the line above; nothing else is printed.
@@ -6600,7 +6670,7 @@ def cut_now(ag, wins):
 def cut_blocked(name, fm, pane, now):
     """Why a cut session must not get a message now, or ""."""
     if name != "main":
-        if open_round(name) and not went_on(name):
+        if open_round(name) and not (went_on(name) or worked_on(name)):
             return "question"
         try:
             told = json.load(open(BUDGET_TOLD, encoding="utf-8"))

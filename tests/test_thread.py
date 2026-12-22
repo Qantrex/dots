@@ -508,8 +508,13 @@ class CutTest(WatchBase):
                 self.assertEqual(bool(self.sent()), lost)
 
     def test_a_cut_thread_with_an_open_round_goes_on_only_if_it_had_new_work(self):
-        for later, sent in (([], []), ([dict(prompt(0, "another thread's report"), origin={"kind": "peer"})], ["%0"])):
-            with self.subTest(later=bool(later)):
+        tool = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}}
+        for later, sent in (([], []), ([dict(prompt(0, "another thread's report"), origin={"kind": "peer"})], ["%0"]),
+                            ([tool], ["%0"])):                     # it carried on in the turn that asked
+            with self.subTest(later=later):
+                for p in (self.keys, os.path.join(self.statedir, "cut.json")):
+                    if os.path.exists(p):
+                        os.remove(p)
                 self.cut(["a"])
                 tp = os.path.join(self.e.projects, "s-a.jsonl")
                 entries = [json.loads(l) for l in open(tp)]
@@ -1545,6 +1550,30 @@ class StuckTest(WatchBase):
             self.assertIn("needs: 2 questions", open(os.path.join(self.e.threads, n + ".md")).read())
         self.assertEqual(self.e.run("signal", "main").split("\t")[0], "questions")
 
+    def test_a_stop_after_other_work_tells_how_it_ended_and_the_round_stays_open(self):
+        for name, step, later, lines in (
+                ("alpha", "6/6", True, ["add --wake done thread 'alpha': done 6/6 with its other work; its 2 questions "
+                                        "(round r1) are still open"]),
+                ("beta", "6/6", False, []),                        # the turn that asked: the round's line is enough
+                ("gamma", "3/6", True, ["add paused 3/6 thread 'gamma': paused 3/6 with its other work; its 2 "
+                                        "questions (round r1) are still open"])):
+            with self.subTest(name):
+                if os.path.exists(self.added):
+                    os.remove(self.added)
+                self.threads([(name, step + " x", "idle")])
+                self.round(name, 100)
+                p = os.path.join(self.e.threads, name + ".questions.json")
+                r = json.load(open(p))
+                with open(p, "w") as f:
+                    json.dump(dict(r, notified="2026-01-05T11:02:00"), f)
+                self.e.transcript("s-" + name, [prompt(0), answer(90)] +
+                                  ([prompt(200, "From the main chat: also do this"), answer(400, "Done.")] if later else []))
+                tp = os.path.join(self.e.projects, f"s-{name}.jsonl")
+                out = self.e.run("signal", name, "--transcript", tp).split("\t")
+                self.assertEqual((out[0], out[2].strip()), ("questions", "notified"))
+                self.assertEqual(self.lines() if os.path.exists(self.added) else [], lines)
+                self.assertEqual(self.open_rounds(name), [name])
+
     def test_withdraw_closes_a_round_and_tells_the_main_chat(self):
         self.threads([("demo", "6/6 finished", "idle")])
         self.round("demo", 100)
@@ -1554,11 +1583,16 @@ class StuckTest(WatchBase):
             json.dump(dict(r, notified="2026-01-05T11:02:00"), f)
         self.e.transcript("s-demo", [prompt(0), answer(90), prompt(200, "Owner's answer: A"), answer(400, "Done.")])
         self.assertEqual(self.e.run("signal", "demo").split("\t")[0], "questions")
+        self.set_progress("demo", "needs you")
+        prog = os.path.join(self.e.dir, "state", "agentic", "progress", "demo.json")
+        with open(prog, "w") as f:
+            json.dump({"name": "demo", "state": "needs you", "detail": "2 questions", "signal": "questions", "at": 1}, f)
         self.e.run("withdraw", "demo")
+        self.assertEqual((self.progress("demo")["state"], self.progress("demo")["signal"]), ("idle", "done"))
         self.assertEqual(self.open_rounds("demo"), [])
         self.assertNotIn("needs:", open(os.path.join(self.e.threads, "demo.md")).read())
         self.assertEqual(self.e.run("signal", "demo").split("\t")[0], "done")
-        self.assertEqual(self.lines(), ["add info thread 'demo' withdrew its question round r1: don't ask it any more"])
+        self.assertEqual(self.lines(), ["add info thread 'demo': its question round r1 was withdrawn: don't ask it any more"])
         again = subprocess.run([sys.executable, THREAD, "withdraw", "demo"], capture_output=True, text=True,
                                env=self.e.env)
         self.assertIn("no open round", again.stderr)
@@ -2401,7 +2435,7 @@ class AskTest(unittest.TestCase):
         late = subprocess.run([sys.executable, THREAD, "answer", "demo"], capture_output=True, text=True, env=self.e.env,
                               input=json.dumps({"round": first["round"], "answers": {"x": "y"}}))
         self.assertEqual(late.returncode, 4)
-        self.assertIn("withdrew", late.stderr)
+        self.assertIn("was withdrawn", late.stderr)
         time.sleep(1.1)                                                 # round ids are per second
         _, second = self.ask("--main")
         self.assertNotEqual(second["round"], first["round"])
