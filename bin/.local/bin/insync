@@ -492,13 +492,38 @@ def compare_files(mine, theirs, asof, my_ignore, their_ignore):
     return sorted(behind), sorted(extra)
 
 
-def compare_vault(mine, theirs, asof):
-    behind, extra = [], []
+def compare_vault(mine, theirs, asof, root):
+    """(what the other machine holds and this one lacks, what only this one has). A note renamed or moved here since
+    then is not lacking: the same content lies under a name the other machine doesn't know, and a rename sets the
+    file's change time (2026-12-22: 180 old result cards moved to an archive folder counted as behind)."""
+    behind, extra, moved, count = [], [], {}, {}
+    for rel in [*mine, *theirs]:
+        n = os.path.basename(rel)
+        count[n] = count.get(n, 0) + 1
+    for rel, (h, mt) in mine.items():
+        if rel not in theirs:
+            moved.setdefault(h, []).append(rel)
+            if mt > asof:                       # changed here as well, then moved: known by its name
+                moved.setdefault(os.path.basename(rel), []).append(rel)
+
+    def moved_here(old, h):
+        n = os.path.basename(old)
+        # A name counts only when no other note has it: there are many README.md.
+        for rel in moved.get(h, []) + (moved.get(n, []) if count[n] == 2 else []):
+            try:
+                if os.stat(os.path.join(root, rel)).st_ctime > asof:
+                    return True
+            except OSError:
+                pass
+        return False
+
     for rel, (h, _mt) in theirs.items():
         cur = mine.get(rel)
         if cur and cur[0] == h:
             continue
         if cur and cur[1] > asof:
+            continue
+        if not cur and moved_here(rel, h):
             continue
         behind.append(rel)
     for rel, (h, mt) in mine.items():
@@ -595,7 +620,8 @@ def evaluate(c, mine=None):
                 res["ok"] = False
                 res["problems"].append(f"{fid}: {len(b)} files from the {lab} missing or older here ({short_list(b)})")
         if theirs.get("vault") and mine.get("vault"):
-            b, e = compare_vault(mine["vault"], theirs["vault"], asof)
+            b, e = compare_vault(mine["vault"], theirs["vault"], asof,
+                                 os.path.join(HOME, c.get("vault", "Notes")))
             p["vault"] = {"behind": b, "extra": e}
             if b:
                 res["ok"] = False
@@ -1997,7 +2023,7 @@ def cmd_vault(args):
             continue
         if not theirs.get("vault"):
             continue                    # that machine has no vault
-        b, _ = compare_vault(mine, theirs["vault"], asof)
+        b, _ = compare_vault(mine, theirs["vault"], asof, root)
         if b:
             behind.append(f"{len(b)} notes differ from the {label(c, h)}'s as of {when(asof)} ({short_list(b)})")
         else:

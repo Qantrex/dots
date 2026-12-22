@@ -159,6 +159,39 @@ class InsyncTest(unittest.TestCase):
         self.assertEqual(code, self.m.VAULT_BEHIND)
         self.assertIn("1 notes differ from the PC's", said)
 
+    def test_a_note_moved_here_is_not_behind(self):
+        notes = os.path.join(self.home, "Notes")
+        for n in ("moved.md", "changed.md", "a/README.md", "stays.md"):
+            touch(os.path.join(notes, n), "note " + n, mtime=1_000_000)
+        man, now = self.m.build_manifest(self.m.load_conf()), int(time.time())
+        man["vault"]["there.md"] = man["vault"].pop("stays.md")     # renamed there: this machine is behind
+        self.write_peer(man, now - 60)
+        for n in ("moved.md", "changed.md", "a/README.md"):
+            os.makedirs(os.path.join(notes, "Archive"), exist_ok=True)
+            os.rename(os.path.join(notes, n), os.path.join(notes, "Archive", os.path.basename(n)))
+        touch(os.path.join(notes, "Archive", "changed.md"), "new text", mtime=now - 10)
+        with mock.patch.object(self.m.os, "stat", side_effect=self.stat_with_old_change_time(
+                os.path.join(notes, "stays.md"))):
+            code, said = self.vault()
+        self.assertEqual(code, self.m.VAULT_BEHIND)
+        self.assertIn("1 notes differ from the PC's", said)
+        self.assertIn("there.md", said)
+        # A changed note with a name others have too is no proof of a move.
+        touch(os.path.join(notes, "Archive", "README.md"), "another", mtime=now - 10)
+        touch(os.path.join(notes, "b", "README.md"), "a third", mtime=now - 10)
+        self.assertIn("a/README.md", self.vault()[1])
+
+    @staticmethod
+    def stat_with_old_change_time(path):
+        real = os.stat
+        def stat(p, *a, **k):
+            st = real(p, *a, **k)
+            if p != path:
+                return st
+            return type("S", (), {"st_ctime": 1_000_000, "st_size": st.st_size, "st_mtime": st.st_mtime,
+                                  "st_mtime_ns": st.st_mtime_ns})
+        return stat
+
     def test_conflict_copies_are_a_note_not_a_problem(self):
         touch(self.school("a.md"), mtime=1_000_000)
         touch(self.school("a.sync-conflict-20261217-192524-ABCDEFG.md"), mtime=1_000_000)
