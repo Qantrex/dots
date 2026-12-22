@@ -78,6 +78,12 @@ class SshUnlockTest(unittest.TestCase):
         self.assertEqual((r.returncode, calls), (1, ["lookup"]), r.stderr)
         self.assertTrue(os.path.exists(self.saved))
 
+    def test_a_right_passphrase_stays_when_the_key_file_is_too_open(self):
+        os.chmod(self.key, 0o644)
+        r, calls = self.unlock("demo-right")
+        self.assertEqual((r.returncode, calls), (1, ["lookup"]), r.stderr)
+        self.assertTrue(os.path.exists(self.saved))
+
     def test_a_wrong_passphrase_is_removed_and_asked_again(self):
         r, calls = self.unlock("demo-wrong")
         self.assertEqual((r.returncode, calls), (1, ["lookup", "clear", "zenity"]), r.stderr)
