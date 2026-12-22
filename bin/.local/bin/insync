@@ -509,7 +509,9 @@ def compare_vault(mine, theirs, asof, root):
     def moved_here(old, h):
         n = os.path.basename(old)
         # A name counts only when no other note has it: there are many README.md.
-        for rel in moved.get(h, []) + (moved.get(n, []) if count[n] == 2 else []):
+        # And only for a move into a folder below the old one.
+        by_name = [r for r in moved.get(n, []) if count[n] == 2 and r.startswith(os.path.join(os.path.dirname(old), ""))]
+        for rel in moved.get(h, []) + by_name:
             try:
                 if os.stat(os.path.join(root, rel)).st_ctime > asof:
                     return True
