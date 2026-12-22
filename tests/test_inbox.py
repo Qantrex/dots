@@ -228,6 +228,43 @@ class InboxTest(unittest.TestCase):
         self.assertIn("'other'", self.log()[-1])
         self.assertIn("+1 more waiting", self.read(self.typed))
 
+    def busy(self, yes):
+        with open(os.path.join(self.dir, "agents.json"), "w") as f:
+            json.dump([{"name": "main-chat", "status": "busy" if yes else "idle", "sessionId": "m1",
+                        "cwd": MAIN_CWD}], f)
+
+    def test_flush_leaves_every_event_it_typed_only_in_part_for_the_prompt_hook(self):
+        # 2026-12-17/18: six events were marked shown by the flush and never reached the main chat
+        self.busy(True)
+        plan = "PLAN-START " + "x" * 900 + " PLAN-END"
+        self.run_inbox("add", "--wake", "--long", "info", "pc", plan)
+        self.needs("alpha", "4 questions")
+        self.needs("beta", "y" * 250 + " BETA-END")
+        self.busy(False)
+        self.run_inbox("flush")
+        self.assertTrue(self.log()[-1].endswith("flush: woken"), self.log())
+        self.run_inbox("flush")                                              # nothing left to wake for
+        self.assertEqual(self.read(self.typed).count("[inbox, from code]"), 1)
+        new = self.run_inbox("new", "--context").stdout
+        for text in (plan, "4 questions", "BETA-END"):
+            self.assertIn(text, new)
+        self.assertEqual(self.run_inbox("new", "--context").stdout, "")
+
+    def test_flush_of_one_long_event_leaves_the_whole_text_for_the_prompt_hook(self):
+        self.busy(True)
+        self.run_inbox("add", "--wake", "--long", "info", "pc", "PLAN-START " + "x" * 900 + " PLAN-END")
+        self.busy(False)
+        self.run_inbox("flush")
+        self.assertNotIn("PLAN-END", self.read(self.typed))
+        self.assertIn("PLAN-END", self.run_inbox("new", "--context").stdout)
+
+    def test_new_says_how_many_older_events_it_leaves_out(self):
+        for i in range(33):
+            self.run_inbox("add", "info", "pc", f"event {i}")
+        out = self.run_inbox("new").stdout
+        self.assertIn("3 older new events are left out here: `inbox list 33`", out)
+        self.assertEqual(out.count("event "), 30)
+
     def test_a_held_back_wake_arrives_when_flushed_after_the_window(self):
         self.wakes([(590, "demo", False), (300, "demo", False), (200, "demo", False)])
         self.assertIn("skipped: wake limit", self.needs("demo", "held back"))
