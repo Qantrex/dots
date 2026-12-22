@@ -33,7 +33,12 @@ refresh_bar() { command -v qs >/dev/null && qs ipc call bar refresh attention >/
 tone() { local t; t=$(cat "$dir/tone" 2>/dev/null); [[ -r $sounds/$t.oga ]] && echo "$t" || echo "$DEFAULT_TONE"; }
 volume() { local v; v=$(cat "$dir/volume" 2>/dev/null); [[ $v =~ ^[0-9]+$ ]] && (( v <= 150 )) && echo "$v" || echo 130; }
 
-night_on() { [[ -e ${XDG_STATE_HOME:-$HOME/.local/state}/night/state.json ]]; }
+# A night of an earlier boot (the machine went down in it) is over.
+night_on() {
+    local st=${XDG_STATE_HOME:-$HOME/.local/state}/night/state.json
+    [[ -e $st ]] || return 1
+    ! grep -q '"boot_id"' "$st" || grep -qF "$(cat /proc/sys/kernel/random/boot_id)" "$st"
+}
 
 # The default output of this machine (no device named), so the laptop and the PC both just work. Without the
 # sound files (dotfiles not linked yet): libcanberra's event sound, else nothing.

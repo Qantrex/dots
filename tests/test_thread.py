@@ -2206,6 +2206,9 @@ class AskInWindowTest(WatchBase):
         with open(os.path.join(night, "state.json"), "w") as f:
             json.dump({"until_text": "07:00"}, f)
         self.assertEqual(self.away(**env), (0, "night mode is on"))
+        with open(os.path.join(night, "state.json"), "w") as f:               # the machine went down in that night
+            json.dump({"until_text": "07:00", "boot_id": "an-earlier-boot"}, f)
+        self.assertEqual(self.away(**env), (1, ""))
 
     def test_the_brief_says_ask_here_and_watch_drops_a_marker_without_a_thread(self):
         self.threads([("demo", "1/3 working", "busy")])

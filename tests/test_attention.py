@@ -107,6 +107,13 @@ class AttentionTest(unittest.TestCase):
         self.run_("ring", "b")
         self.assertEqual(self.plays(), 1)
         self.assertIn("night mode", json.loads(self.run_("status"))["tooltip"])
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            boot = f.read().strip()
+        for boot_id, plays in ((boot, 1), ("an-earlier-boot", 2)):       # the machine went down: that night is over
+            with open(os.path.join(self.state, "night", "state.json"), "w") as f:
+                json.dump({"boot_id": boot_id}, f)
+            self.run_("ring", "c" + boot_id[:2])
+            self.assertEqual(self.plays(), plays)
 
 
 class RunLoggedPromptTest(unittest.TestCase):

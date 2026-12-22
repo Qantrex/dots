@@ -16,6 +16,8 @@ import unittest
 from datetime import datetime
 
 NIGHT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", ".local", "bin", "night")
+# The stand-in processes `night` looks for in /proc, named per test process: tests/run has several at a time.
+LOCK, GAME, BUILD = (f"{n}-{os.getpid()}" for n in ("lock", "game", "build"))
 T0 = datetime(2026, 1, 5, 22, 30).timestamp()          # a Monday, 22:30 local time
 
 
@@ -55,10 +57,10 @@ class Night(unittest.TestCase):
         self.env.update(HOME=self.dir, PATH=self.bin + os.pathsep + os.environ["PATH"],
                         NIGHT_STATE_DIR=os.path.join(self.dir, "state"), NIGHT_POWER_GLOB=self.power,
                         NIGHT_LOCK_GLOB=os.path.join(self.dir, "projects", "*", "heavy.lock"),
-                        NIGHT_BUILD_TOOLS="demo-build-tool", NIGHT_LOCK_WAIT="0.2", NIGHT_NOW=str(T0),
-                        NIGHT_LOCK_PROCS="demo-lockscreen", NIGHT_WATCH_WAIT="2",
+                        NIGHT_BUILD_TOOLS=BUILD, NIGHT_LOCK_WAIT="0.2", NIGHT_NOW=str(T0),
+                        NIGHT_LOCK_PROCS=LOCK, NIGHT_WATCH_WAIT="2",
                         NIGHT_QS_LOCK=r"^demo-qs-lock$",                # never the real lock screen
-                        NIGHT_BATTERY_GLOB=os.path.join(self.dir, "BAT*"), NIGHT_GAME_PROCS="demo-game")
+                        NIGHT_BATTERY_GLOB=os.path.join(self.dir, "BAT*"), NIGHT_GAME_PROCS=GAME)
         self.plugged(True)
         self.sessions(busy=["demo-core"])
 
@@ -136,7 +138,7 @@ class Night(unittest.TestCase):
     def test_dry_run_runs_only_the_reads(self):
         r = self.night("--dry-run")
         self.assertIn("would run: asusctl profile set Quiet", r.stdout)
-        self.assertEqual(self.called(), ["asusctl profile get"])
+        self.assertEqual(self.called(), ["asusctl profile get", "hyprctl monitors -j"])
         self.assertIsNone(self.state())
         self.assertFalse(os.path.exists(os.path.join(self.dir, "state", "log")))
 
@@ -192,7 +194,7 @@ class Night(unittest.TestCase):
     def test_a_build_tool_process_counts_as_a_build(self):
         self.night()
         self.sessions(busy=())
-        tool = os.path.join(self.dir, "demo-build-tool")
+        tool = os.path.join(self.dir, BUILD)
         shutil.copy("/bin/sleep", tool)
         p = subprocess.Popen([tool, "30"])
         try:
@@ -292,7 +294,7 @@ class Night(unittest.TestCase):
         open(self.calls, "w").close()
         self.night("watch")                                        # no lock within the wait: night stays on
         self.assertIsNotNone(self.state())
-        lock = os.path.join(self.dir, "demo-lockscreen")
+        lock = os.path.join(self.dir, LOCK)
         shutil.copy("/bin/sleep", lock)
         p = subprocess.Popen([lock, "30"])
         try:
@@ -383,7 +385,7 @@ class Night(unittest.TestCase):
         self.assertIsNone(self.state())                            # thread and attention read state.json
         self.assertEqual(self.armed()["action"], "poweroff")
         self.sessions(busy=())
-        lock = self.spawn("demo-lockscreen")
+        lock = self.spawn(LOCK)
         self.env["NIGHT_AWAY"] = "0"
         for at in (300, 900, 1500):                                # 22:35 to 22:55: before the start
             self.night("check", at=at)
@@ -410,13 +412,13 @@ class Night(unittest.TestCase):
         self.assertNotIn("systemctl suspend", self.called())
         r = self.night("check", "--dry-run", at=1800 + 3600)
         self.assertIn("would wait: the screen is not locked", r.stdout)
-        self.spawn("demo-lockscreen")                              # locked, but only just
+        self.spawn(LOCK)                              # locked, but only just
         self.env["NIGHT_AWAY"] = "3600"
         self.night("check", at=1800 + 3900)
         self.assertNotIn("systemctl suspend", self.called())
         self.assertIn("the screen locked for 0 of 60 min", self.night("check", "--dry-run", at=1800 + 3900).stdout)
         self.env["NIGHT_AWAY"] = "0"
-        game = self.spawn("demo-game")                             # a Steam game: a controller isn't input
+        game = self.spawn(GAME)                             # a Steam game: a controller isn't input
         self.night("check", at=1800 + 4200)
         self.assertNotIn("systemctl suspend", self.called())
         self.assertIn("a Steam game runs", self.night("check", "--dry-run", at=1800 + 4200).stdout)
@@ -429,7 +431,7 @@ class Night(unittest.TestCase):
 
     def test_armed_waits_for_working_sessions_and_says_so_and_at_the_end_just_ends(self):
         self.night("on", "--from", "23:00", "--until", "05:00", "--poweroff")
-        self.spawn("demo-lockscreen")
+        self.spawn(LOCK)
         self.env["NIGHT_AWAY"] = "0"
         r = self.night("check", "--dry-run", at=1800)
         self.assertIn("would wait: working: demo-core", r.stdout)
@@ -500,7 +502,7 @@ class Night(unittest.TestCase):
             json.dump({"meter": {"5h": 100.0, "5h_at": T0 + 3 * 3600}}, f)
         self.night("on", "--from", "23:00")
         self.sessions(busy=())
-        self.spawn("demo-lockscreen")
+        self.spawn(LOCK)
         self.env["NIGHT_AWAY"] = "0"
         self.night("check", at=1800)
         self.night("check", at=1800 + 20 * 60)
@@ -512,6 +514,40 @@ class Night(unittest.TestCase):
         self.assertIn("Night mode is off", self.night("status", at=8 * 3600).stdout)
         self.assertIn("armed", self.night("on", "--from", "23:00", at=8 * 3600).stdout)
         self.assertIn("2026-01-07 06:00:00", [c for c in self.called() if "--unit night-end" in c][-1])
+
+    def reboot(self):
+        self.env["NIGHT_BOOT_ID"] = os.path.join(self.dir, "boot-id")
+        with open(self.env["NIGHT_BOOT_ID"], "w") as f:
+            f.write("another-boot\n")
+
+    def test_a_night_the_machine_went_down_in_is_over_after_the_boot(self):
+        # 2026-12-22: its timers die with the machine, so it stayed "on" for ever and a new one never began
+        self.night("on")
+        self.assertIn("on since", self.night("status", at=3600).stdout)       # same boot: goes on
+        self.reboot()
+        self.assertIn("ends with the next", self.night("status", "--dry-run", at=2 * 3600).stdout)
+        self.assertIsNotNone(self.state())                                    # a dry run changes nothing
+        self.assertIn("Night mode is off", self.night("status", at=2 * 3600).stdout)
+        self.assertIsNone(self.state())
+        self.assertEqual(self.last()["how"], "the machine went down")
+        self.assertIn("asusctl profile set Balanced", self.called())
+        self.assertFalse([c for c in self.called() if c in ("systemctl suspend", "systemctl poweroff")])
+        self.assertIn("Night mode on:", self.night("on", at=2 * 3600).stdout)
+
+    def test_a_reboot_ends_an_armed_night_too_and_a_build_past_the_end_does_not(self):
+        self.night("on", "--from", "23:00")
+        self.reboot()
+        self.assertIn("Night mode is off", self.night("status", at=60).stdout)
+        self.night("on", at=60)
+        self.assertIn("on since", self.night("status", at=12 * 3600).stdout)  # past 06:00, but nobody ended it
+
+    def test_the_agents_screen_stays_on(self):
+        with open(os.path.join(self.bin, "hyprctl"), "w") as f:
+            f.write(f'#!/bin/sh\necho "hyprctl $*" >> {self.calls}\n'
+                    """[ "$1" = monitors ] && echo '[{"name": "DP-1"}, {"name": "AGENT"}]'\nexit 0\n""")
+        self.night("on")
+        self.assertEqual([c for c in self.called() if "dpms" in c],
+                         ['hyprctl dispatch hl.dsp.dpms({ action = "off", monitor = "DP-1" })'])
 
 
 if __name__ == "__main__":

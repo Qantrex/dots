@@ -3970,6 +3970,11 @@ def night_note():
         st = json.load(open(os.path.join(d, "state.json"), encoding="utf-8"))
     except (OSError, ValueError):
         return ""
+    try:                                              # a night of an earlier boot (the machine went down) is over
+        if st.get("boot_id") and st["boot_id"] != open("/proc/sys/kernel/random/boot_id").read().strip():
+            return ""
+    except OSError:
+        pass
     return f"Night mode is on: the owner is asleep until about {st.get('until_text', 'the morning')}."
 
 

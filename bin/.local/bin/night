@@ -60,6 +60,7 @@ BUILD_TOOLS = set(filter(None, os.environ["NIGHT_BUILD_TOOLS"].split(","))) if "
     else {"cargo", "rustc", "cc1", "cc1plus", "ld", "ld.lld", "mold", "make", "ninja", "cmake", "gradle", "javac",
           "pacman", "makepkg"}
 AWAY = float(os.environ.get("NIGHT_AWAY", 20 * 60))   # armed: the screen locked this long means the owner is gone
+BOOT_ID = os.environ.get("NIGHT_BOOT_ID", "/proc/sys/kernel/random/boot_id")
 GAME_PROCS = set(filter(None, os.environ.get("NIGHT_GAME_PROCS", "reaper").split(",")))  # Steam's game wrapper
 LOCK_WAIT = float(os.environ.get("NIGHT_LOCK_WAIT", "5"))
 UNITS = ("night-end.timer", "night-check.timer", "night-watch.service")   # never night-lock: that is the lock
@@ -96,6 +97,20 @@ def run(cmd, check=False, readonly=False):
     if check and r.returncode:
         sys.exit(f"night: {' '.join(cmd)} failed: {(r.stderr or r.stdout).strip()}")
     return r.returncode, r.stdout
+
+
+def boot_id():
+    try:
+        return open(BOOT_ID, encoding="utf-8").read().strip()
+    except OSError:
+        return ""
+
+
+def booted_at():
+    try:
+        return next(float(l.split()[1]) for l in open("/proc/stat") if l.startswith("btime "))
+    except (OSError, StopIteration, ValueError):
+        return 0.0
 
 
 def read_state(path=STATE):
@@ -222,9 +237,8 @@ def locked():
 
 def lock_age():
     """Seconds the screen has been locked (by the age of the oldest lock process), None when it isn't."""
-    try:
-        btime = next(float(l.split()[1]) for l in open("/proc/stat") if l.startswith("btime "))
-    except (OSError, StopIteration, ValueError):
+    btime = booted_at()
+    if not btime:
         return None
     ages = []
     for pid in lock_pids():
@@ -301,6 +315,18 @@ def busy_sessions():
             if a.get("status") == "busy" or a.get("state") in ("busy", "working", "running")]
 
 
+def screens_off():
+    """Every real screen off. Not AGENT: Claude's Chrome draws there, and its screenshots stall without it."""
+    try:
+        names = [m["name"] for m in json.loads(run(["hyprctl", "monitors", "-j"], readonly=True)[1])]
+    except (ValueError, TypeError, KeyError):
+        names = []
+    for n in [n for n in names if n != "AGENT"]:
+        run(["hyprctl", "dispatch", f'hl.dsp.dpms({{ action = "off", monitor = "{n}" }})'])
+    if not names:
+        run(["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "off" })'])
+
+
 def schedule(until, watch=True):
     stop_units()
     when = datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M:00")
@@ -320,6 +346,23 @@ def current():
         if st and not (path == ARMED and now() > float(st.get("until") or 0) + 600):
             return st, path
     return None, None
+
+
+def end_left_over():
+    """End a night of an earlier boot: its timers died with the machine (a power cut, a crash, a reboot), so nothing
+    would ever end it, and `attention` and `thread` would take the owner for asleep. Its end time says nothing
+    here: a build may hold a night past it."""
+    boot = boot_id()
+    for path in (STATE, ARMED):
+        st = read_state(path)
+        if not st or not boot or st.get("boot_id") == boot:
+            continue
+        if "boot_id" not in st and float(st.get("since") or 0) >= booted_at():
+            continue                                  # written by an older `night`, in this boot
+        if DRY:
+            print(f"a night left over from an earlier boot (since {st['since_text']}): it ends with the next `night`")
+            continue
+        end_night(st, "the machine went down", action=None)
 
 
 def opt(args, name):
@@ -354,7 +397,8 @@ def cmd_on(args):
         start = at_clock(from_arg, t)
         until = at_clock(until_arg or "06:00", start)
         st = {"armed": True, "since": t, "since_text": stamp(t), "from": start, "from_text": stamp(start),
-              "until": until, "until_text": stamp(until), "profile": None, "action": action, "idle_since": None}
+              "until": until, "until_text": stamp(until), "profile": None, "action": action, "idle_since": None,
+              "boot_id": boot_id()}
         write_state(st, ARMED)
         schedule(until, watch=False)
         log(f"armed: from {st['from_text']} until {st['until_text']}, then {ACTION_TEXT[action]}")
@@ -369,7 +413,7 @@ def cmd_on(args):
         prev = prev or "Balanced"
         run(["asusctl", "profile", "set", QUIET], check=True)
     st = {"since": t, "since_text": stamp(t), "until": until, "until_text": stamp(until), "profile": prev or None,
-          "action": action, "idle_since": None}
+          "action": action, "idle_since": None, "boot_id": boot_id()}
     write_state(st)
     schedule(until)
     # The lock idle.sh uses, in the user manager (it has Hyprland's environment). Not `loginctl lock-sessions`:
@@ -384,7 +428,7 @@ def cmd_on(args):
         lock_ok = locked()
         if not lock_ok:
             log(f"no lock seen {LOCK_WAIT:g} s after starting agentic-lock (journalctl --user -u night-lock)")
-    run(["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "off" })'])
+    screens_off()
     log(f"on: profile {prev} -> {QUIET}, until {st['until_text']}" if prev else f"on: until {st['until_text']}")
     if not lock_ok:
         print("night: WARNING: no lock screen came up within a few seconds; the screen is off but maybe not "
@@ -615,6 +659,7 @@ def main():
           "end": lambda r: cmd_check(r, at_end=True)}.get(cmd)
     if not fn:
         sys.exit("usage: night [on] [--from HH:MM] [--until HH:MM] [--poweroff] [--dry-run] | off | status [--json]")
+    end_left_over()
     return fn(rest)
 
 
