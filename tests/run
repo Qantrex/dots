@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Run the tests, several at a time, each process with at most 2 tests of one class (all of them work in throwaway
+homes, so they don't meet).
+
+  tests/run [-j N] [name ...]     all of them, or only the files whose name contains one of the words (`tests/run
+                                  thread inbox`). N at a time, by default one for every core (they mostly wait).
+
+test_dubious opens a window on the real desktop, so it runs only when it is named.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WINDOWS = ("test_dubious.py",)
+
+
+LIST = """import sys, unittest
+sys.path.insert(0, sys.argv[1])
+def walk(s):
+    for t in s:
+        yield from walk(t) if isinstance(t, unittest.TestSuite) else [t]
+for t in walk(unittest.defaultTestLoader.loadTestsFromName(sys.argv[2])):
+    print(t.id().split(".", 1)[1])
+"""
+
+
+def pieces(f):
+    """The tests of a file as lists of at most 2 "Class.test" names of one class, as unittest finds them."""
+    r = subprocess.run([sys.executable, "-W", "ignore", "-c", LIST, HERE, f[:-3]], capture_output=True, text=True,
+                       env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    if r.returncode:
+        sys.exit(f"tests/run: {f} can't be loaded\n{r.stderr}")
+    by_class = {}
+    for name in r.stdout.split():
+        by_class.setdefault(name.split(".")[0], []).append(name)
+    return [names[i:i + 2] for names in by_class.values() for i in range(0, len(names), 2)]
+
+
+def run(job):
+    f, names = job
+    t = time.time()
+    r = subprocess.run([sys.executable, os.path.join(HERE, f), *names], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    out = r.stdout + r.stderr
+    m = re.search(r"^Ran (\d+) test", out, re.M)
+    n = int(m.group(1)) if m else 0
+    return f, names, n, r.returncode == 0 and n == len(names), time.time() - t, out
+
+
+def main():
+    args = sys.argv[1:]
+    jobs = os.cpu_count() or 2
+    if args[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    if args[:1] == ["-j"]:
+        jobs, args = int(args[1]), args[2:]
+    files = sorted(f for f in os.listdir(HERE) if re.fullmatch(r"test_\w+\.py", f))
+    files = [f for f in files if (any(a in f for a in args) if args else f not in WINDOWS)]
+    todo = [(f, p) for f in files for p in pieces(f)]
+    if not todo:
+        sys.exit("tests/run: no test file with that name")
+    t, total, failed = time.time(), 0, []
+    with ThreadPoolExecutor(jobs) as pool:
+        for f, names, n, ok, took, out in pool.map(run, todo):
+            total += n
+            what = f"{f[5:-3]} {names[0]}" + (f" +{len(names) - 1}" if len(names) > 1 else "")
+            print(f"{'ok    ' if ok else 'FAILED'} {what}, {took:.1f} s", flush=True)
+            if not ok:
+                failed.append(what)
+                print(out)
+    print(f"\n{total} tests in {time.time() - t:.0f} s, " + (f"failed: {', '.join(failed)}" if failed else "all passed"))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
