@@ -3506,13 +3506,13 @@ class ResultCardTest(unittest.TestCase):
             f.write("""#!/bin/sh\n[ "$1" = project ] && echo '{"project": "game", "lead": "game-lead"}'\n""")
         os.chmod(os.path.join(local, "lead"), 0o755)
         self.e.env["PATH"] = local + os.pathsep + self.e.env["PATH"]
-        for name, step in (("demo", True), ("game-lead", False)):
+        for name, step in (("game-ui", True), ("game-lead", False), ("own-job", False)):
             self.e.state(name, "s-" + name, progress="3/3 done")
             tp = self.e.transcript("s-" + name, [prompt(0), answer(60, "Step landed.")])
             self.e.run("signal", name, "--transcript", tp)
             self.assertEqual("kind: step" in self.card(name), step)
             self.assertIn("read: true" if step else "read: false", self.card(name))
-        self.assertEqual(self.results("count"), "1\n")
+        self.assertEqual(self.results("count"), "2\n")
 
     def test_a_short_follow_up_keeps_the_files_and_links_of_the_first_answer(self):
         first = f"Report ready.\n`{self.pdf}`"

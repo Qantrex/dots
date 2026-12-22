@@ -4735,14 +4735,16 @@ def card_asked(turns, sender):
 
 
 def inner_step(name, fm):
-    """True for a building thread of a project with a lead: its done is a step, the lead says when it is finished."""
+    """True for a building thread of a project with a lead: its done is a step, the lead says when it is finished.
+    Building threads are named <project>-<module>; another thread in that repo is a job of its own (2026-12-22)."""
     try:
         out = subprocess.run(["lead", "project", os.path.expanduser(fm.get("folder") or "/"), "--json"],
                              capture_output=True, text=True, timeout=10).stdout
-        lead = json.loads(out or "{}").get("lead")
+        project = json.loads(out or "{}")
+        lead = project.get("lead")
     except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         return False
-    return lead not in (None, "", "none", name)
+    return lead not in (None, "", "none", name) and name.startswith(f"{project.get('project')}-")
 
 
 def card_sender(name):
