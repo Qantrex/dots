@@ -15,9 +15,10 @@ values; addresses and encodings are from its code (version 3.2.38, 2026-12-23).
 import glob, json, os, select, sys, time
 
 # What this setup wants on the mouse. 800 DPI and 1000 Hz are what most Valorant pros use (prosettings.net, Dec 2026);
-# 600 and 1000 are one press of the DPI button away. The factory had 1600 DPI, 1.2 mm, motion sync on, 60 s sleep.
+# 600 and 1000 are one press of the DPI button away. The factory had 1600 DPI, 1.2 mm lift-off and motion sync on.
+# The sleep settings stay at the factory's: with 300 s the mouse still went offline 11 s after the last movement.
 WANT = {"rate": 1000, "stages": 3, "stage": 1, "dpi0": 600, "dpi1": 800, "dpi2": 1000, "lod": 0.7,
-        "motion_sync": "off", "angle_snap": "off", "ripple": "off", "sleep": 300, "sensor_sleep": 300}
+        "motion_sync": "off", "angle_snap": "off", "ripple": "off"}
 
 RATES = {1: 1000, 2: 500, 4: 250, 8: 125, 16: 2000, 32: 4000, 64: 8000}
 ON = {0: "off", 1: "on"}
@@ -32,6 +33,7 @@ BYTES = {
     "sleep":       (0xAD, {i: i * 10 for i in range(1, 256)}, "s"),
     "angle_snap":  (0xAF, ON, ""),
     "ripple":      (0xB1, ON, ""),
+    "sleep_timer": (0xB5, ON, "(ATK Hub turns it on when it sets a sleep time)"),
     "sensor_sleep": (0xB7, {i: i * 10 for i in range(1, 256)}, "s"),
     "sensor_mode": (0xB9, None, "0 basic, higher: faster sensor, more battery"),
 }
