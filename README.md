@@ -43,7 +43,7 @@ Managed with [GNU Stow](https://www.gnu.org/software/stow/) for clean symlinks a
 | `mpv` / `imv` / `zathura` | Video, image and PDF viewers, black with Iosevka text |
 | `fastfetch` | White logo, grey keys |
 | `scripts` | Helper scripts (`set-default-apps.sh` sets what opens folders, images, PDFs, audio, text; `setup-input-devices.sh` installs the udev rules for the Keychron Q1 and the ATK mouse) |
-| `bin` | Commands on `$PATH` in `~/.local/bin`: `theme` switches the desktop theme (see [Themes](#themes)), `decide a b` throws a pixel-rendered 3D coin to pick one, `lsend <ip> <file>` sends files to a LocalSend device by IP when discovery finds nothing (iPhones on protocol 2.2), `peer send <host> <text>` and `peer status <host>` let the main chat on one machine reach the one on another over ssh (a message that can't get through is kept and collected by the other machine: `peer collect`, hosts in `~/.config/peer/collect`; a thread's question round goes to the machine the owner is at: `thread away`); `q1` sets up the Keychron Q1 (lighting, Fn-layer keys; `q1-light.service` darkens it while the screens are off, see [Hyprland config](#hyprland-config)) |
+| `bin` | Commands on `$PATH` in `~/.local/bin`: `theme` switches the desktop theme (see [Themes](#themes)), `decide a b` throws a pixel-rendered 3D coin to pick one, `lsend <ip> <file>` sends files to a LocalSend device by IP when discovery finds nothing (iPhones on protocol 2.2), `peer send <host> <text>` and `peer status <host>` let the main chat on one machine reach the one on another over ssh (a message that can't get through is kept and collected by the other machine: `peer collect`, hosts in `~/.config/peer/collect`; a thread's question round goes to the machine the owner is at: `thread away`); `q1` sets up the Keychron Q1 (lighting, Fn-layer keys; `q1-light.service` darkens it while the screens are off, see [Hyprland config](#hyprland-config)); `atk` sets up the ATK F1 V3 Ultimate+ mouse (DPI, polling rate, lift-off distance; stored in the mouse) |
 | `cmus` | `monochrome.theme` (terminal colour names, so it follows the theme) and an `rc` that loads it (cmus's autosave stays out of the repo) |
 | `fontconfig` | `sans-serif` = Adwaita Sans, `monospace` = IosevkaTerm Nerd Font Mono |
 | `glow` | Markdown viewer in the plain `notty` style |
@@ -220,6 +220,9 @@ The keymap is stored in the keyboard. `q1 keys` compares it with the list in `bi
 screen is off and comes back with them (`q1 light follow`, `q1-light.service`). `q1` talks to the keyboard
 over VIA raw HID, which needs the udev rule from `sudo ~/.config/scripts/setup-input-devices.sh` (the
 installer offers it; it also allows ATK Hub in Chrome for the ATK mouse).
+
+`atk` does the same for the ATK mouse: it compares the settings stored in the mouse with the list in
+`bin/.local/bin/atk`, and `atk apply` writes them back. The mouse has to be awake, so move it first.
 
 ---
 
