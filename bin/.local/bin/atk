@@ -7,16 +7,15 @@ atk set KEY=VALUE ...  try single settings (keys as printed by `atk`; not record
 atk dump FILE          save the settings memory as JSON
 atk load FILE          write a saved memory back (only the parts that differ)
 atk rate [SECONDS]     real polling rate: keep moving the mouse in circles (default 5)
-atk compare [SECONDS]  push this mouse and the old TMKB one (30fa:1440) side by side: their speeds (default 10)
 
 The settings live in the mouse, so they also hold on Windows. ATK Hub (hub.atk.pro, Chrome) shows the same
 values; addresses and encodings are from its code (version 3.2.38, 2026-12-23).
 """
 import glob, json, os, select, sys, time
 
-# What this setup wants on the mouse. 800 DPI and 1000 Hz are what most Valorant pros use (prosettings.net, Dec 2026);
+# What this setup wants on the mouse. 800 DPI and 1000 Hz are the most common among Valorant pros (prosettings.net, Dec 2026);
 # 600 and 1000 are one press of the DPI button away. The factory had 1600 DPI, 1.2 mm lift-off and motion sync on.
-# The sleep settings stay at the factory's: with 300 s the mouse still went offline 11 s after the last movement.
+# The sleep settings are the factory's: with 300 s the receiver still lost the mouse 11 s after the last movement.
 WANT = {"rate": 1000, "stages": 3, "stage": 1, "dpi0": 600, "dpi1": 800, "dpi2": 1000, "lod": 0.7,
         "motion_sync": "off", "angle_snap": "off", "ripple": "off"}
 
@@ -35,7 +34,7 @@ BYTES = {
     "ripple":      (0xB1, ON, ""),
     "sleep_timer": (0xB5, ON, "(ATK Hub turns it on when it sets a sleep time)"),
     "sensor_sleep": (0xB7, {i: i * 10 for i in range(1, 256)}, "s"),
-    "sensor_mode": (0xB9, None, "0 basic, higher: faster sensor, more battery"),
+    "sensor_mode": (0xB9, None, "(0 is basic; higher is faster and uses more battery)"),
 }
 DPI_AT, DPI_STAGES = 0x1B00, 8  # 6 bytes each: x, y (little endian), flags, check byte
 MEMORY = [(0x00, 0x100), (0x1B00, 0x60)]
@@ -69,7 +68,7 @@ def unpack_dpi(d):
 
 
 def hidraws():
-    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*"), key=lambda h: (len(h), h)):
         try:
             yield ("/dev/" + os.path.basename(h), open(h + "/device/uevent").read(),
                    open(h + "/device/report_descriptor", "rb").read())
@@ -79,13 +78,16 @@ def hidraws():
 
 class Mouse:
     def __init__(self):
-        path = next((p for p, u, d in hidraws() if ":0000373B:" in u and b"\x06\x02\xff" in d), None)
-        if not path:
+        paths = [p for p, u, d in hidraws() if ":0000373B:" in u and b"\x06\x02\xff" in d]
+        if not paths:
             sys.exit("no ATK dongle or cable found")
-        self.fd = os.open(path, os.O_RDWR)
-        r = self.ask(3)
-        if not r or not r[5]:
-            sys.exit("the mouse is asleep or off: move it, or switch it on")
+        for path in paths:  # dongle and cable can both be there
+            self.fd = os.open(path, os.O_RDWR)
+            r = self.ask(3)
+            if r and r[5]:
+                return
+            os.close(self.fd)
+        sys.exit("the mouse is asleep or off: move it, or switch it on")
 
     def ask(self, cmd, addr=0, data=b"", n=None):
         for _ in range(3):
@@ -158,12 +160,28 @@ def show(m):
 
 def write_settings(m, new):
     now = settings(m)
+    after = {**now, **new}
+    if not 1 <= int(after["stages"]) <= DPI_STAGES or not 0 <= int(after["stage"]) < int(after["stages"]):
+        sys.exit(f"stage {after['stage']} of {after['stages']} doesn't exist (they count from 0)")
     todo = [(k, *encode(k, v)) for k, v in new.items() if str(now.get(k)) != str(v)]
     for k, addr, data in todo:
         m.write(addr, data)
         print(f"{k}: {now.get(k)} -> {new[k]}")
     if not todo:
         print("nothing to change")
+
+
+def dump(m):
+    return {hex(start): m.read(start, n).hex() for start, n in MEMORY}
+
+
+def load(m, saved):
+    for start, data in ((int(k, 16), bytes.fromhex(v)) for k, v in saved.items()):
+        now = m.read(start, len(data))
+        for i in range(0, len(data), 10):  # ten bytes is the most one write takes
+            if now[i:i + 10] != data[i:i + 10]:
+                m.write(start + i, data[i:i + 10])
+                print(f"0x{start + i:x}: {now[i:i + 10].hex()} -> {data[i:i + 10].hex()}")
 
 
 def reports(paths, seconds):
@@ -195,34 +213,6 @@ def rate(seconds):
     print(f"gap between reports in µs: median {at(.5):.0f}, 99 % under {at(.99):.0f}, longest {at(1):.0f}")
 
 
-def s16(lo, hi):
-    v = lo | hi << 8
-    return v - 65536 if v > 32767 else v
-
-
-def travel(seconds, paths):
-    """How far each mouse moved, in counts, from its 16-bit x and y. The old mouse sends a report ID first."""
-    far, skip = [0, 0], (0, 1)
-    for i, _, r in reports(paths, seconds):
-        if len(r) >= 6 + skip[i] and (i == 0 or r[0] == 1):
-            r = r[skip[i]:]
-            far[i] += (s16(r[1], r[2]) ** 2 + s16(r[3], r[4]) ** 2) ** 0.5
-    return far
-
-
-def compare(seconds):
-    s = settings(Mouse())
-    dpi = s.get(f"dpi{s['stage']}")
-    old = next((p for p, u, d in hidraws() if ":000030FA:00001440" in u and d[:4] == b"\x05\x01\x09\x02"), None)
-    if not old:
-        sys.exit("the old mouse isn't plugged in")
-    print(f"hold both mice together and push them left and right for {seconds:g} s")
-    new, was = travel(seconds, [atk_input(), old])
-    if min(new, was) < 1000:
-        sys.exit(f"too little movement: {new:.0f} and {was:.0f} counts")
-    print(f"ATK {new:.0f} counts at {dpi} DPI, old mouse {was:.0f}: it runs at about {dpi * was / new:.0f} DPI")
-
-
 if __name__ == "__main__":
     a = sys.argv[1:] or ["show"]
     if a[0] == "show":
@@ -233,19 +223,11 @@ if __name__ == "__main__":
         write_settings(Mouse(), dict(x.split("=", 1) for x in a[1:]))
     elif a[0] == "dump" and len(a) == 2:
         m = Mouse()
-        json.dump({hex(s): m.read(s, n).hex() for s, n in MEMORY}, open(a[1], "x"), indent=1)
+        json.dump(dump(m), open(a[1], "x"), indent=1)
         print("saved", a[1])
     elif a[0] == "load" and len(a) == 2:
-        m = Mouse()
-        for start, data in ((int(k, 16), bytes.fromhex(v)) for k, v in json.load(open(a[1])).items()):
-            now = m.read(start, len(data))
-            for i in range(0, len(data), 10):  # in tens, so a value and its check byte go together
-                if now[i:i + 10] != data[i:i + 10]:
-                    m.write(start + i, data[i:i + 10])
-                    print(f"0x{start + i:x}: {now[i:i + 10].hex()} -> {data[i:i + 10].hex()}")
+        load(Mouse(), json.load(open(a[1])))
     elif a[0] == "rate":
         rate(float(a[1]) if len(a) > 1 else 5)
-    elif a[0] == "compare":
-        compare(float(a[1]) if len(a) > 1 else 10)
     else:
         sys.exit(__doc__)
