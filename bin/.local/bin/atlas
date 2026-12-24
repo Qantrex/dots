@@ -1211,7 +1211,7 @@ def resume_items():
             for line in sh([exe, "check"], timeout=10).splitlines() if line.strip()]
 
 
-def session_items():
+def session_end_items():
     """`thread session`: how long the laptop stays on this time, when the main chat set it."""
     try:
         line = subprocess.run(["thread", "session", "--line"], capture_output=True, text=True, timeout=10).stdout
@@ -1295,6 +1295,7 @@ def plan_items(c):
 
 
 def session_items():
+    """Claude sessions that are blocked: a dialog waits for the owner."""
     claude = shutil.which("claude") or os.path.join(HOME, ".local/bin/claude")
     try:
         j = json.loads(sh([claude, "agents", "--json"], timeout=10) or "[]")
@@ -1313,7 +1314,7 @@ def queue(as_json=False):
                                                  (reminder_items, ()), (homelab_items, ()),
                                                  (plan_items, (c,)), (session_items, ()),
                                                  (consult_items, ()), (night_items, ()), (resume_items, ()),
-                                                 (session_items, ()))]
+                                                 (session_end_items, ()))]
         groups = []
         for f in futs:
             try:

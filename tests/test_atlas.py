@@ -116,6 +116,45 @@ class ParkedTest(unittest.TestCase):
         self.assertEqual(items["noted"]["level"], "needs")            # listed once, for what it needs
 
 
+class QueueSessionsTest(unittest.TestCase):
+    """`atlas queue`: how long this session lasts (`thread session`), and each blocked session once. Until 2026-12-24
+    two functions shared one name: the first line never showed and blocked sessions came twice."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="atlas-test-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        stubs = os.path.join(self.dir, "stubs")
+        os.makedirs(stubs)
+        agents = [{"name": "demo", "kind": "interactive", "status": "blocked", "cwd": "/tmp", "sessionId": "s1"},
+                  {"name": "other", "kind": "interactive", "status": "busy", "cwd": "/tmp", "sessionId": "s2"}]
+        for name, body in (("claude", f"echo '{json.dumps(agents)}'"),
+                           ("thread", '[ "$1 $2" = "session --line" ] && cat "$HOME/line"'), ("moodle", "echo '[]'")):
+            with open(os.path.join(stubs, name), "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(f.name, 0o755)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTIC_")}
+        self.env.update(HOME=self.dir, PATH=stubs + os.pathsep + os.environ["PATH"],
+                        **{f"XDG_{k}_HOME": os.path.join(self.dir, k.lower()) for k in ("DATA", "STATE", "CACHE", "CONFIG")})
+
+    def queue(self, line, *args):
+        with open(os.path.join(self.dir, "line"), "w") as f:
+            f.write(line + "\n")
+        r = subprocess.run([sys.executable, ATLAS, "queue", *args], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_the_session_end_and_each_blocked_session_show_once(self):
+        out = self.queue("session ends 23:00, 2 h left")
+        self.assertEqual(out.count("session ends 23:00, 2 h left"), 1, out)
+        self.assertEqual(out.count("demo (interactive)"), 1, out)
+        self.assertNotIn("other", out)
+        items = json.loads(self.queue("session ends 23:00, 2 h left", "--json"))["items"]
+        self.assertEqual(sorted((i["source"], i["text"]) for i in items if "session" in i["source"] + i["detail"]),
+                         [("session", "demo (interactive)"), ("workflow", "session ends 23:00, 2 h left")])
+
+    def test_no_line_without_a_session_end(self):
+        self.assertNotIn("thread session", self.queue(""))
+
+
 class ConsultDueTest(unittest.TestCase):
     """A consult closed on the other machine counts here too: its record comes with the repo (consult 2026-12-21)."""
     def setUp(self):
