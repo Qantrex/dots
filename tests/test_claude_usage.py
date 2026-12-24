@@ -137,6 +137,28 @@ class CalibrateTest(unittest.TestCase):
         self.e.calibration({"v": 2, "week": 12.5, "checked": time.time()})
         self.assertEqual(self.e.module().per_percent(), 12.5)
 
+    def test_an_old_measurement_is_renewed_in_the_background(self):
+        """`thread progress` asks for it inside a hook with a time limit: it gets the last value at once."""
+        self.e.peer({str(int(T0)): 28.0})
+        self.e.run("fetch")
+        slow = os.path.join(self.e.dir, "slow")
+        with open(slow, "w") as f:                      # one part of the measurement that takes long
+            f.write(f"#!/bin/sh\necho x >> {self.e.dir}/measured\nsleep 3\nexit 1\n")
+        os.chmod(slow, 0o755)
+        self.e.env["USAGE_HOMELAB_BIN"] = slow
+        self.e.calibration({"v": 2, "week": 12.5, "checked": time.time() - 3600})
+        ask = [sys.executable, "-c", "import sys; from importlib.machinery import SourceFileLoader as L; "
+               f"m = L('cu', {CU!r}).load_module(); print(m.per_percent(), m.per_percent())"]
+        t = time.time()
+        runs = [subprocess.Popen(ask, stdout=subprocess.PIPE, text=True, env=self.e.env) for _ in range(3)]
+        self.assertEqual([r.communicate()[0] for r in runs], ["12.5 12.5\n"] * 3)
+        self.assertLess(time.time() - t, 2.5)
+        while self.e.calibration()["week"] == 12.5 and time.time() - t < 20:
+            time.sleep(0.2)
+        self.assertEqual(self.e.calibration()["week"], 2.0)             # (12 + 28) / 20
+        with open(os.path.join(self.e.dir, "measured")) as f:
+            self.assertEqual(len(f.readlines()), 1)                     # three asked at once, one measured
+
     def test_fetch_keeps_older_buckets_and_asks_at_most_every_15_minutes(self):
         old = str(int(time.time() - 20 * 86400))
         self.e.peers_cache({"other-box": {"fetched": time.time() - 3600, "buckets": {old: 5.0}}})
