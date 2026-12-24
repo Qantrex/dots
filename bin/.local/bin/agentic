@@ -145,9 +145,21 @@ doctor)
     done
     [[ -e ${XDG_CONFIG_HOME:-$HOME/.config}/agentic/atlas.conf ]] || echo "no ~/.config/agentic/atlas.conf (link from claude-config/agentic)"
     [[ -e $dir/CLAUDE.md ]] || echo "the main chat has no rules: $dir/CLAUDE.md (link from claude-config/agentic/main-CLAUDE.md)"
-    for h in main-start.sh main-prompt.sh session-track.sh; do
-        grep -q "$h" "$HOME/.claude/settings.json" 2>/dev/null || echo "hook not registered in ~/.claude/settings.json: $h"
-    done
+    # Every hook the config repo has, the guards too: one that is gone says nothing by itself.
+    cc="$HOME/Projects/claude-config"
+    if [[ -x $cc/hooks-missing.sh ]]; then
+        missing=$("$cc/hooks-missing.sh" "$cc/settings/settings.json" "$HOME/.claude/settings.json" 2>&1) ||
+            echo "can't compare the hooks in ~/.claude/settings.json with claude-config: $(head -1 <<<"$missing")"
+        while IFS=$'\t' read -r event on command; do
+            [[ -n $command ]] && echo "hook not registered in ~/.claude/settings.json: $command at $event ($on); $cc/agentic/setup.sh adds it"
+        done <<<"$missing"
+        [[ $(jq -r '.disableAllHooks // false' "$HOME/.claude/settings.json" 2>/dev/null) == true ]] &&
+            echo "all hooks are off (disableAllHooks in ~/.claude/settings.json)"
+    else
+        for h in main-start.sh main-prompt.sh session-track.sh thread-home-guard.sh thread-ask-guard.sh ask-guard.py ci-budget.sh; do
+            grep -q "$h" "$HOME/.claude/settings.json" 2>/dev/null || echo "hook not registered in ~/.claude/settings.json: $h"
+        done
+    fi
     grep -q 'main-start.sh"' "$HOME/.claude/settings.json" 2>/dev/null &&
         echo "main-start.sh is one hook, so its text is cut at 10,000 characters (~/Projects/claude-config/agentic/setup.sh registers it in parts)"
     if [[ ! -e $off_flag ]]; then
