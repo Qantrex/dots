@@ -6,6 +6,7 @@
   journal search <text> [--days N]
                                 find <text> in commits, shell history, window titles, changed file names and
                                 Claude prompts of the last N days (default 30)
+                                (prompts to silent threads, report: none, never show in either)
   journal record                log which window has focus (started at login; listens to Hyprland's events);
                                 programs started by `vault run` are logged as "(private)", private
                                 browsing windows without their title
@@ -14,6 +15,7 @@ Sources: git logs of the atlas repo roots, ~/.zsh_history, ~/.claude/history.jso
 atlas roots, and the focus log in ~/.local/share/agentic/journal/ (written by `journal record`).
 """
 import configparser
+import functools
 import glob
 import json
 import os
@@ -84,12 +86,40 @@ def shell_history():
     except OSError:
         return out
     for m in re.finditer(r"^: (\d+):\d+;(.*)$", raw, re.M):
-        out.append((int(m.group(1)), m.group(2)))
+        out.append((int(m.group(1)), without_silent(m.group(2))))
     return out
 
 
+@functools.lru_cache
+def silent_threads():
+    """(session ids, names) of the silent threads (report: none), whose prompts never show. None when `thread` can't
+    say."""
+    try:
+        r = subprocess.run([os.path.join(os.path.dirname(os.path.realpath(__file__)), "thread"), "silent-sessions", "--json"],
+                           capture_output=True, text=True, timeout=20)
+        j = json.loads(r.stdout) if r.returncode == 0 else None
+        return (set(j["sessions"]), set(j["names"])) if j else None
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return None
+
+
+def without_silent(cmd):
+    """A shell line, or only "thread … (silent thread)" when it names one (`thread send <name> "..."`, tmux send-keys):
+    names count however they are written, as `thread` reads them (its slug)."""
+    if not re.search(r"\bthread\b|\btmux\s+send", cmd):
+        return cmd
+    known = silent_threads()
+    words = "-" + re.sub(r"[^a-z0-9]+", "-", cmd.lower()) + "-"
+    if known and not any(f"-{n}" + ("" if len(n) >= 32 else "-") in words for n in known[1]):
+        return cmd
+    return "thread … (silent thread)" if known else "thread …"
+
+
 def claude_prompts():
-    out = []
+    out, known = [], silent_threads()
+    if known is None:
+        print("(Claude prompts left out: `thread silent-sessions` failed, so the private ones can't be told.)")
+        return out
     try:
         for line in open(os.path.join(HOME, ".claude/history.jsonl"), encoding="utf-8", errors="ignore"):
             try:
@@ -97,7 +127,7 @@ def claude_prompts():
             except ValueError:
                 continue
             d = str(e.get("display", ""))
-            if d and not d.startswith("/"):
+            if d and not d.startswith("/") and e.get("sessionId") and e["sessionId"] not in known[0]:
                 out.append((e.get("timestamp", 0) / 1000, short(e.get("project", "")), d))
     except OSError:
         pass

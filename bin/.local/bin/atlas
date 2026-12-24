@@ -29,6 +29,7 @@ of breaking the rest.
 """
 import configparser
 import fcntl
+import functools
 import glob
 import hashlib
 import json
@@ -266,6 +267,25 @@ def recent(rows):
     return "\n\n".join(out) or "No commits in the last 7 days."
 
 
+@functools.lru_cache
+def silent_sessions():
+    """Session ids of the silent threads (report: none), or None when `thread` can't say."""
+    try:
+        r = subprocess.run([os.path.join(os.path.dirname(os.path.realpath(__file__)), "thread"), "silent-sessions"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return set(r.stdout.split()) if r.returncode == 0 else None
+
+
+def session_label(s):
+    """A session's name, but not a silent thread's: it can be a title made from what was said there."""
+    hidden = silent_sessions()
+    if hidden is None:
+        return "?"
+    return "(silent thread)" if s.get("sessionId") in hidden else s.get("name", "")
+
+
 def sessions():
     claude = shutil.which("claude") or os.path.join(HOME, ".local/bin/claude")
     try:
@@ -274,8 +294,10 @@ def sessions():
         j = []
     out = ["| Name | Kind | State | Folder |", "|---|---|---|---|"]
     for s in j:
-        out.append(f"| {s.get('name', '')} | {s.get('kind', '')} | {s.get('state') or s.get('status') or ''} | "
+        out.append(f"| {session_label(s)} | {s.get('kind', '')} | {s.get('state') or s.get('status') or ''} | "
                    f"`{short(s.get('cwd', ''))}` |")
+    if j and silent_sessions() is None:
+        out.append("\n(No names: `thread silent-sessions` failed, so the private ones can't be told.)")
     return "\n".join(out), len(j)
 
 
@@ -1278,7 +1300,7 @@ def session_items():
         j = json.loads(sh([claude, "agents", "--json"], timeout=10) or "[]")
     except ValueError:
         j = []
-    return [{"source": "session", "level": "blocked", "text": f"{s.get('name', '?')} ({s.get('kind', '')})",
+    return [{"source": "session", "level": "blocked", "text": f"{session_label(s) or '?'} ({s.get('kind', '')})",
              "detail": f"blocked in `{short(s.get('cwd', ''))}`"}
             for s in j if (s.get("state") or s.get("status")) == "blocked"]
 

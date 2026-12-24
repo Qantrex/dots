@@ -437,6 +437,8 @@ def cmd_report(days):
         print(f"  {v / ppp:5.1f} %  {k}")
     print("\nSessions:")
     titles = session_titles()
+    if silent_sessions() is None:
+        print("  (no titles: `thread silent-sessions` failed, so the private ones can't be told)")
     for k, v in sorted(sess.items(), key=lambda x: -x[1])[:8]:
         print(f"  {v / ppp:5.1f} %  {k}  {titles.get(k, '')[:60]}")
     report_context(rows, ppp)
@@ -540,10 +542,23 @@ def report_pi(since, days, laptop, ppp):
           f"homelab agent {100 * total / both:.0f} %)" if both else "")
 
 
+def silent_sessions():
+    """Session ids of the silent threads (report: none), whose titles never show. None when `thread` can't say."""
+    try:
+        r = subprocess.run([os.path.join(os.path.dirname(os.path.realpath(__file__)), "thread"), "silent-sessions"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return set(r.stdout.split()) if r.returncode == 0 else None
+
+
 def session_titles():
-    out = {}
+    out, hidden = {}, silent_sessions()
     for f in glob.glob(os.path.join(PROJECTS, "*", "*.jsonl")):
         if os.path.getmtime(f) < time.time() - 30 * 86400:
+            continue
+        if hidden is None or os.path.basename(f)[:-6] in hidden:     # a title can be made from what was said
+            out[os.path.basename(f)[:8]] = "" if hidden is None else "(silent thread)"
             continue
         title = ""
         with open(f, encoding="utf-8", errors="ignore") as fh:

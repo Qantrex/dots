@@ -284,6 +284,10 @@
                                              --around prints the exchange around a time (main chat or a session)
   thread archive <name>...                   finished thread off the lists; state and transcript stay, and
                                              `thread resume`/`thread show` still work
+  thread silent-sessions [--json]            the session ids of all silent threads, also removed ones (--json: their
+                                             names too): `journal`, `atlas` and `claude-usage` leave them out. Every
+                                             session of a thread named like a silent profile counts, and for good: to
+                                             show one again, take its id out of ~/.local/share/agentic/silent-sessions
   thread rm <name>                           forget a thread (the transcript stays, but nothing points to it)
 
 The main chat (`agentic`) uses these; they work just as well by hand. At most MAX_RUNNING threads run;
@@ -2650,7 +2654,7 @@ def title_of(tpath):
 
 
 def cmd_adopt(args):
-    known = {t.get("session") for t in all_threads(archived=True)}
+    known = {t.get("session") for t in all_threads(archived=True)} | silent_sessions()
     names = {t["name"] for t in all_threads(archived=True)}
     ag = agents()
     found = {}
@@ -6887,7 +6891,8 @@ def load_events(path=None):
                     e = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(e, dict) and e.get("thread") and isinstance(e.get("ts"), (int, float)):
+                if isinstance(e, dict) and e.get("thread") and isinstance(e["thread"], str) \
+                        and isinstance(e.get("session") or "", str) and isinstance(e.get("ts"), (int, float)):
                     out.append(e)
     except OSError:
         pass
@@ -7281,6 +7286,79 @@ def private(fm):
     return silent(fm) or "cyber" in (fm.get("profile") or "") or fm.get("name", "").startswith("cyber")
 
 
+SILENT_SESSIONS = os.path.join(DATA, "silent-sessions")    # one id per line; session-track.sh adds them as well
+
+
+def silent_sessions():
+    """The ids of every session of a silent thread (report: none), for whatever reads prompts or transcripts: `journal`,
+    `atlas`, `claude-usage` and the week and consult numbers here. An id once found stays in SILENT_SESSIONS, so it
+    counts after `thread rm`, with the profile gone, and after a /clear, which gives the session a new id that only the
+    start hook sees (2026-12-24: state files alone forgot removed threads). While a profile can't be read its sessions
+    count too, but aren't noted."""
+    try:
+        with open(SILENT_SESSIONS, encoding="utf-8") as f:
+            noted = set(f.read().split())
+    except FileNotFoundError:
+        noted = set()
+    ids, unsure, quiet = set(noted), set(), {}
+
+    def sort_in(sessions, *profiles, none=False):
+        for p in profiles:
+            if p not in quiet:
+                quiet[p] = silent_profile(p)
+        found = [quiet[p] for p in profiles]
+        if none or True in found:
+            ids.update(sessions)
+        elif None in found:
+            unsure.update(sessions)
+    for e in load_events():
+        sort_in([e.get("session")], str(e.get("profile") or ""), e["thread"])
+    for f in glob.glob(os.path.join(RUN, "*.fm.json")):         # the front matter, also when the state file lost it
+        try:
+            with open(f, encoding="utf-8") as fh:
+                fm = json.load(fh)
+            sort_in([str(fm.get("session") or "")], str(fm.get("profile") or ""), none=silent(fm))
+        except (OSError, ValueError, AttributeError):
+            continue
+    for f in glob.glob(os.path.join(DIR, "*.md")) + glob.glob(os.path.join(PEERS, "*", "threads", "*.md")):
+        try:
+            with open(f, encoding="utf-8", errors="ignore") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        head = text.split("\n---", 1)[0]
+        prof = re.search(r"^profile: *(\S+)", head, re.M)
+        sort_in(re.findall(r"^session: *(\S+)", head, re.M) + re.findall(r"Earlier session: (\S+)", text),
+                prof.group(1) if prof else "", none=bool(re.search(r"^report: *none\b", head, re.M)))
+    ids -= {"", None}
+    if ids - noted:
+        try:
+            with open(SILENT_SESSIONS, "a", encoding="utf-8") as f:
+                f.write("".join(i + "\n" for i in sorted(ids - noted)))
+        except OSError:
+            pass
+    return ids | unsure - {"", None}
+
+
+def silent_profile(name):
+    """Whether the profile <name> says report: none; None when its file can't be read."""
+    try:
+        return silent(load_profile(name))
+    except (OSError, ValueError):
+        return None
+
+
+def silent_names(ids):
+    """The names those sessions ran under, and the silent profiles."""
+    names = {e["thread"] for e in load_events() if e.get("session") in ids}
+    names |= {t["name"] for t in all_threads(archived=True) if silent(t) or t.get("session") in ids}
+    for f in glob.glob(os.path.join(PROFILES, "*.md")):
+        n = os.path.basename(f)[:-3]
+        if silent_profile(n) is not False:
+            names.add(n)
+    return names
+
+
 def session_threads():
     """session id -> thread name, from the events and the state files."""
     m = {}
@@ -7363,7 +7441,7 @@ def in_win(t, since, until):
 def week_data(since, until=None):
     """The numbers behind `thread week` (and the consult pack): per thread, per area, the main chat, the rest."""
     until = until or time.time()
-    smap = session_threads()
+    smap, quiet = session_threads(), silent_sessions()
     fms = {t["name"]: t for t in all_threads(archived=True)}
     main_proj = os.path.realpath(project_dir(MAIN_DIR))
     cu = usage_module()
@@ -7380,11 +7458,12 @@ def week_data(since, until=None):
             continue
         sid = os.path.basename(f)[:-6]
         th = smap.get(sid)
-        top = scan(f, text=not (th and private(fms.get(th, {"name": th}))))
+        hush = sid in quiet or bool(th) and private(fms.get(th, {"name": th}))
+        top = scan(f, text=not hush)
         agents = [scan(a, full=False) for a in glob.glob(os.path.join(f[:-6], "**", "*.jsonl"), recursive=True)
                   if os.path.getmtime(a) >= since]
         reqs = [r for s in [top] + agents for r in s["reqs"] if in_win(r[0], since, until)]
-        sessions[sid] = {"sid": sid, "path": f, "thread": th, "main": os.path.realpath(os.path.dirname(f)) == main_proj,
+        sessions[sid] = {"sid": sid, "path": f, "thread": th, "private": hush, "main": os.path.realpath(os.path.dirname(f)) == main_proj,
                          "scan": top, "reqs": reqs, "mtime": os.path.getmtime(f)}
     # A session continued in a new transcript file copies the old file's entries with their times (consult
     # 2026-12-15: one main chat session in two files counted five prompts and their dollars twice). Each entry
@@ -7470,7 +7549,7 @@ def week_data(since, until=None):
         wall = (max(lasts) - min(firsts)) if firsts else 0
         rows.append({"thread": name, "area": area_of(fm.get("folder", "")) if fm.get("folder") else "?",
                      "model": model, "effort": effort, "advisor": adv, "logged": logged,
-                     "private": private(fm or {"name": name}),
+                     "private": private(fm or {"name": name}) or any(s["private"] for s in ss),
                      "sessions": sum(1 for s in ss if s["reqs"]), "dollars": round(d, 2), "week_percent": pct(d),
                      "work": min(sum(s["work"] for s in ss), wall), "wall": wall, "stops": stops,
                      "owner": sum(s["owner"] for s in ss), "relays": relays,
@@ -7662,7 +7741,7 @@ def owner_messages(w):
     since, until = w["since"], w["until"]
     out = []
     for s in w["_sessions"].values():
-        if not (s["main"] or s["thread"]):
+        if s["private"] or not (s["main"] or s["thread"]):
             continue
         for p, who in zip(s["scan"]["prompts"], s["who"]):
             if who == "owner" and in_win(p["t"], since, until) and "text" in p:
@@ -7911,12 +7990,12 @@ def around(when, session="", before=300, after=900):
         files = glob.glob(os.path.join(PROJECTS_DIR, "*", session + "*.jsonl"))
     else:
         files = glob.glob(os.path.join(project_dir(MAIN_DIR), "*.jsonl"))
-    smap = session_threads()
+    smap, quiet = session_threads(), silent_sessions()
     fms = {t["name"]: t for t in all_threads(archived=True)}
     for f in files:
         th = smap.get(os.path.basename(f)[:-6])
-        if th and private(fms.get(th, {"name": th})):
-            print(f"{th} is a silent or security thread; its transcript is not shown.")
+        if os.path.basename(f)[:-6] in quiet or th and private(fms.get(th, {"name": th})):
+            print(f"{th or 'This'} is a silent or security thread; its transcript is not shown.")
             continue
         try:
             if os.path.getmtime(f) < t0 - before:
@@ -8135,8 +8214,17 @@ def main():
                 fm["status"] = "archived"
                 write(n, fm, body)
                 print(f"Archived '{n}'; `thread resume {n}` brings it back.")
+    elif cmd == "silent-sessions":
+        ids = silent_sessions()
+        if rest == ["--json"]:
+            print(json.dumps({"sessions": sorted(ids), "names": sorted(silent_names(ids))}))
+        elif rest:
+            sys.exit("thread silent-sessions [--json]")
+        else:
+            print("\n".join(sorted(ids)))
     elif cmd == "rm":
         if rest and os.path.exists(path(slug(rest[0]))):
+            silent_sessions()                   # a silent one is noted before its state file goes
             os.remove(path(slug(rest[0])))
             n = slug(rest[0])
             st = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "agentic")
