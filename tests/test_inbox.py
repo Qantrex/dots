@@ -265,6 +265,19 @@ class InboxTest(unittest.TestCase):
         self.assertIn("3 older new events are left out here: `inbox list 33`", out)
         self.assertEqual(out.count("event "), 30)
 
+    def test_new_with_a_limit_keeps_the_rest_for_the_next_prompt(self):
+        for i in range(12):
+            self.run_inbox("add", "info", "pc", f"event {i:02d} " + "x" * 300)
+        seen = []
+        for _ in range(4):
+            out = self.run_inbox("new", "--context", "--max", "2000").stdout
+            self.assertLessEqual(len(out), 2000)
+            seen.append([i for i in range(12) if f"event {i:02d} " in out])
+            self.assertEqual("come with the next prompt" in out, seen[-1][-1:] != [11] and bool(out))
+        self.assertEqual(sum(seen, []), list(range(12)))                      # each once, oldest first
+        self.run_inbox("add", "--long", "info", "pc", "y" * 3000)
+        self.assertIn("y" * 3000, self.run_inbox("new", "--max", "500").stdout)    # one that never fits still arrives
+
     def test_a_held_back_wake_arrives_when_flushed_after_the_window(self):
         self.wakes([(590, "demo", False), (300, "demo", False), (200, "demo", False)])
         self.assertIn("skipped: wake limit", self.needs("demo", "held back"))
