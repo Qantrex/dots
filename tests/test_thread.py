@@ -1238,6 +1238,8 @@ class HungTest(ProcWatchBase):
     time, shown in progress; a busy call is not hung; a suspend counts as no time at all (2026-12-04: a test
     binary in a futex wait, most of its "30 min" a suspend)."""
 
+    HANGS = f"{sys.executable} -S -c 'import signal; signal.alarm(120); signal.pause()'"
+
     def setUp(self):
         super().setUp()
         self.e.env["THREAD_HUNG_CPU"] = "0.001"                   # 0.3 s over the 5 min the test pretends
@@ -1290,12 +1292,12 @@ class HungTest(ProcWatchBase):
         self.e.run("watch")
 
     def test_an_idle_foreground_call_is_hung_once_and_progress_shows_it(self):
-        self.calling("sleep 120; true")
+        self.calling(self.HANGS + "; true")
         self.five_idle_minutes()
         lines = self.lines()
         self.assertEqual(len(lines), 1, lines)  # the screen rule, quiet for 11 min too, leaves it to this one
         self.assertIn("--wake hung thread 'demo' hung? its Bash call `cargo test -q demo`", lines[0])
-        self.assertIn("`sleep 120`", lines[0])
+        self.assertIn("import signal", lines[0])
         self.assertIn("thread send --now demo", lines[0])
         self.e.run("watch")
         self.assertEqual(len(self.lines()), 1)
@@ -1304,6 +1306,53 @@ class HungTest(ProcWatchBase):
         self.assertEqual(self.bar()["demo"]["signal"], "hung")
         self.assertIn("cargo test -q demo", self.bar()["demo"]["detail"])
         self.assertIn("hung? its Bash call used no CPU for 5+ min: `cargo test -q demo`", out)
+
+    def test_a_planned_sleep_is_not_hung_before_its_end(self):
+        """2026-12-24: `sleep 420; cd ...; for f in ...` was reported after 6 min."""
+        self.calling("sleep 420; true")
+        self.e.run("watch")
+        self.shift(300)
+        time.sleep(1)
+        self.e.run("watch")
+        for _ in range(2):                                      # 400 s into the 420
+            self.shift(200, hung_at=200, fp_at=660)
+            time.sleep(1)
+            self.e.run("watch")
+            self.assertEqual(self.lines(), [])
+        self.assertNotIn("hung?", self.e.run("progress", "--brief"))
+        self.shift(300, hung_at=300 + 30)                       # and 5 min past its end
+        time.sleep(1)
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)
+        self.assertIn("hung?", self.lines()[0])
+
+    def test_what_hangs_after_a_planned_sleep_is_hung(self):
+        flag = os.path.join(self.e.dir, "go")
+        self.calling(f"timeout 5 sleep 420; touch {flag}; {self.HANGS}; true")
+        self.e.run("watch")
+        self.shift(200)
+        time.sleep(1)
+        self.e.run("watch")
+        while not os.path.exists(flag):
+            time.sleep(0.2)
+        self.shift(420, hung_at=420)
+        time.sleep(1)
+        self.e.run("watch")
+        self.assertEqual(self.lines(), [])                      # its own five minutes start with the sleep's end
+        self.shift(300, hung_at=300)
+        time.sleep(1)
+        self.e.run("watch")
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_a_hang_next_to_a_sleep_is_hung(self):
+        self.calling(self.HANGS + " & sleep 420; true")
+        self.five_idle_minutes()
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_a_sleep_without_an_end_is_hung(self):
+        self.calling("timeout 100 sleep infinity; true")
+        self.five_idle_minutes()
+        self.assertEqual(len(self.lines()), 1)
 
     def test_a_hung_call_that_uses_cpu_again_is_working(self):
         flag = os.path.join(self.e.dir, "go")
@@ -1319,7 +1368,7 @@ class HungTest(ProcWatchBase):
         self.assertNotIn("signal", self.bar()["demo"])
 
     def test_a_bare_runs_hung_mark_stays_until_its_transcript_moves(self):
-        self.calling("sleep 120; true")
+        self.calling(self.HANGS + "; true")
         self.e.state("demo", "s-demo", origin="bare", progress="2/5 x")
         os.makedirs(os.path.join(self.e.dir, "state", "agentic", "progress"), exist_ok=True)
         self.five_idle_minutes()
@@ -1331,7 +1380,7 @@ class HungTest(ProcWatchBase):
         self.assertEqual((self.bar()["demo"]["state"], self.bar()["demo"]["signal"]), ("working", "bare"))
 
     def test_a_stuck_thread_whose_session_is_gone_is_idle(self):
-        self.calling("sleep 120; true")
+        self.calling(self.HANGS + "; true")
         self.five_idle_minutes()
         self.assertEqual(self.bar()["demo"]["state"], "stuck")
         for f, text in ((self.agents, "[]"), (self.wins, "")):
@@ -1361,7 +1410,7 @@ class HungTest(ProcWatchBase):
                 self.assertEqual("ask" in json.load(f), bool(left))
 
     def test_an_idle_call_next_to_a_background_shell_is_hung_too(self):
-        self.calling("sleep 120; true", footer="1 shell · esc to interrupt")
+        self.calling(self.HANGS + "; true", footer="1 shell · esc to interrupt")
         self.five_idle_minutes()
         self.assertEqual(len(self.lines()), 1)
         self.assertIn("hung?", self.lines()[0])
@@ -1373,7 +1422,7 @@ class HungTest(ProcWatchBase):
         self.assertNotIn("hung?", self.e.run("progress", "--brief"))
 
     def test_a_suspend_is_not_idle_time(self):
-        self.calling("sleep 120; true")
+        self.calling(self.HANGS + "; true")
         self.e.run("watch")
         self.shift(300)
         time.sleep(1)

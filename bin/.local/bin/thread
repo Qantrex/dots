@@ -5279,6 +5279,9 @@ SHELLS = {"bash", "zsh", "sh", "dash", "fish"}
 # the question mark and the command in the line. All times count awake time only: a suspend is not idleness.
 HUNG_AFTER = float(os.environ.get("THREAD_HUNG_AFTER", "300"))
 HUNG_CPU = float(os.environ.get("THREAD_HUNG_CPU", "0.01"))
+# `sleep 420; cd ...` is a planned wait, not a hang (2026-12-24). A shorter sleep is most likely a loop that polls for
+# something that may never come: that time still counts as idle.
+PLANNED_SLEEP = 60
 
 
 def tokens_shown(screen):
@@ -6344,21 +6347,40 @@ def call_shell(claude_pid, since, snap, kids):
     return best[0] if best else None
 
 
+def planned_sleep(tree, cpu):
+    """(pid, when it ends) when all that a call still runs is a `sleep` of PLANNED_SLEEP or more, else None."""
+    ends = []
+    for q in tree:
+        argv = cmd_of(q).split()
+        prog = os.path.basename(argv[0]).lstrip("-") if argv else ""
+        if prog in SHELLS or prog == "timeout" and cpu["kids"].get(q):
+            continue
+        times = [re.fullmatch(r"(\d+\.?\d*|\.\d+)([smhd]?)", a) for a in argv[1:]]
+        if prog != "sleep" or not times or None in times:      # `sleep infinity` is no planned wait either
+            return None
+        length = sum(float(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]] for m in times)
+        if length < PLANNED_SLEEP:
+            return None
+        ends.append((boot_wall() + cpu["snap"][q][1] / os.sysconf("SC_CLK_TCK") + length, q))
+    return max(ends)[::-1] if ends else None
+
+
 def hung_check(name, t, ag, w, act, now, cpu, tpath):
     """A working thread's Bash call in the foreground: hung? when its own processes used less than HUNG_CPU of
-    a core for HUNG_AFTER of awake time. One [hung] line per call. True when such a call was found: then this
+    a core for HUNG_AFTER of awake time, which starts only at the end of a planned `sleep`. One [hung] line per call. True when such a call was found: then this
     check owns the thread for the run (the screen and background rules would only report the same wait)."""
     pid = (ag.get(t.get("session", "")) or {}).get("pid")
     call = pending_bash(tpath) if tpath and pid and cpu else None
     shell = call_shell(int(pid), call[2], cpu["snap"], cpu["kids"]) if call else None
     if not shell:
-        for k in ("hung_call", "hung_at", "hung"):
+        for k in ("hung_call", "hung_at", "hung", "sleep"):
             w.pop(k, None)
         if pid and cpu and not call:             # answered or interrupted: no longer that call's fault
             unmark_stuck(name, "hung")
         return False
     used = cpu["used"]
-    busy, what = tree_state(subtree(shell, cpu["kids"]),
+    tree = subtree(shell, cpu["kids"])
+    busy, what = tree_state(tree,
                             dict(cpu, busy=lambda pids: used(pids) >= HUNG_CPU * cpu["awake"]))
     if busy:
         w["hung_call"], w["hung_at"] = call[0], now
@@ -6367,6 +6389,12 @@ def hung_check(name, t, ag, w, act, now, cpu, tpath):
         return True
     if w.get("hung_call") != call[0]:      # first seen idle: idle since the last snapshot or the call's start
         w["hung_call"], w["hung_at"] = call[0], now - min(cpu["awake"], max(0.0, now - call[2]))
+    if wait := planned_sleep(tree, cpu):
+        # Set once per sleep: from then on cmd_watch moves hung_at with every suspend, which stops the sleep's clock too.
+        if w.get("sleep") != wait[0]:
+            w["sleep"], w["hung_at"] = wait[0], max(now, wait[1])
+            w.pop("hung", None)
+            unmark_stuck(name, "hung")
     idle = now - w["hung_at"]
     if idle < HUNG_AFTER:
         return True
