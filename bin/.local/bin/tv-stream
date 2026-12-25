@@ -37,6 +37,8 @@ export TV_STREAM_NAME=$N TV_STREAM_SCREEN=$SCREEN TV_STREAM_PORT=$PORT
 
 die() { echo "tv-stream: $*" >&2; exit 1; }
 link() { [[ $1 =~ ^https?:// ]] || die "only http and https links"; }
+# As part of the session they stop before Hyprland does; without it they end with an error at every shutdown.
+SESSION=(--slice=app.slice -p PartOf=graphical-session.target -p After=graphical-session.target)
 up() { systemctl --user is-active --quiet "$1"; }
 dsp() { hyprctl dispatch "$1" >/dev/null; }
 screen() { hyprctl monitors all -j | jq -e 'any(.[]; .name == "'"$SCREEN"'")' >/dev/null; }
@@ -64,7 +66,7 @@ browser() {   # a second call with the same profile opens the page in the runnin
     local unit=()
     [[ $1 == first ]] && unit=(--unit="$BROWSER") && shift
     # node.dont-fallback: should the TV's output ever go away, the browser goes silent, not to the speakers.
-    systemd-run --user --quiet --collect "${unit[@]}" --slice=app.slice -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+    systemd-run --user --quiet --collect "${unit[@]}" "${SESSION[@]}" -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
         -E MOZ_ENABLE_WAYLAND=1 -E MOZ_APP_REMOTINGNAME="$CLASS" -E PULSE_SINK="$OUTPUT" \
         -E PULSE_PROP='node.dont-fallback=true node.linger=true' \
         firefox --name "$CLASS" --profile "$D/firefox" "$@"
@@ -285,7 +287,7 @@ S
 }
 
 panel() {
-    up "$PANEL" || systemd-run --user --quiet --collect --unit="$PANEL" --slice=app.slice \
+    up "$PANEL" || systemd-run --user --quiet --collect --unit="$PANEL" "${SESSION[@]}" \
         -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -E HYPRLAND_INSTANCE_SIGNATURE="$HYPRLAND_INSTANCE_SIGNATURE" -E GDK_BACKEND=wayland \
         -E TV_STREAM_NAME="$N" -E TV_STREAM_SCREEN="$SCREEN" -E TV_STREAM_PORT="$PORT" \
         "$(dirname "$(realpath "$0")")/tv-stream-panel"
@@ -310,7 +312,7 @@ start() {
     fi
     # After the screen: Sunshine looks for it once, when it starts.
     if ! up "$SUNSHINE"; then
-        systemd-run --user --quiet --collect --unit="$SUNSHINE" -p WorkingDirectory="$D" -p Nice=5 -p LimitCORE=0 \
+        systemd-run --user --quiet --collect --unit="$SUNSHINE" "${SESSION[@]}" -p WorkingDirectory="$D" -p Nice=5 -p LimitCORE=0 \
             -E LD_LIBRARY_PATH="$D/lib" -E LD_PRELOAD="$D/lib/nodefault.so" -E XDG_CONFIG_HOME="$C" \
             -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -E HYPRLAND_INSTANCE_SIGNATURE="$HYPRLAND_INSTANCE_SIGNATURE" \
             -E TV_STREAM_CMD="$(realpath "$0")" -E TV_STREAM_NAME="$N" -E TV_STREAM_SCREEN="$SCREEN" -E TV_STREAM_PORT="$PORT" \
