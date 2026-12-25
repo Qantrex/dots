@@ -58,6 +58,14 @@ hl.monitor({
     scale    = 1,
 })
 
+-- TV: a virtual screen that `tv-stream start` creates and `tv-stream stop` removes; Sunshine sends it to the TV.
+hl.monitor({
+    output   = "TV",
+    mode     = "1920x1080@60",
+    position = "30000x20000",
+    scale    = 1,
+})
+
 -- Catch-all for anything else plugged in. Must stay last.
 hl.monitor({
     output   = "",

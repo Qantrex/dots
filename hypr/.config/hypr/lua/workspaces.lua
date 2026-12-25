@@ -15,7 +15,7 @@ local M = {}
 local function screens()
     local list = {}
     for _, m in ipairs(hl.get_monitors()) do
-        if m.enabled and not m.is_mirror and m.name ~= "AGENT" then   -- not the virtual screen (monitors.lua)
+        if m.enabled and not m.is_mirror and m.name ~= "AGENT" and m.name ~= "TV" then   -- not the virtual screens (monitors.lua)
             table.insert(list, m)
         end
     end
@@ -82,5 +82,9 @@ end
 -- never takes a number from the real screens.
 M.agent = "name:agent"
 hl.workspace_rule({ workspace = M.agent, monitor = "AGENT", default = true })
+
+-- The browser that tv-stream shows on the TV, on its own virtual screen.
+M.tv = "name:tv"
+hl.workspace_rule({ workspace = M.tv, monitor = "TV", default = true })
 
 return M

@@ -62,6 +62,9 @@ table inet host_firewall {
         iifname "docker0" accept comment "Docker containers"
         iifname "br-*" accept comment "Docker user networks"
 
+        # Rules for this machine only, not in the dotfiles (no file there is fine)
+        include "/etc/nftables.d/host-input-*.nft"
+
         counter comment "dropped"
     }
 }

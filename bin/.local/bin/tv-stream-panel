@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Buttons for the browser on the TV, opened by `tv-stream panel`.
+
+It waits for events (D-Bus for the player, PulseAudio for the volume) and has no timer, so it costs nothing while
+nobody uses it. The player and volume buttons act directly; fullscreen and links go through `tv-stream`.
+"""
+import ctypes as C
+import os
+
+os.environ.setdefault("GSK_RENDERER", "cairo")   # a few buttons need no GPU: starts faster, a third of the memory
+import gi  # noqa: E402
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+NAME = os.environ.get("TV_STREAM_NAME", "tv-stream")
+TV = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tv-stream")
+APP = "local.tvstream.Panel" if NAME == "tv-stream" else "local.tvstream.Test"
+PROFILE = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), NAME, "firefox")
+MPRIS, PATH = "org.mpris.MediaPlayer2", "/org/mpris/MediaPlayer2"
+CSS = """
+window, headerbar { background: #000; color: #fff; box-shadow: none; }
+button { background: #111; color: #fff; border: 1px solid #333; border-radius: 8px; padding: 10px; min-width: 74px;
+         box-shadow: none; text-shadow: none; transition: none; }
+button:hover { background: #262626; } button:active { background: #444; }
+button:focus-visible, entry:focus-within { outline: 1px solid #aaa; }
+entry { background: #111; color: #fff; border: 1px solid #333; border-radius: 8px; padding: 6px 10px; box-shadow: none; }
+label.info { color: #999; } label.error { color: #eb6f92; }
+"""
+ROWS = [
+    [("back", "media-seek-backward-symbolic", "Back 10 s"), ("play", "media-playback-start-symbolic", "Play"),
+     ("forward", "media-seek-forward-symbolic", "Forward 10 s")],
+    [("quieter", "audio-volume-low-symbolic", "Quieter"), ("mute", "audio-volume-muted-symbolic", "Mute"),
+     ("louder", "audio-volume-high-symbolic", "Louder"), ("full", "view-fullscreen-symbolic", "Fullscreen")],
+]
+
+
+class SampleSpec(C.Structure):
+    _fields_ = [("format", C.c_int), ("rate", C.c_uint32), ("channels", C.c_uint8)]
+
+
+class ChannelMap(C.Structure):
+    _fields_ = [("channels", C.c_uint8), ("map", C.c_int * 32)]
+
+
+class Volume(C.Structure):
+    _fields_ = [("channels", C.c_uint8), ("values", C.c_uint32 * 32)]
+
+
+class SinkInfo(C.Structure):   # the start of pa_sink_info
+    _fields_ = [("name", C.c_char_p), ("index", C.c_uint32), ("description", C.c_char_p), ("spec", SampleSpec),
+                ("map", ChannelMap), ("module", C.c_uint32), ("volume", Volume), ("mute", C.c_int)]
+
+
+STATE_CB = C.CFUNCTYPE(None, C.c_void_p, C.c_void_p)
+SINK_CB = C.CFUNCTYPE(None, C.c_void_p, C.POINTER(SinkInfo), C.c_int, C.c_void_p)
+EVENT_CB = C.CFUNCTYPE(None, C.c_void_p, C.c_int, C.c_uint32, C.c_void_p)
+
+
+class Sound:
+    """Volume and mute of the TV's sound output, over one open PulseAudio connection."""
+
+    def __init__(self, changed):
+        self.changed, self.volume, self.mute = changed, None, False
+        self.pa, glib = C.CDLL("libpulse.so.0"), C.CDLL("libpulse-mainloop-glib.so.0")
+        for f in ("pa_context_new", "pa_context_subscribe", "pa_context_get_sink_info_by_name",
+                  "pa_context_set_sink_mute_by_name", "pa_context_set_sink_volume_by_name"):
+            getattr(self.pa, f).restype = C.c_void_p
+        glib.pa_glib_mainloop_new.restype = glib.pa_glib_mainloop_get_api.restype = C.c_void_p
+        self.callbacks = STATE_CB(self.on_state), SINK_CB(self.on_sink), EVENT_CB(self.on_event)
+        self.api = C.c_void_p(glib.pa_glib_mainloop_get_api(C.c_void_p(glib.pa_glib_mainloop_new(None))))
+        self.connect()
+
+    def connect(self):
+        self.context = C.c_void_p(self.pa.pa_context_new(self.api, b"tv-stream-panel"))
+        self.pa.pa_context_set_state_callback(self.context, self.callbacks[0], None)
+        self.pa.pa_context_connect(self.context, None, 0, None)
+
+    def done(self, operation):
+        if operation:
+            self.pa.pa_operation_unref(C.c_void_p(operation))
+
+    def on_state(self, _context, _data):
+        state = self.pa.pa_context_get_state(self.context)
+        if state in (5, 6):   # failed, ended: the sound server went away, so try again until it is back
+            GLib.timeout_add_seconds(2, self.connect)
+        if state == 4:   # ready
+            self.pa.pa_context_set_subscribe_callback(self.context, self.callbacks[2], None)
+            self.done(self.pa.pa_context_subscribe(self.context, 1, None, None))   # 1: outputs only
+            self.ask()
+
+    def on_event(self, _context, _kind, _index, _data):
+        self.ask()
+
+    def ask(self):
+        self.done(self.pa.pa_context_get_sink_info_by_name(self.context, NAME.encode(), self.callbacks[1], None))
+
+    def on_sink(self, _context, info, end, _data):
+        if end or not info:
+            return
+        new = Volume.from_buffer_copy(info.contents.volume), bool(info.contents.mute)
+        if self.volume is None or (self.percent(new[0]), new[1]) != (self.percent(), self.mute):
+            self.volume, self.mute = new
+            self.changed()
+
+    def percent(self, volume=None):
+        volume = volume or self.volume
+        return round(volume.values[0] * 100 / 65536) if volume else None
+
+    def toggle(self):
+        self.done(self.pa.pa_context_set_sink_mute_by_name(self.context, NAME.encode(), int(not self.mute), None, None))
+
+    def step(self, by):
+        if self.volume is None:
+            return
+        value = round(max(0, min(100, self.percent() + by)) * 65536 / 100)
+        volume = Volume(self.volume.channels, (C.c_uint32 * 32)(*[value] * self.volume.channels))
+        self.done(self.pa.pa_context_set_sink_volume_by_name(self.context, NAME.encode(), C.byref(volume), None, None))
+
+
+class Player:
+    """The media player of the TV's browser on D-Bus: found by its process, so never the everyday Firefox."""
+
+    def __init__(self, bus, changed):
+        self.bus, self.changed = bus, changed
+        self.owner, self.status, self.title = None, "", ""
+        bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", None, MPRIS,
+                             Gio.DBusSignalFlags.MATCH_ARG0_NAMESPACE, self.on_name)
+        bus.signal_subscribe(None, "org.freedesktop.DBus.Properties", "PropertiesChanged", PATH, MPRIS + ".Player",
+                             Gio.DBusSignalFlags.NONE, self.on_properties)
+        for name in self.ask("ListNames", None)[0]:
+            if name.startswith(MPRIS + ".firefox"):
+                try:
+                    self.look(self.ask("GetNameOwner", GLib.Variant("(s)", (name,)))[0])
+                except GLib.Error:   # gone again already
+                    pass
+
+    def ask(self, method, args):
+        return self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", method, args,
+                                  None, Gio.DBusCallFlags.NONE, 1000, None).unpack()
+
+    def look(self, owner):
+        try:
+            pid = self.ask("GetConnectionUnixProcessID", GLib.Variant("(s)", (owner,)))[0]
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if PROFILE.encode() not in f.read().split(b"\0"):
+                    return
+        except (GLib.Error, OSError):
+            return
+        self.owner = owner
+        self.bus.call(owner, PATH, "org.freedesktop.DBus.Properties", "GetAll", GLib.Variant("(s)", (MPRIS + ".Player",)),
+                      None, Gio.DBusCallFlags.NONE, 2000, None, self.on_all)
+
+    def on_all(self, bus, result):
+        try:
+            self.take(bus.call_finish(result).unpack()[0])
+        except GLib.Error:
+            pass
+
+    def on_name(self, _bus, _sender, _path, _interface, _signal, args):
+        name, old, new = args.unpack()
+        if old and old == self.owner:
+            self.owner, self.status, self.title = None, "", ""
+            self.changed()
+        if new and name.startswith(MPRIS + ".firefox"):
+            self.look(new)
+
+    def on_properties(self, _bus, sender, _path, _interface, _signal, args):
+        if sender == self.owner:
+            self.take(args.unpack()[1])
+
+    def take(self, values):
+        before = self.status, self.title
+        self.status = values.get("PlaybackStatus", self.status)
+        if "Metadata" in values:
+            self.title = values["Metadata"].get("xesam:title", "")
+        if (self.status, self.title) != before:
+            self.changed()
+
+    def call(self, method, args=None):
+        if self.owner:
+            self.bus.call(self.owner, PATH, MPRIS + ".Player", method, args, None, Gio.DBusCallFlags.NO_AUTO_START, 2000,
+                          None, None)
+        return bool(self.owner)
+
+
+class Panel(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP)
+        self.parts, self.window = {}, None
+
+    def do_activate(self):
+        if self.window:
+            return
+        Gtk.Settings.get_default().props.gtk_icon_theme_name = "Adwaita"   # Papirus lacks the seek icons
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{side}")(14)
+        self.info = Gtk.Label(label="Nothing playing", ellipsize=3, max_width_chars=40, css_classes=["info"])
+        box.append(self.info)
+        for row in ROWS:
+            line = Gtk.Box(spacing=8, homogeneous=True)
+            for command, icon, text in row:
+                image, label = Gtk.Image(icon_name=icon, pixel_size=24), Gtk.Label(label=text)
+                inside = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                inside.append(image)
+                inside.append(label)
+                button = Gtk.Button(child=inside)
+                button.update_property([Gtk.AccessibleProperty.LABEL], [text])
+                button.connect("clicked", lambda _b, c=command: self.press(c))
+                self.parts[command] = (image, label)
+                line.append(button)
+            box.append(line)
+        line = Gtk.Box(spacing=8)
+        self.link = Gtk.Entry(placeholder_text="Paste a link", hexpand=True)
+        self.link.connect("activate", self.open_link)
+        button = Gtk.Button(label="Open on TV")
+        button.connect("clicked", self.open_link)
+        line.append(self.link)
+        line.append(button)
+        box.append(line)
+        self.window = Gtk.ApplicationWindow(application=self, title="TV", child=box, resizable=False)
+        self.window.present()
+        self.sound = Sound(self.show_state)
+        self.player = Player(self.get_dbus_connection(), self.show_state)
+
+    def press(self, command):
+        if command in ("play", "back", "forward"):
+            args = {"play": ("PlayPause",), "back": ("Seek", GLib.Variant("(x)", (-10_000_000,))),
+                    "forward": ("Seek", GLib.Variant("(x)", (10_000_000,)))}[command]
+            if not self.player.call(*args):
+                self.say("Nothing is playing on the TV", error=True)
+        elif command == "mute":
+            self.sound.toggle()
+        elif command in ("louder", "quieter"):
+            self.sound.step(5 if command == "louder" else -5)
+        else:
+            self.run_tv(command)
+
+    def run_tv(self, *args):
+        process = Gio.Subprocess.new([TV, *args], Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE)
+
+        def finished(p, result):
+            err = p.communicate_utf8_finish(result)[2]
+            if not p.get_successful():
+                self.say((err or "that did not work").strip().removeprefix("tv-stream: "), error=True)
+        process.communicate_utf8_async(None, None, finished)
+
+    def open_link(self, _widget):
+        link = self.link.get_text().strip()
+        if not link:
+            return
+        if "://" not in link:
+            link = "https://" + link
+        if not link.startswith(("http://", "https://")):
+            self.say("Only http and https links", error=True)
+            return
+        self.run_tv("open", link)
+        self.link.set_text("")
+
+    def say(self, text, error=False):
+        self.info.set_css_classes(["error" if error else "info"])
+        self.info.set_text(text)
+
+    def show_state(self):
+        if not hasattr(self, "player"):
+            return
+        playing = self.player.status == "Playing"
+        self.parts["play"][0].set_from_icon_name(f"media-playback-{'pause' if playing else 'start'}-symbolic")
+        self.parts["play"][1].set_text("Pause" if playing else "Play")
+        self.parts["mute"][1].set_text("Unmute" if self.sound.mute else "Mute")
+        volume = self.sound.percent()
+        sound = "muted" if self.sound.mute else f"{volume} %" if volume is not None else "no sound output"
+        self.say(f"{self.player.title or 'Nothing playing'}  ·  {sound}")
+
+
+Panel().run()

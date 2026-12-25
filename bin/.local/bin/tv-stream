@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# A browser on the TV: it runs on its own virtual screen (TV) with its own sound output, and Sunshine streams both
+# to Moonlight on the Apple TV. The PC stays free: the stream takes no focus, mouse or keyboard, and the browser's
+# sound never plays on the PC.
+#   tv-stream start [url]    virtual screen, sound output, browser and Sunshine (then open "TV browser" in Moonlight)
+#   tv-stream stop           all of it away again
+#   tv-stream open <url>     open a page in the TV browser
+#   tv-stream show           bring the browser to your workspace, to log in or pick something
+#   tv-stream hide           back to the TV, fullscreen
+#   tv-stream panel          window with buttons for all of this, on workspace 10
+#   tv-stream full           whole TV for the page, without the browser's bars, and back
+#   tv-stream play           pause or go on; back and forward jump 10 s (also Super + the media keys, F11: full)
+#   tv-stream mute           the TV's sound off and on; louder and quieter change it by 5 %
+#   tv-stream pin <1234>     pair a device that shows this PIN in Moonlight
+#   tv-stream status
+#   tv-stream playing        for idle.sh, which locks the TV's picture too: 0 it plays, 1 it doesn't, 2 the TV is off
+#   tv-stream setup          fetch Sunshine into ~/.local/share/tv-stream (once; no root, no package)
+#
+# The Apple TV remote works too: click = play or pause, swipe left or right = 10 s back or forward. Its Play/Pause
+# button and a double Back leave the stream (that is Moonlight).
+#
+# Sunshine runs from its own folder with a small preload (in setup below): it would otherwise make its sound
+# output the default of the whole PC while it streams. It also paces the packets, reads the remote and keeps Sunshine
+# from making virtual input devices. The preload would not load for an installed Sunshine, whose file has capabilities. The firewall has to let the TV in: TCP 47984 47989 48010, UDP 47998-48000.
+
+set -euo pipefail
+# A second one for tests: TV_STREAM_NAME=tv-test TV_STREAM_SCREEN=TVTEST TV_STREAM_PORT=48989 (rules for them by hand).
+N=${TV_STREAM_NAME:-tv-stream} SCREEN=${TV_STREAM_SCREEN:-TV} PORT=${TV_STREAM_PORT:-47989}
+D=${XDG_DATA_HOME:-$HOME/.local/share}/$N
+C=$D/conf
+VERSION=2026.914.233613
+SHA=17eb8c4d823a2693038f40aeeab56943ef0d5d6ace8ac90b3693905b0acbba87
+BROWSER=$N-browser SUNSHINE=$N-sunshine PANEL=$N-panel OUTPUT=$N
+CLASS=tv-browser; [[ $N == tv-stream ]] || CLASS=$N
+WORKSPACE="\"name:${SCREEN,,}\""
+export TV_STREAM_NAME=$N TV_STREAM_SCREEN=$SCREEN TV_STREAM_PORT=$PORT
+
+die() { echo "tv-stream: $*" >&2; exit 1; }
+link() { [[ $1 =~ ^https?:// ]] || die "only http and https links"; }
+up() { systemctl --user is-active --quiet "$1"; }
+dsp() { hyprctl dispatch "$1" >/dev/null; }
+screen() { hyprctl monitors all -j | jq -e 'any(.[]; .name == "'"$SCREEN"'")' >/dev/null; }
+sink() { pactl list short sinks | awk -v n="$OUTPUT" '$2 == n' | grep -q .; }
+windows() { hyprctl clients -j | jq -r '.[] | select(.class == "'"$CLASS"'") | .address'; }
+running() { pgrep -u "$UID" -of "firefox --name $CLASS --profile $D/firefox" >/dev/null; }
+player() {   # player <playerctl command...>: only the TV browser's player, never the everyday Firefox
+    local pid p; pid=$(hyprctl clients -j | jq -r 'first(.[] | select(.class == "'"$CLASS"'") | .pid) // empty')
+    [[ -n $pid ]] || die "the TV browser is not running"
+    for p in $(playerctl -l 2>/dev/null | grep "^firefox" || true); do
+        [[ $(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+            GetConnectionUnixProcessID s "org.mpris.MediaPlayer2.$p") == "u $pid" ]] || continue
+        playerctl -p "$p" "$@"; return
+    done
+    die "nothing is playing on the TV"
+}
+api() {   # api <method> <path> [json]; the login goes in over stdin, not on the command line
+    local token=()
+    [[ $1 == GET ]] || token=(-H "X-CSRF-Token: $(api GET csrf-token | jq -r .csrf_token)")
+    printf 'user = "%s"\n' "$(<"$C/web-login")" |
+        curl -sk --max-time 10 -K - -X "$1" "${token[@]}" -H 'Content-Type: application/json' ${3:+--data "$3"} \
+            "https://127.0.0.1:$((PORT + 1))/api/$2"
+}
+browser() {   # a second call with the same profile opens the page in the running browser
+    local unit=()
+    [[ $1 == first ]] && unit=(--unit="$BROWSER") && shift
+    # node.dont-fallback: should the TV's output ever go away, the browser goes silent, not to the speakers.
+    systemd-run --user --quiet --collect "${unit[@]}" --slice=app.slice -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+        -E MOZ_ENABLE_WAYLAND=1 -E MOZ_APP_REMOTINGNAME="$CLASS" -E PULSE_SINK="$OUTPUT" \
+        -E PULSE_PROP='node.dont-fallback=true node.linger=true' \
+        firefox --name "$CLASS" --profile "$D/firefox" "$@"
+}
+
+setup() {
+    local t; t=$(mktemp -d); trap "rm -rf '$t'" EXIT
+    mkdir -p "$D/lib" "$C" "$D/firefox"
+    curl -fsSL -o "$t/s.zst" "https://github.com/LizardByte/Sunshine/releases/download/v$VERSION/sunshine-$VERSION-1-x86_64.pkg.tar.zst"
+    echo "$SHA  $t/s.zst" | sha256sum -c --quiet
+    mkdir "$t/s" "$t/m"
+    bsdtar -xf "$t/s.zst" -C "$t/s"
+    if [[ ! -e /usr/lib/libminiupnpc.so.21 && ! -e $D/lib/libminiupnpc.so.21 ]]; then
+        local m; m=$(pacman -Sp miniupnpc | tail -1)
+        curl -fsSL -o "$t/m.zst" "$m"; curl -fsSL -o "$t/m.zst.sig" "$m.sig"
+        pacman-key --verify "$t/m.zst.sig" "$t/m.zst" >/dev/null 2>&1 || die "miniupnpc: the signature is wrong"
+        bsdtar -xf "$t/m.zst" -C "$t/m"
+        cp -a "$t"/m/usr/lib/libminiupnpc.so* "$D/lib/"
+    fi
+    # Its files are looked up in /usr/share/sunshine; same length, but in the folder it starts in. The end has to stay
+    # "sunshine", which the program shares with other texts.
+    python3 -I - "$t/s/usr/bin/sunshine" "$t/bin" <<'P'
+import sys
+data = open(sys.argv[1], "rb").read()
+old, new = b"/usr/share/sunshine", b"." + b"/" * 10 + b"sunshine"
+assert len(old) == len(new) and old in data
+open(sys.argv[2], "wb").write(data.replace(old, new))
+P
+    install -m755 "$t/bin" "$D/sunshine-bin"
+    rm -rf "$D/sunshine"; cp -r "$t/s/usr/share/sunshine" "$D/sunshine"
+    gcc -shared -fPIC -O2 -Wall -o "$D/lib/nodefault.so" -x c - -lpulse -lcrypto <<'N'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/udp.h>
+#include <openssl/evp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <pulse/pulseaudio.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+/* Sunshine makes its own sound output the system default while it streams. This keeps the default as it is
+ * and answers "done" (from the main loop, as the real call would), by asking for the current state instead. */
+struct job { pa_context_success_cb_t cb; void *data; };
+static void answered(pa_context *c, const pa_server_info *i, void *u) {
+    struct job *j = u; (void) i;
+    if (j->cb) j->cb(c, 1, j->data);
+    free(j);
+}
+pa_operation *pa_context_set_default_sink(pa_context *c, const char *name, pa_context_success_cb_t cb, void *data) {
+    struct job *j = malloc(sizeof *j); (void) name;
+    if (!j) return NULL;
+    j->cb = cb; j->data = data;
+    return pa_context_get_server_info(c, answered, j);
+}
+// Sunshine sends each frame as one burst at gigabit speed. A slower link on the way (100 Mbit) loses the end of every
+// burst, and then no frame is ever complete. So: refuse its one-call burst, which makes it use sendmmsg, and spread that.
+enum { GROUP = 4, MBIT = 60 };
+ssize_t sendmsg(int fd, const struct msghdr *m, int flags) {
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(m); c; c = CMSG_NXTHDR((struct msghdr *)m, c))
+        if (c->cmsg_level == SOL_UDP && c->cmsg_type == UDP_SEGMENT) { errno = EIO; return -1; }
+    return syscall(SYS_sendmsg, fd, m, flags);
+}
+int sendmmsg(int fd, struct mmsghdr *v, unsigned n, int flags) {
+    static _Thread_local long long next;   // when the link is free again, in ns
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    long long now = t.tv_sec * 1000000000LL + t.tv_nsec;
+    if (next < now) next = now;
+    if (next > now + 100000000) next = now + 100000000;   // more than the link takes: lose some, never fall behind
+    t.tv_sec = next / 1000000000; t.tv_nsec = next % 1000000000;
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, 0) == EINTR);
+    int sent = syscall(SYS_sendmmsg, fd, v, n < GROUP ? n : GROUP, flags);   // the caller comes back for the rest
+    for (int i = 0; i < sent; i++) next += (v[i].msg_len + 46) * 8000LL / MBIT;
+    return sent;
+}
+// Sunshine makes a virtual mouse, keyboard, touchscreen and pen even with all input off. No way in for it, so there are none.
+static int input_device(const char *path) {
+    return path && (!strcmp(path, "/dev/uinput") || !strcmp(path, "/dev/uhid"));
+}
+#define OPEN(name) int name(const char *path, int flags, ...) { \
+    static int (*real)(const char *, int, ...); \
+    va_list v; va_start(v, flags); mode_t mode = flags & (O_CREAT | __O_TMPFILE) ? va_arg(v, mode_t) : 0; va_end(v); \
+    if (input_device(path)) { errno = EACCES; return -1; } \
+    if (!real) real = dlsym(RTLD_NEXT, #name); \
+    return real(path, flags, mode); }
+OPEN(open)
+OPEN(open64)
+/* The Apple TV remote. Moonlight sends it as a mouse: a click or tap on the touch surface as the left button, a swipe
+ * as movement. Mouse and keyboard are off in Sunshine, so nothing of it reaches the PC; this reads the messages where
+ * they are decrypted and turns them into tv-stream commands: click = play, swipe left or right = back, forward.
+ * Moonlight always lets go after 100 ms; a resting finger also sends "button down", but holds it for longer. */
+struct act { int kind, x, y; long long ms; };   // kind: 7 moved, 8 button down, 9 button up
+static int acts[2] = { -1, -1 };
+static long long ms_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+static void command(char *what) {
+    extern char **environ;
+    char *cmd = getenv("TV_STREAM_CMD"), *env[256];
+    int n = 0;
+    pid_t pid;
+    if (!cmd) return;
+    for (char **e = environ; *e && n < 255; e++) if (strncmp(*e, "LD_", 3)) env[n++] = *e;
+    env[n] = NULL;
+    if (!posix_spawn(&pid, cmd, NULL, NULL, (char *[]) { cmd, what, NULL }, env)) waitpid(pid, NULL, 0);
+}
+static void *remote(void *none) {
+    struct act a;
+    struct pollfd p = { acts[0], POLLIN, 0 };
+    long long down = 0, last = 0;
+    int x = 0, y = 0, moving = 0;
+    for (;;) {
+        int n = poll(&p, 1, moving ? 200 : -1);   // a pause of 200 ms ends a swipe
+        if (n < 0) continue;
+        if (n == 0) {
+            if (abs(x) >= 250 && abs(x) > 2 * abs(y)) command(x > 0 ? "forward" : "back");   // of 1280 across
+            x = y = moving = 0;
+            continue;
+        }
+        if (read(acts[0], &a, sizeof a) != sizeof a) continue;
+        if (a.kind == 7) { x += a.x; y += a.y; moving = 1; }
+        else if (a.kind == 8) down = a.ms;
+        else {
+            if (down && a.ms - down <= 200 && a.ms - last > 500) { last = a.ms; command("play"); }   // one click can come twice
+            down = 0; x = y = moving = 0;
+        }
+    }
+    return none;
+}
+__attribute__((constructor)) static void remote_start(void) {
+    pthread_t t;
+    if (getenv("TV_STREAM_CMD") && !pipe2(acts, 02004000 /* O_CLOEXEC | O_NONBLOCK */) &&
+        pthread_create(&t, NULL, remote, NULL)) acts[1] = -1;
+}
+static _Thread_local unsigned char msg[20];
+static _Thread_local int msg_len;
+int EVP_DecryptUpdate(EVP_CIPHER_CTX *c, unsigned char *out, int *outl, const unsigned char *in, int inl) {
+    static int (*real)(EVP_CIPHER_CTX *, unsigned char *, int *, const unsigned char *, int);
+    if (!real) real = dlsym(RTLD_NEXT, "EVP_DecryptUpdate");
+    int ok = real(c, out, outl, in, inl);
+    msg_len = 0;
+    // 0x0206 is input: type and length (2 + 2), then size (4), kind (4) and the data
+    if (ok == 1 && out && *outl >= 13 && *outl < 64 && out[0] == 0x06 && out[1] == 0x02)
+        memcpy(msg, out, msg_len = *outl < 20 ? *outl : 20);
+    return ok;
+}
+int EVP_DecryptFinal_ex(EVP_CIPHER_CTX *c, unsigned char *out, int *outl) {   // only now it is known to be genuine
+    static int (*real)(EVP_CIPHER_CTX *, unsigned char *, int *);
+    if (!real) real = dlsym(RTLD_NEXT, "EVP_DecryptFinal_ex");
+    int ok = real(c, out, outl), n = msg_len;
+    msg_len = 0;
+    if (ok != 1 || !n || acts[1] < 0 || msg[9] || msg[10] || msg[11]) return ok;
+    struct act a = { msg[8], 0, 0, ms_now() };
+    if (a.kind == 7 && n >= 16) { a.x = (int16_t)(msg[12] << 8 | msg[13]); a.y = (int16_t)(msg[14] << 8 | msg[15]); }
+    else if ((a.kind != 8 && a.kind != 9) || msg[12] != 1) return ok;
+    if (write(acts[1], &a, sizeof a) < 0) { }   // full: drop it, never hold the stream up
+    return ok;
+}
+N
+    cat >"$D/firefox/user.js" <<'J'
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.page", 3);
+user_pref("browser.startup.homepage", "about:home");
+user_pref("browser.sessionstore.max_resumed_crashes", -1);
+user_pref("browser.sessionstore.interval", 5000);
+user_pref("browser.link.open_newwindow.override.external", 1);
+user_pref("media.eme.enabled", true);
+user_pref("media.autoplay.default", 0);
+J
+    config
+    [[ -f $C/web-login ]] || (umask 077; echo "tv:$(openssl rand -hex 16)" >"$C/web-login")
+    local user pass; IFS=: read -r user pass <"$C/web-login"
+    (cd "$D" && LD_LIBRARY_PATH=$D/lib XDG_CONFIG_HOME=$C ./sunshine-bin "$C/sunshine.conf" --creds "$user" "$pass" >/dev/null)
+    echo "Sunshine $VERSION is in $D"
+}
+
+config() {
+    echo '{"env":{},"apps":[{"name":"TV browser","image-path":"box.png"}]}' >"$C/apps.json"
+    cat >"$C/sunshine.conf" <<S
+sunshine_name = $(uname -n)
+capture = wlr
+port = $PORT
+output_name = $SCREEN
+audio_sink = $OUTPUT
+encoder = nvenc
+hevc_mode = 1
+av1_mode = 1
+packetsize = 1024
+max_bitrate = 40000
+keyboard = disabled
+mouse = disabled
+controller = disabled
+upnp = disabled
+system_tray = disabled
+address_family = ipv4
+origin_web_ui_allowed = pc
+file_apps = $C/apps.json
+file_state = $C/state.json
+credentials_file = $C/credentials.json
+pkey = $C/key.pem
+cert = $C/cert.pem
+log_path = $C/sunshine.log
+S
+}
+
+panel() {
+    up "$PANEL" || systemd-run --user --quiet --collect --unit="$PANEL" --slice=app.slice \
+        -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -E HYPRLAND_INSTANCE_SIGNATURE="$HYPRLAND_INSTANCE_SIGNATURE" -E GDK_BACKEND=wayland \
+        -E TV_STREAM_NAME="$N" -E TV_STREAM_SCREEN="$SCREEN" -E TV_STREAM_PORT="$PORT" \
+        "$(dirname "$(realpath "$0")")/tv-stream-panel"
+}
+start() {
+    [[ -x $D/sunshine-bin ]] || die "run tv-stream setup first"
+    [[ -z ${1:-} ]] || link "$1"
+    trap 'echo "tv-stream: not everything came up; tv-stream stop clears it away" >&2' ERR
+    local default; default=$(pactl get-default-sink)
+    screen || hyprctl output create headless "$SCREEN" >/dev/null
+    for _ in {1..30}; do screen && break; sleep 0.1; done
+    screen || die "the virtual screen did not come up; tv-stream stop clears the rest away"
+    if ! sink; then
+        pactl load-module module-null-sink sink_name="$OUTPUT" sink_properties=device.description=TV rate=48000 channels=2 >/dev/null
+        pactl set-sink-mute "$OUTPUT" 0; pactl set-sink-volume "$OUTPUT" 100%   # the last ones would be remembered
+    fi
+    [[ $(pactl get-default-sink) == "$default" ]] || pactl set-default-sink "$default"
+    if running; then [[ -z ${1:-} ]] || browser "$1"; else
+        browser first ${1:+"$1"}   # comes back with its last pages and logins
+        for _ in {1..50}; do [[ -n $(windows) ]] && break; sleep 0.2; done
+        [[ -z $(windows) ]] || move "$WORKSPACE" 2
+    fi
+    # After the screen: Sunshine looks for it once, when it starts.
+    if ! up "$SUNSHINE"; then
+        systemd-run --user --quiet --collect --unit="$SUNSHINE" -p WorkingDirectory="$D" -p Nice=5 -p LimitCORE=0 \
+            -E LD_LIBRARY_PATH="$D/lib" -E LD_PRELOAD="$D/lib/nodefault.so" -E XDG_CONFIG_HOME="$C" \
+            -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -E HYPRLAND_INSTANCE_SIGNATURE="$HYPRLAND_INSTANCE_SIGNATURE" \
+            -E TV_STREAM_CMD="$(realpath "$0")" -E TV_STREAM_NAME="$N" -E TV_STREAM_SCREEN="$SCREEN" -E TV_STREAM_PORT="$PORT" \
+            "$D/sunshine-bin" "$C/sunshine.conf"
+    fi
+    for _ in {1..40}; do curl -s --max-time 1 -o /dev/null http://127.0.0.1:$PORT/serverinfo && break; sleep 0.25; done
+    up "$SUNSHINE" || die "Sunshine did not start, see $C/sunshine.log; tv-stream stop clears the rest away"
+    panel
+    echo 'Ready: open "TV browser" in Moonlight. tv-stream show brings the browser here, tv-stream stop ends it.'
+}
+
+stop() {
+    # The browser first, so it has no moment without its output.
+    local u   # one by one: with a unit that is not there, systemctl would stop none of them
+    for u in "$PANEL" "$BROWSER" "$SUNSHINE"; do systemctl --user stop "$u" 2>/dev/null || true; done
+    pkill -u "$UID" -f "firefox --name $CLASS --profile $D/firefox" || true   # one without its unit
+    for _ in {1..100}; do running || break; sleep 0.1; done
+    { pactl list short modules | awk -v n="sink_name=$OUTPUT" '{ for (i = 2; i <= NF; i++) if ($i == n) print $1 }' | while read -r m; do pactl unload-module "$m"; done; } || true
+    if screen; then hyprctl output remove "$SCREEN" >/dev/null; fi
+    echo "Stopped."
+}
+
+move() {   # move <workspace lua value> <fullscreen 0|2>
+    local a found=
+    for a in $(windows); do
+        found=1
+        dsp "hl.dsp.window.fullscreen_state({ internal = 0, client = 0, window = \"address:$a\" })"
+        dsp "hl.dsp.window.move({ workspace = $1, follow = false, window = \"address:$a\" })"
+        [[ $2 == 0 ]] || dsp "hl.dsp.window.fullscreen_state({ internal = $2, client = $2, window = \"address:$a\" })"
+    done
+    [[ -n $found ]] || die "the TV browser has no window; tv-stream start"
+}
+
+case ${1:-} in
+start) start "${2:-}" ;;
+stop) stop ;;
+open)
+    running || die "not running; tv-stream start <url>"
+    [[ -n ${2:-} ]] || die "tv-stream open <url>"
+    link "$2"
+    (player pause) >/dev/null 2>&1 || true   # should Firefox add a tab, the old page must not go on under it
+    browser "$2" ;;
+show)
+    move "$(hyprctl activeworkspace -j | jq .id)" 0
+    dsp "hl.dsp.focus({ window = \"address:$(windows | head -1)\" })"
+    echo "tv-stream hide sends it back to the TV" ;;
+hide) screen || die "not running"; move "$WORKSPACE" 2 ;;
+full)
+    a=$(windows | head -1); [[ -n $a ]] || die "the TV browser is not running"
+    now=$(hyprctl clients -j | jq --arg a "$a" '.[] | select(.address == $a) | .fullscreenClient')
+    dsp "hl.dsp.window.fullscreen_state({ internal = 2, client = $((now == 2 ? 0 : 2)), window = \"address:$a\" })" ;;
+play) player play-pause ;;
+back) player position 10- ;;
+forward) player position 10+ ;;
+mute) pactl set-sink-mute "$OUTPUT" toggle ;;
+quieter) pactl set-sink-volume "$OUTPUT" -5% ;;
+louder)
+    v=$(pactl get-sink-volume "$OUTPUT" | grep -oE '[0-9]+%' | head -1)
+    pactl set-sink-volume "$OUTPUT" "$((${v%\%} > 95 ? 100 : ${v%\%} + 5))%" ;;
+pin)
+    [[ ${2:-} =~ ^[0-9]{4}$ ]] || die "tv-stream pin <four digits>"
+    id=$(api GET pin | jq -r '.pairings[-1].id // empty')
+    [[ -n $id ]] || die "no device is asking to pair; select the PC in Moonlight first"
+    api POST pin "$(jq -nc --arg p "$2" --arg i "$id" --arg n "${3:-Apple TV}" '{pin: $p, pairing_id: $i, name: $n}')" |
+        jq -e '.status == true' >/dev/null || die "the PIN was not accepted"
+    echo "Paired." ;;
+status)
+    for u in "$BROWSER" "$SUNSHINE"; do echo "$u: $(systemctl --user is-active "$u" || true)"; done
+    echo "screen $SCREEN: $(screen && echo there || echo none), sound output: $(sink && echo there || echo none), default: $(pactl get-default-sink)" ;;
+playing)
+    running || exit 2
+    [[ $(player status 2>/dev/null) == Playing ]] ;;
+panel) panel; echo "The buttons are on workspace 10" ;;
+setup) setup ;;
+*) sed -n '2,/^#   tv-stream setup/s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

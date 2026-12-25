@@ -206,3 +206,11 @@ hl.bind("XF86AudioNext",  hl.dsp.exec_cmd("playerctl next"),       { locked = tr
 hl.bind("XF86AudioPause", hl.dsp.exec_cmd("playerctl play-pause"), { locked = true })
 hl.bind("XF86AudioPlay",  hl.dsp.exec_cmd("playerctl play-pause"), { locked = true })
 hl.bind("XF86AudioPrev",  hl.dsp.exec_cmd("playerctl previous"),   { locked = true })
+
+-- The same keys with SUPER are for the browser on the TV (tv-stream); they do nothing while it is off.
+for key, command in pairs({
+    XF86AudioPlay = "play", XF86AudioPrev = "back", XF86AudioNext = "forward", F11 = "full",
+    XF86AudioMute = "mute", XF86AudioRaiseVolume = "louder", XF86AudioLowerVolume = "quieter",
+}) do
+    hl.bind("SUPER + " .. key, hl.dsp.exec_cmd("~/.local/bin/tv-stream " .. command), { description = "TV: " .. command })
+end

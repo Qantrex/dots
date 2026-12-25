@@ -68,6 +68,29 @@ hl.window_rule({
     workspace = ws.agent .. " silent",
 })
 
+-- The browser on the TV (~/.local/bin/tv-stream) opens on its virtual screen and never takes the focus.
+-- Its window with the buttons goes to workspace 10.
+hl.window_rule({
+    name  = "tv-browser",
+    match = { class = "^(tv-browser)$" },
+
+    workspace        = ws.tv .. " silent",
+    fullscreen_state = "2 2",
+    no_initial_focus = true,
+    suppress_event   = "activate activatefocus maximize",
+})
+hl.window_rule({
+    name  = "tv-panel",
+    match = { class = "^(local.tvstream.Panel)$" },
+
+    workspace        = "10 silent",
+    float            = true,
+    center           = true,
+    opacity          = "1 override 1 override",
+    no_initial_focus = true,
+    suppress_event   = "activate activatefocus",
+})
+
 -- The throwaway browser for dubious links (~/.local/bin/dubious): a thick white border that no page
 -- inside can draw or hide, so it is never mistaken for the normal Firefox.
 hl.window_rule({

@@ -12,8 +12,9 @@
 # only pc-guard or an armed `night on --from` may put it to sleep (Homelab/AI-Node.md). Before 2026-11-04 the
 # battery check below read "no AC adapter" as "on battery", so the PC suspended
 # after 15 idle minutes, even in the middle of an Ollama request. On the PC:
-#   5:00   `away --idle`              lock + quiet mode (pc-quiet)
-#   5:30   screens off               (not AGENT, the virtual screen Claude's Chrome lives on)
+#   5:00   `away --idle`              lock + quiet mode (pc-quiet); while tv-stream shows something on the TV
+#                                     only once that has been paused for 5 minutes: the lock covers the TV too
+#   5:30   screens off               (not the virtual ones: AGENT for Claude's Chrome, TV for tv-stream)
 # The PC keeps hyprlock until the Quickshell lock has passed its check there: the check writes
 # ~/.local/state/agentic/lock-checked, and from then on `away` and the lock event use agentic-lock
 # (agentic-os.md, stage 3). `away` runs in the background like the laptop's lock: it waits for the unlock,
@@ -40,6 +41,7 @@
 #                     5 minutes (2026-12-22: it looked once, so a charger pulled or music ending later left the
 #                     laptop on until it was empty)
 #   idle.sh suspend-stop   input came: that step ends
+#   idle.sh lock      the PC's 5-minute step (see above); lock-stop: input came, it no longer waits
 #   idle.sh screens-off    every real screen off
 #   idle.sh before-sleep   lock and wait until the lock is up
 
@@ -52,17 +54,19 @@ readonly LOCK="$HOME/.local/bin/agentic-lock"
 dpms() { printf "hyprctl dispatch 'hl.dsp.dpms({ action = \"%s\" })' >/dev/null" "$1"; }
 
 readonly WAITING="${XDG_RUNTIME_DIR:-/tmp}/idle-suspend.pid"
+readonly LOCKING="${XDG_RUNTIME_DIR:-/tmp}/idle-lock.pid"
 readonly POWER="${IDLE_POWER_DIR:-/sys/class/power_supply}"     # tests set these two
 readonly RETRY="${IDLE_RETRY:-300}"
 
-# End a waiting suspend step, if one runs. The command line is checked, so a reused pid is never hit.
-suspend_stop() {
+# End a waiting suspend or lock step, if one runs. The command line is checked, so a reused pid is never hit.
+waiting_stop() {   # waiting_stop <pid file> <step>
     local pid
-    pid=$(cat "$WAITING" 2>/dev/null) || return 0
-    rm -f "$WAITING"
-    [[ $pid =~ ^[0-9]+$ ]] && tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'idle\.sh suspend ' && kill "$pid"
+    pid=$(cat "$1" 2>/dev/null) || return 0
+    rm -f "$1"
+    [[ $pid =~ ^[0-9]+$ ]] && tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q "idle\.sh $2 " && kill "$pid"
     return 0
 }
+suspend_stop() { waiting_stop "$WAITING" suspend; }
 
 case "${1:-start}" in
     start)
@@ -76,7 +80,7 @@ case "${1:-start}" in
                 pc_lock="$LOCK &"; pc_sleep="$0 before-sleep"
             fi
             exec swayidle -w \
-                timeout 300 "$HOME/.local/bin/away --idle &" \
+                timeout 300 "$0 lock" resume "$0 lock-stop" \
                 timeout 330 "$0 screens-off" resume "$(dpms on)" \
                 before-sleep "$pc_sleep" \
                 after-resume "$(dpms on)" \
@@ -90,6 +94,27 @@ case "${1:-start}" in
             before-sleep "$0 before-sleep" \
             after-resume "$(dpms on)" \
             lock "$LOCK &"
+        ;;
+    lock)
+        waiting_stop "$LOCKING" lock
+        (
+            quiet=0
+            while ((quiet < 10)); do
+                "$HOME/.local/bin/tv-stream" playing
+                case $? in
+                    0) quiet=0 ;;
+                    1) quiet=$((quiet + 1)) ;;
+                    *) break ;;   # the TV is off
+                esac
+                sleep "${IDLE_TV:-30}"
+            done
+            rm -f "$LOCKING"
+            exec "$HOME/.local/bin/away" --idle   # no longer this script, so the unlock does not end it
+        ) >/dev/null 2>&1 &
+        echo $! >"$LOCKING"
+        ;;
+    lock-stop)
+        waiting_stop "$LOCKING" lock
         ;;
     before-sleep)
         # Lock, then wait (at most 3 s) until the compositor has confirmed it: the Quickshell lock logs
@@ -126,7 +151,8 @@ case "${1:-start}" in
         ;;
     screens-off)
         # Not AGENT: Claude's Chrome draws there, and its screenshots stall while that screen is off.
-        mapfile -t screens < <(hyprctl monitors -j 2>/dev/null | jq -r '.[].name | select(. != "AGENT")' 2>/dev/null)
+        # Not TV: the picture tv-stream sends to the television.
+        mapfile -t screens < <(hyprctl monitors -j 2>/dev/null | jq -r '.[].name | select(. != "AGENT" and . != "TV")' 2>/dev/null)
         if ((${#screens[@]})); then
             for s in "${screens[@]}"; do
                 hyprctl dispatch "hl.dsp.dpms({ action = \"off\", monitor = \"$s\" })" >/dev/null
@@ -136,7 +162,7 @@ case "${1:-start}" in
         fi
         ;;
     *)
-        echo "usage: ${0##*/} [suspend|suspend-stop|screens-off|before-sleep]" >&2
+        echo "usage: ${0##*/} [lock|lock-stop|suspend|suspend-stop|screens-off|before-sleep]" >&2
         exit 2
         ;;
 esac
