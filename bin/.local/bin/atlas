@@ -671,7 +671,7 @@ def thread_items():
                           "detail": f"thread questions {name}", "since": q.get("asked"), "name": name,
                           "key": f"thread:{name}:{q.get('round') or q.get('asked')}", "at": when(q.get("asked"))})
         elif fm.get("needs"):          # a silent thread (report: none) shows only that it needs the owner
-            what = "needs you" if fm.get("report") == "none" else fm["needs"]
+            what = "needs you" if fm.get("report") in ("none", "brief") else fm["needs"]
             if len(what) > 240:            # kept whole in the state file
                 what = what[:210].rstrip() + f" (…, thread show {name})"
             items.append({"source": "thread", "level": "needs", "text": f"{name}: {what}",
@@ -685,7 +685,7 @@ def thread_items():
                 p = {}
             if p.get("state") == "working" and float(p.get("at") or 0) > at["ts"]:
                 continue                # it was resumed after all
-            line = "" if fm.get("report") == "none" else " ".join(str(p.get("detail") or "").split())[:160]
+            line = "" if fm.get("report") in ("none", "brief") else " ".join(str(p.get("detail") or "").split())[:160]
             items.append({"source": "thread", "level": "parked", "since": at["ts"],
                           "text": f"{name}: parked since {datetime.fromtimestamp(at['ts']):%a %m-%d %H:%M} at "
                                   f"{at.get('detail')}" + (f": {line}" if line else ""),
@@ -731,7 +731,7 @@ def peer_items():
         fm = frontmatter(f)
         if (host == socket.gethostname() or not re.fullmatch(r"[A-Za-z0-9.-]+", host)
                 or not re.fullmatch(r"[a-z0-9-]+", name) or fm.get("status") in ("archived", "moved")
-                or fm.get("report") == "none" or fm.get("home") not in (None, "", host)):
+                or fm.get("report") in ("none", "brief") or fm.get("home") not in (None, "", host)):
             continue
         try:
             q = json.load(open(f[:-3] + ".questions.json", encoding="utf-8"))

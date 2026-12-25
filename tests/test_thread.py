@@ -3051,6 +3051,48 @@ class ProfileTest(unittest.TestCase):
         r = subprocess.run([sys.executable, THREAD, "send", "main", "hello"], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 5)
 
+    def test_a_brief_thread_says_its_state_and_nothing_else(self):
+        self.silent_state(progress="5/5 secret plan")
+        p = os.path.join(self.e.threads, "quiet.md")
+        text = open(p).read().replace("report: none", "report: brief")
+        open(p, "w").write(text)
+        row = [t for t in json.loads(self.e.run("list", "--json")) if t["name"] == "quiet"][0]
+        self.assertNotIn("progress", row)
+        self.assertEqual((row["step"], row["next"]), (None, ""))
+        tp = self.e.transcript("s-quiet", [prompt(30), answer(5, "Found the secret in /tmp/loot.txt")])
+        self.assertEqual(self.e.run("signal", "quiet", "--transcript", tp), "done\t5/5\tsilent\n")
+        self.assertFalse(os.path.exists(self.calls))                 # done before this turn: no news
+        self.e.run("step", "quiet", "5/5", "secret plan")
+        self.e.run("signal", "quiet")                                # a look by hand is not a stop
+        self.assertFalse(os.path.exists(self.calls))
+        self.e.run("signal", "quiet", "--transcript", tp)
+        self.assertEqual(open(self.calls).read(), "add info thread 'quiet': done (private thread)\n")
+        self.assertFalse(os.path.exists(os.path.join(self.e.dir, "Notes", "Results")))
+        with open(os.path.join(self.bin, "desk"), "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(self.bin, "desk"), 0o755)
+        subprocess.run([sys.executable, THREAD, "needs", "say yes to the secret plan"], capture_output=True, check=True,
+                       env=dict(self.e.env, AGENTIC_THREAD="quiet", AGENTIC_SILENT="1"))
+        self.assertEqual(open(self.calls).read().splitlines()[1:], ["add info thread 'quiet': needs the owner, who was told (private thread)"])
+        self.assertIn("s-quiet", self.e.run("silent-sessions"))      # its prompts stay out of journal and atlas
+        self.assertNotEqual(self.run_rc("ask", "quiet", stdin=json.dumps(ROUND)).returncode, 0)
+        send = lambda: subprocess.run([sys.executable, THREAD, "send", "main", "hello"], capture_output=True, text=True,
+                                      env=dict(self.e.env, AGENTIC_THREAD="quiet", AGENTIC_SILENT="1")).returncode
+        self.assertEqual(send(), 2)                                  # allowed, only no main chat runs here
+        open(p, "w").write(text.replace("report: brief", "report: none"))
+        self.assertEqual(send(), 5)
+
+    def test_a_brief_thread_starts_as_private_as_a_silent_one(self):
+        self.profile("half", f"model: haiku\nfolder: {self.e.dir}\nreport: brief")
+        self.assertEqual(self.run_rc("profiles").returncode, 0)
+        self.assertIn(", brief)", self.e.run("start", "half"))
+        args = self.launched("half")
+        self.assertEqual(args[args.index("--disallowedTools") + 1], "SendMessage,Agent(reviewer)")
+        rules = args[args.index("--append-system-prompt") + 1]
+        self.assertIn("private but not secret", rules)
+        self.assertNotIn("You are silent", rules)
+        self.assertIn("AGENTIC_SILENT", open(os.path.join(self.e.threads, ".run", "half.sh")).read())
+
     def launched(self, name):
         """The claude arguments of the last launch of <name> (from its run script)."""
         script = open(os.path.join(self.e.threads, ".run", name + ".sh")).read()
