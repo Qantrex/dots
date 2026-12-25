@@ -100,10 +100,10 @@ case "${1:-start}" in
         (
             quiet=0
             while ((quiet < 10)); do
-                "$HOME/.local/bin/tv-stream" playing
+                timeout -k 2 10 "$HOME/.local/bin/tv-stream" playing
                 case $? in
                     0) quiet=0 ;;
-                    1) quiet=$((quiet + 1)) ;;
+                    1 | 124 | 137) quiet=$((quiet + 1)) ;;   # paused, or no answer in time
                     *) break ;;   # the TV is off
                 esac
                 sleep "${IDLE_TV:-30}"
