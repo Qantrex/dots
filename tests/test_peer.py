@@ -368,6 +368,46 @@ class PeerHubTest(unittest.TestCase):
         self.peer(self.b, "collect", "--all")
         self.assertEqual(self.inbox(self.b), ["later"])
 
+    def test_a_file_that_cannot_be_moved_stays_on_the_hub(self):
+        src = self.make("f.txt", "precious\n")
+        self.assertEqual(self.peer(self.a, "put", "b-host", src, mode="down").returncode, 0)
+        d = os.path.join(self.b, "Downloads", "from-a-host")
+        os.makedirs(d)
+        os.chmod(d, 0o500)                                  # stands for a full disk or a name too long
+        try:
+            r = self.peer(self.b, "collect", "--all")
+        finally:
+            os.chmod(d, 0o700)
+        self.assertNotIn("sha256 ok", r.stdout)
+        self.assertEqual((self.inbox(self.b), len(self.waiting("b-host"))), ([], 1))
+        self.peer(self.b, "collect", "--all")
+        self.assertEqual((os.listdir(d), self.waiting("b-host")), (["f.txt"], []))
+
+    def test_a_host_that_does_not_collect_holds_up_no_other(self):
+        for host in ("a-typo", "b-host"):
+            box = os.path.join(self.a, "state", "peer", "outbox", host)
+            os.makedirs(box)
+            with open(os.path.join(box, "a-host-1797538204000000001"), "w") as f:
+                f.write("for " + host)
+        self.peer(self.a, "collect", "--all", mode="down")
+        self.assertEqual(len(self.waiting("b-host")), 1)
+        self.assertEqual(len(os.listdir(os.path.join(self.a, "state", "peer", "outbox", "a-typo"))), 1)
+
+    def test_two_collects_at_once_take_a_file_once(self):
+        self.peer(self.a, "put", "b-host", self.make("f.txt", "x\n"), mode="down")
+        slow = os.path.join(self.dir, "slow")
+        os.makedirs(slow)
+        with open(os.path.join(slow, "sha256sum"), "w") as f:        # a second collect runs while the first checks
+            f.write('#!/bin/sh\nif [ "$1" = -c ] && mkdir "%s/once" 2>/dev/null; then '
+                    '"%s/.local/bin/peer" collect --all </dev/null >&2; fi\nexec %s "$@"\n'
+                    % (slow, self.b, shutil.which("sha256sum")))
+        os.chmod(os.path.join(slow, "sha256sum"), 0o755)
+        self.peer(self.b, "collect", "--all", PATH=slow + os.pathsep + self.env[self.b]["PATH"])
+        self.assertTrue(os.path.isdir(os.path.join(slow, "once")))
+        got = self.inbox(self.b)
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("sha256 ok", got[0])
+
 
 if __name__ == "__main__":
     unittest.main()

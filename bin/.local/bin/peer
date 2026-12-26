@@ -256,7 +256,9 @@ accept() {
             if [[ $name == ?*.* ]]; then stem=${name%.*} ext=.${name##*.}; fi
             i=2
             while [ -e "$dest" ] || [ -L "$dest" ]; do dest="$dir/$stem ($i)$ext"; i=$((i + 1)); done
-            mv -n "$d/files/$name" "$dest"
+            # errexit is off in here: a move that failed (disk full, no right to write) must not lose the file.
+            mv -n "$d/files/$name" "$dest" && [ ! -e "$d/files/$name" ] || {
+                echo "peer: could not move '$name' from $from to ${dir/#$HOME/\~}; it is tried again" >&2; return 1; }
             line="$name from $from: $n file(s), $(du -sh "$dest" | cut -f1), sha256 ok, in ${dest/#$HOME/\~}"
             rm -rf "$d"
             mark_seen "$id"
@@ -299,7 +301,8 @@ collect_hub() {
     return "$rc"
 }
 
-# Messages kept in the outbox here go to the hub once it is reachable, so this machine can go off.
+# Messages kept in the outbox here go to the hub once it is reachable, so this machine can go off. A host that
+# doesn't collect there (9) keeps its own and holds up no other; anything else means the hub is away.
 flush_outbox() {
     local d f host id
     for d in "$OUTBOX"/*/; do
@@ -308,7 +311,7 @@ flush_outbox() {
         for f in "$d"*; do
             [ -f "$f" ] && [[ $f != *.tmp ]] || continue
             id=$(basename "$f"); id_ok "$id" || continue
-            hub_drop_text "$host" "$id" "${id%-*}" < "$f" 2> /dev/null || return 0
+            hub_drop_text "$host" "$id" "${id%-*}" < "$f" 2> /dev/null || { [ $? = 9 ] && continue 2; return 0; }
             rm -f "$f"
         done
     done
@@ -480,6 +483,10 @@ case $cmd in
         [ $# -eq 1 ] || usage 1
         if [ "$1" = --all ]; then
             rc=0
+            # One at a time: a second one would clear the parts the first is still checking.
+            mkdir -p "$STATE"
+            exec {lock}> "$STATE/collect.lock"
+            flock -n "$lock" || { echo "peer: another collect is running here" >&2; exit 0; }
             flush_outbox
             collect_hub || rc=1
             [ -f "$CONF" ] || exit "$rc"
