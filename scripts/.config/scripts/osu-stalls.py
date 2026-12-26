@@ -96,10 +96,26 @@ def used(old, new, n=6):
     return [dict(ms=a, faults=b, name=c, id=d) for a, b, c, d in sorted(rows, reverse=True)[:n]]
 
 
+def newest_log():
+    """logs are named after the second they were made in"""
+    return max(glob.glob(LOGS), key=lambda p: int(os.path.basename(p).split(".")[0]), default=None)
+
+
+def ready(pid):
+    """osu! has its own log and all its threads, which takes it a few seconds after the start"""
+    boot = int(read("/proc/stat").split("btime ")[1].split()[0])
+    try:
+        began = boot + int(read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()[19]) / TICK
+    except (IndexError, ValueError):
+        return False
+    log = newest_log()
+    return time.time() - began > 10 and bool(log) and int(os.path.basename(log).split(".")[0]) >= began - 2
+
+
 class Log:
     """follows osu!'s newest log to know whether a map is running"""
     def __init__(self):
-        self.path, self.pos, self.playing = max(glob.glob(LOGS), key=os.path.getmtime), 0, False
+        self.path, self.pos, self.playing = newest_log(), 0, False
         self.poll()
 
     def poll(self):
@@ -257,6 +273,6 @@ if __name__ == "__main__":
         sys.exit()
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     while True:
-        if pid := find("osu!"):
+        if (pid := find("osu!")) and ready(pid):
             record(pid)
         time.sleep(5)
