@@ -7,6 +7,7 @@ Run: python3 tests/test_lead.py
 Everything runs in a throwaway HOME and XDG folders with temp git repos and a bare repo as the remote; pushes
 are `git push --dry-run`, which runs the pre-push hook. `thread` is a stand-in script on PATH.
 """
+import fcntl
 import json
 import re
 from datetime import datetime
@@ -663,6 +664,18 @@ class LeadTest(unittest.TestCase):
             f.write(good)
         for _ in range(2):
             e.run("stopped", "demo-ui", "done", "x")
+        self.assertEqual(len(self.logged("inbox.log")), 1)
+
+    def test_a_stop_does_not_wait_for_another_ones_budget_line(self):
+        e = self.e
+        e.set("budget", "10")
+        self.spend_setup({"s-lead": 1, "s-ui": 11})
+        with open(os.path.join(os.path.dirname(e.file), ".budget.lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            r = subprocess.run([os.path.join(e.bin, "lead"), "stopped", "demo-ui", "done", "x"], cwd=e.repo, env=e.env,
+                               capture_output=True, text=True, timeout=10)
+        self.assertEqual((r.returncode, r.stderr, self.logged("inbox.log")), (0, "", []))
+        e.run("stopped", "demo-ui", "done", "x")
         self.assertEqual(len(self.logged("inbox.log")), 1)
 
     def test_many_stops_at_once_are_all_logged(self):

@@ -938,11 +938,16 @@ def project_since(p):
 
 
 @contextlib.contextmanager
-def locked(p, what):
-    """Two stops at the same moment both load, change and save `what`: one after the other. Not to be nested."""
+def locked(p, what, wait=True):
+    """Two stops at the same moment both load, change and save `what`: one after the other. Not to be nested.
+    wait=False: yields False when another one has it."""
     with open(os.path.join(p.dir, f".{what}.lock"), "w") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
 
 
 def spend(p):
@@ -1011,8 +1016,8 @@ def check_budget(p):
     if budget <= 0:
         return None
     sp = spend(p)["week_percent"]
-    with locked(p, "budget"):
-        return budget_line(p, budget, sp)
+    with locked(p, "budget", wait=False) as mine:       # another stop is sending it: this one's hook has 10 s in all
+        return budget_line(p, budget, sp) if mine else None
 
 
 def budget_line(p, budget, sp):

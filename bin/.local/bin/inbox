@@ -232,7 +232,7 @@ def wake_alone(e):
     takes the inbox's."""
     os.makedirs(STATE, exist_ok=True)
     with open(os.path.join(STATE, "inbox.wake.lock"), "a") as f:
-        end = time.time() + 6                       # a stop hook has 10 s in all
+        end = time.time() + 3                       # a stop hook has 10 s in all, and the wake itself comes on top
         while True:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
