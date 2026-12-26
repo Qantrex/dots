@@ -369,6 +369,12 @@ def path(name):
     return os.path.join(DIR, name + ".md")
 
 
+class Front(dict):
+    """A thread's front matter as read() found it. `base`: that state (front matter, body), so that write() can tell
+    what its caller changed from what another program wrote since."""
+    base = None
+
+
 def read(name):
     try:
         text = open(path(name), encoding="utf-8").read()
@@ -390,7 +396,9 @@ def read(name):
                 fm.setdefault(k, v)
         except (OSError, ValueError, AttributeError):
             pass
-    return fm, (m.group(2) if m else text)
+    fm, body = Front(fm), (m.group(2) if m else text)
+    fm.base = (dict(fm), body)
+    return fm, body
 
 
 def keep_path(name):
@@ -398,7 +406,51 @@ def keep_path(name):
     return os.path.join(RUN, name + ".fm.json")
 
 
+def merged_body(base, mine, disk):
+    """The body with the caller's changes and those another program made since it read `base`."""
+    if mine == base or mine == disk:
+        return disk
+    if disk == base:
+        return mine
+    with tempfile.TemporaryDirectory(prefix="thread-merge-") as d:
+        files = [os.path.join(d, n) for n in ("mine", "base", "disk")]
+        for f, text in zip(files, (mine, base, disk)):
+            with open(f, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        try:                                    # changed in the same place: both versions stay
+            r = subprocess.run(["git", "merge-file", "-p", "--union", *files], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return mine
+    return r.stdout if r.returncode == 0 else mine
+
+
 def write(name, fm, body):
+    """Write a thread's state file. What another program changed in it since the caller's read() stays: the thread
+    edits it itself while `thread stop` waits for its window to close, and hooks, the watch and the main chat write it
+    too (2026-12-26)."""
+    import fcntl
+    os.makedirs(RUN, exist_ok=True)
+    with open(os.path.join(RUN, name + ".state-lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if isinstance(fm, Front) and os.path.exists(path(name)):
+            (base, base_body), mine, mine_body = fm.base, dict(fm), body
+            disk, disk_body = read(name)
+            for k in {**base, **mine}:
+                if mine.get(k) != base.get(k):
+                    disk.pop(k, None)
+                    if k in mine:
+                        disk[k] = mine[k]
+            fm.clear()
+            fm.update(disk)
+            body = merged_body(base_body, mine_body, disk_body)
+            write_state(name, fm, body)
+            fm.base = (dict(fm), mine_body)     # the caller goes on with its own text
+        else:
+            write_state(name, fm, body)
+
+
+def write_state(name, fm, body):
+    """For write(), under its lock: the file and the copy of its front matter."""
     os.makedirs(DIR, exist_ok=True)
     fm["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
     keys = ["name", "folder", "model", "effort", "advisor", "status", "origin", "vs", "verdict", "ref", "profile",

@@ -1942,6 +1942,48 @@ class RoomTest(WatchBase):
         self.assertEqual(self.stopped(), ["quiet"])
 
 
+class StateFileTest(WatchBase):
+    """Two programs change one state file (2026-12-26: `thread stop` read it, waited seconds for the window to close and
+    wrote the old text back; parallel commands took each other's temp file away)."""
+
+    def test_what_the_thread_writes_while_it_is_stopped_stays(self):
+        self.threads([("demo", "1/3 asking", "idle")])
+        st = os.path.join(self.e.threads, "demo.md")
+        with open(os.path.join(self.bin, "tmux"), "w") as f:            # /exit: its last write, then the window closes
+            f.write(f"""#!/bin/sh
+[ "$1" = list-windows ] && cat {self.wins}
+if [ "$1" = send-keys ]; then
+  sed -i 's|^progress: .*|progress: 2/3 the last step|; s|^demo$|demo\\n\\n## Now\\nthe last note|' {st}
+  : > {self.wins}
+fi
+[ "$1" = capture-pane ] && printf "done.\\n❯ \\n"
+exit 0
+""")
+        self.e.run("stop", "demo")
+        with open(st) as f:
+            text = f.read()
+        self.assertIn("status: stopped", text)
+        self.assertIn("progress: 2/3 the last step", text)
+        self.assertIn("## Now\nthe last note", text)
+
+    def test_commands_at_the_same_moment_all_count(self):
+        self.threads([("demo", "1/3 asking", "idle")])
+        env = dict(self.e.env, AGENTIC_THREAD="")
+        for k in range(4):
+            ps = [subprocess.Popen([sys.executable, THREAD, *a], env=env, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, text=True)
+                  for a in (["step", "demo", f"2/{k + 3}", "next"], ["talk", "demo", "off" if k % 2 else "on"],
+                            ["needs", "demo", f"sign form {k}"]) for _ in range(3)]
+            errs = [p.communicate()[1] for p in ps]
+            self.assertEqual([e for e in errs if e], [])
+            with open(os.path.join(self.e.threads, "demo.md")) as f:
+                text = f.read()
+            self.assertIn(f"progress: 2/{k + 3} next", text)
+            self.assertIn(f"needs: sign form {k}\n", text)
+            self.assertEqual(text.count(f"- sign form {k}\n"), 1, text)
+            self.assertEqual("talk: yes" in text, k % 2 == 0)
+
+
 class SettleTest(WatchBase):
     """A turn the owner ended with Esc runs no Stop hook: its progress said 'working' until something else wrote
     to it (2026-11-26). The screen decides: no running turn and no background work is a stop."""
