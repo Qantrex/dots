@@ -2220,9 +2220,12 @@ def session_check(now=None):
     s = load_session(now)
     if not s or s.get("overnight") or s["until"] - now > SESSION_WRAP or s.get("told"):
         return
-    subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "session", "thread",
-                    session_line(s, now) + ": threads should wrap up now (finish or save the step)"],
-                   stdin=subprocess.DEVNULL, capture_output=True)
+    if subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "session", "thread",
+                       session_line(s, now) + ": threads should wrap up now (finish or save the step)"],
+                      stdin=subprocess.DEVNULL, capture_output=True).returncode:
+        return                          # not told: again at the next watch
+    if load_session(now) != s:
+        return                          # set anew or forgotten meanwhile
     s["told"] = now
     with open(SESSION_FILE + ".tmp", "w") as f:
         json.dump(s, f)
@@ -2563,7 +2566,7 @@ def budget_resume(ag, wins, now=None):
     thread with a dialog open or no room yet is tried again at the next watch. One whose steps are all done goes on
     only when a message reached it during the pause, also one stopped since, but no archived one. Never fails the
     watch. Returns the names it typed into."""
-    resumed, lost = [], []
+    resumed, lost, hung = [], [], []
     try:
         now = now or time.time()
         bs, m = load_budgets(now), meter(now)
@@ -2598,10 +2601,14 @@ def budget_resume(ag, wins, now=None):
                     or ended and (fm.get("status") == "archived"
                                   or not asked_in_pause(fm, since.get(n), at if cid else 0)):
                 continue                       # gone, a bare run, already working again, or finished with nothing waiting
-            r = subprocess.run([sys.executable, os.path.realpath(__file__), "resume", n, "--",
-                                (RESUME_ASKED if cid else LIFTED_ASKED) if ended else
-                                RESUME_TEXT if cid else LIFTED_TEXT],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            try:
+                r = subprocess.run([sys.executable, os.path.realpath(__file__), "resume", n, "--",
+                                    (RESUME_ASKED if cid else LIFTED_ASKED) if ended else
+                                    RESUME_TEXT if cid else LIFTED_TEXT],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            except (OSError, subprocess.SubprocessError):       # maybe typed: not again, and the others still go on
+                hung.append(n)
+                continue
             if r.returncode == 0:
                 resumed.append(n)
             elif r.returncode == 4:            # typed but not sent: pressing more keys there is not safe
@@ -2611,6 +2618,9 @@ def budget_resume(ag, wins, now=None):
         if again:
             told_update(lambda told: [(told["caps"].setdefault(cid, {}).setdefault("paused", {}) if cid
                                        else told.setdefault("lifted", {})).__setitem__(n, at) for cid, n, at in again])
+        if hung:
+            budget_tell(f"`thread resume` of {', '.join(hung)} after the budget pause did not finish; look whether "
+                        f"it goes on")
         if resumed or lost:
             why = "the cap was raised or lifted" if freed.issuperset(resumed + lost) else "the usage window reset"
             budget_tell((f"{why}: " + (f"continued {', '.join(resumed)} with one message each"
@@ -2622,7 +2632,7 @@ def budget_resume(ag, wins, now=None):
             _budget_log({"event": "resumed", "thread": n})
     except Exception:
         pass
-    return resumed + lost
+    return resumed + lost + hung
 
 
 def swap_caps(gone, caps):

@@ -8,6 +8,8 @@ signal, durations), or `watch` and `send` with tmux, `claude agents` and `inbox`
 the main chat are never typed into.
 """
 import glob
+import importlib.machinery
+import importlib.util
 import json
 import shlex
 import time
@@ -4849,6 +4851,83 @@ def turn_end(sec, uid, ms=60000):
 def tool(sec, tid, name, **inp):
     return {"type": "assistant", "timestamp": iso(sec),
             "message": {"content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]}}
+
+
+class BudgetPauseTest(unittest.TestCase):
+    """The pauses of a --resume cap and the session's wrap-up line, with thread as a module, `thread resume` and the
+    inbox replaced."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="thread-test-")
+        self.old = dict(os.environ)
+        for k in [k for k in os.environ if k.startswith(("XDG_", "AGENTIC_", "TMUX"))]:
+            del os.environ[k]
+        os.environ.update(HOME=self.d, XDG_DATA_HOME=self.d + "/data", XDG_STATE_HOME=self.d + "/state",
+                          XDG_CACHE_HOME=self.d + "/cache", XDG_CONFIG_HOME=self.d + "/config")
+        l = importlib.machinery.SourceFileLoader("thread_mod", THREAD)
+        self.t = importlib.util.module_from_spec(importlib.util.spec_from_loader("thread_mod", l))
+        l.exec_module(self.t)
+        assert self.t.STATE_DIR.startswith(self.d), self.t.STATE_DIR
+        os.makedirs(self.t.STATE_DIR, exist_ok=True)
+        self.sent, self.told = [], []
+        self.t.budget_tell = lambda text, level="needs": self.told.append(text) or True
+        self.t.live_state = lambda *a: "paused"
+        self.t.read = lambda n: ({"status": "running", "progress": "1/4 x"}, "")
+        self.t.steps = lambda fm: (1, 4)
+        self.now = datetime(2026, 1, 5, 22, 0).timestamp()
+
+    def tearDown(self):
+        os.environ.clear(); os.environ.update(self.old); shutil.rmtree(self.d)
+
+    def reading(self, at, five, five_at, week=10):
+        with open(self.t.USAGE_LOG, "a") as f:
+            f.write(f"{at} {five} {five_at} {week} {self.now + 500000}\n")
+
+    def cap(self, until, **kw):
+        self.t.write_caps([dict({"id": "c1", "kind": "stop", "meter": "5h", "percent": 80, "resume": True,
+                                 "set": self.now - 60, "until": until}, **kw)])
+
+    def run_resume(self, at, fake=None):
+        real = self.t.subprocess.run
+        def run(cmd, **kw):
+            self.sent.append(cmd[3])
+            if fake:
+                return fake(cmd, **kw)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        self.t.subprocess.run = run
+        try:
+            return self.t.budget_resume({}, {}, at)
+        finally:
+            self.t.subprocess.run = real
+
+    def pause(self, *names):
+        for n in names:
+            self.assertIn("Budget pause", self.t.budget_check(n, self.now) or "")
+
+    def test_a_hanging_resume_does_not_lose_the_other_pauses(self):
+        reset = self.now + 3600
+        self.reading(self.now, 85, reset)
+        self.cap(self.now + 86400)
+        self.pause("a", "b", "c")
+        def hang_on_a(cmd, **kw):
+            if cmd[3] == "a":
+                raise subprocess.TimeoutExpired(cmd, 120)   # `thread resume a` takes over 120 s
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        self.run_resume(reset + 60, hang_on_a)
+        self.run_resume(reset + 360)          # next watch tick, all is well again
+        self.assertEqual(self.sent, ["a", "b", "c"], "the pauses of b and c are gone for good")
+        self.assertTrue([x for x in self.told if "`thread resume` of a" in x], self.told)
+
+    def test_a_wrap_up_line_the_inbox_did_not_take_is_not_marked_told(self):
+        s = {"boot": self.t.boot_id(), "until": self.now + 600, "note": ""}
+        json.dump(s, open(self.t.SESSION_FILE, "w"))
+        real = self.t.subprocess.run
+        self.t.subprocess.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "disk full")
+        try:
+            self.t.session_check(self.now)
+        finally:
+            self.t.subprocess.run = real
+        self.assertNotIn("told", json.load(open(self.t.SESSION_FILE)), "marked told, though nothing was told")
 
 
 class BareTest(WatchBase):
