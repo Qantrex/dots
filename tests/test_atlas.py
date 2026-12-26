@@ -5,6 +5,8 @@ Run: python3 tests/test_atlas.py
 
 Runs in a throwaway HOME and XDG folders; only the thread part of the queue is called, no other source.
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -13,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ATLAS = os.environ.get("ATLAS_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", ".local",
                                                     "bin", "atlas")
@@ -185,6 +188,33 @@ class ConsultDueTest(unittest.TestCase):
         self.assertEqual(self.due(), ["workflow consult due (last: 2026-01-02)"])
         self.put("Projects/agentic-workflow/consults/2026-01-12.json", rec("2026-01-12", 2))
         self.assertEqual(self.due(), [])
+
+
+class KnownFailedTest(unittest.TestCase):
+    """Four TPM units fail with systemd 263 and mkinitcpio 42.2-1 only: not a problem to list, until that version is gone."""
+    TPM = ["systemd-pcrlogin@1000.service", "systemd-pcrproduct.service", "systemd-tpm2-setup-early.service"]
+
+    def problems(self, version, units):
+        loader = importlib.machinery.SourceFileLoader("atlas_known", ATLAS)
+        spec = importlib.util.spec_from_loader("atlas_known", loader)
+        atlas = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            loader.exec_module(atlas)
+        out = {"pacman -Q mkinitcpio": f"mkinitcpio {version}\n",
+               "systemctl --failed --no-legend --plain": "".join(f"{u} loaded failed failed x\n" for u in units)}
+        with mock.patch.object(atlas, "sh", lambda cmd, timeout=20: out.get(cmd, "")):
+            return atlas.services()
+
+    def test_hidden_from_the_problems_but_not_from_the_details(self):
+        md, problems = self.problems("42.2-1", self.TPM + ["nginx.service"])
+        self.assertEqual(problems, ["failed unit nginx.service"])
+        self.assertIn("Known and harmless (see KNOWN_FAILED in atlas): systemd-pcrlogin@1000.service", md)
+
+    def test_listed_again_with_any_other_version(self):
+        self.assertEqual(self.problems("42.3-1", self.TPM)[1], [f"failed unit {u}" for u in self.TPM])
+
+    def test_other_tpm_units_stay_listed(self):
+        self.assertEqual(self.problems("42.2-1", ["systemd-tpm2-setup.service"])[1], ["failed unit systemd-tpm2-setup.service"])
 
 
 if __name__ == "__main__":

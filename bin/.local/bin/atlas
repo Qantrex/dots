@@ -242,13 +242,29 @@ def packages():
             " ".join(f"{p}{'*' if p in foreign else ''}" for p in explicit) + "\n\n`*` = AUR"), len(explicit)
 
 
+# Failed units that are explained and harmless, only as long as exactly this package version is installed.
+# systemd 263 wants its TPM generator in the boot image, and mkinitcpio 42.2 doesn't put it there: the units only measure
+# into the TPM, nothing here reads that. Fixed after 42.2 (github.com/systemd/systemd/issues/45599).
+KNOWN_FAILED = {("mkinitcpio", "42.2-1"): r"systemd-(pcrlogin@\d+|pcrproduct|tpm2-setup-early)\.service"}
+
+
+def known_failed(units):
+    for (package, version), pattern in KNOWN_FAILED.items():
+        if any(re.fullmatch(pattern, u) for u in units) and sh(f"pacman -Q {package}").split()[1:] == [version]:
+            return [u for u in units if re.fullmatch(pattern, u)]
+    return []
+
+
 def services():
     failed_sys = [l.split()[0] for l in sh("systemctl --failed --no-legend --plain").splitlines() if l.strip()]
+    known = known_failed(failed_sys)
+    failed_sys = [u for u in failed_sys if u not in known]
     failed_usr = [l.split()[0] for l in sh("systemctl --user --failed --no-legend --plain").splitlines() if l.strip()]
     usr = [l.split()[0] for l in sh("systemctl --user list-unit-files --state=enabled --no-legend").splitlines() if l.strip()]
     sysd = [l.split()[0] for l in sh("systemctl list-unit-files --state=enabled --no-legend").splitlines() if l.strip()]
     timers = [l.split()[-2] for l in sh("systemctl list-timers --all --no-legend").splitlines() if l.strip()]
-    md = (f"Failed: {', '.join(failed_sys + failed_usr) or 'none'}\n\n"
+    md = (f"Failed: {', '.join(failed_sys + failed_usr) or 'none'}\n\n" +
+          (f"Known and harmless (see KNOWN_FAILED in atlas): {', '.join(known)}\n\n" if known else "") +
           f"User units enabled: {', '.join(usr)}\n\nSystem units enabled: {', '.join(sysd)}\n\n"
           f"Timers: {', '.join(timers)}")
     return md, [f"failed unit {u}" for u in failed_sys] + [f"failed user unit {u}" for u in failed_usr]
