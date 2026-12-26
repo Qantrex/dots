@@ -281,6 +281,34 @@ class Night(unittest.TestCase):
         self.night("check", at=300 + 46 * 60)
         self.assertEqual(self.called()[-1], "systemctl suspend")   # it stopped nobody
 
+    def test_off_during_a_running_check_does_not_bring_the_night_back(self):
+        """The owner unlocks (night off) while the 5-minute check waits for `claude agents`."""
+        self.night()
+        claude = os.path.join(self.dir, ".local/bin/claude")
+        with open(claude, "w") as f:
+            f.write(f"#!/bin/sh\n{sys.executable} {NIGHT} off >/dev/null\ncat {self.agents}\n")
+        self.night("check", at=300)
+        self.assertEqual(self.last()["how"], "night off")
+        self.assertIsNone(self.state(), "night mode is on again, with no timers left to end it")
+
+    def test_a_second_five_hour_window_in_one_night_keeps_it_up_too(self):
+        self.night()
+        self.sessions(busy=())
+        def meter(at):
+            with open(self.budget, "w") as f:
+                json.dump({"meter": {"5h": 100, "5h_at": T0 + at}}, f)
+        meter(3600)
+        self.night("check", at=300)                      # first window used up: held
+        self.night("check", at=3600 + 180)               # reset: main chat told
+        self.assertTrue(self.state()["told_5h"])
+        self.sessions(busy=["demo-core"])                # the resumed threads work
+        self.night("check", at=4200)
+        self.sessions(busy=())                           # and use up the next window
+        meter(3600 + 5 * 3600)
+        self.night("check", at=2 * 3600)
+        self.night("check", at=2 * 3600 + 25 * 60)
+        self.assertNotIn("systemctl suspend", self.called())
+
     def test_claude_agents_failing_never_ends_the_night_early(self):
         self.night()
         with open(self.agents, "w") as f:

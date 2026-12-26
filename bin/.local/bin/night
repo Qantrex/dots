@@ -125,9 +125,10 @@ def write_state(st, path=STATE):
     if DRY:
         return
     os.makedirs(STATE_DIR, exist_ok=True)
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
+    tmp = f"{path}.{os.getpid()}.tmp"           # two timers can check at the same minute
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, indent=1)
-    os.replace(path + ".tmp", path)
+    os.replace(tmp, path)
 
 
 def on_ac():
@@ -517,6 +518,18 @@ def say(st, text):
     st["said"] = text
 
 
+def over(st, path):
+    """The night a check began with was ended meanwhile (the owner unlocked while it asked `claude agents`): it must
+    neither write its state back nor suspend."""
+    return not DRY and (read_state(path) or {}).get("since") != st.get("since")
+
+
+def told_reset(st, reset):
+    """The main chat was told of this very reset of the 5-hour window; a long night can use up a second one."""
+    told = st.get("told_5h") or 0
+    return told is True or abs(reset - told) <= 60
+
+
 def cmd_check(args, at_end=False):
     st, path = current()
     if not st:
@@ -530,6 +543,8 @@ def cmd_check(args, at_end=False):
             print(f"would wait: armed, nothing happens before {st['from_text']}")
         return 0
     b = builds()
+    if over(st, path):
+        return 0
     due = at_end or t >= st["until"] - 30
     if due:
         if armed:                                     # armed: the end just ends, it never sleeps then
@@ -546,11 +561,13 @@ def cmd_check(args, at_end=False):
         end_night(st, "the end time", action=action)
         return 0
     busy = busy_sessions()
-    if st.get("held_5h") and t >= st["held_5h"] + 120 and not st.get("told_5h"):
+    if over(st, path):
+        return 0
+    if st.get("held_5h") and t >= st["held_5h"] + 120 and not told_reset(st, st["held_5h"]):
         text = (f"night: the 5-hour window reset at {datetime.fromtimestamp(st['held_5h']):%H:%M}; resume the "
                 f"threads the limit cut off (night mode until {st['until_text']}, the owner is asleep)")
         run([os.path.join(HOME, ".local/bin/inbox"), "add", "--wake", "info", "night", text])
-        st["told_5h"] = True
+        st["told_5h"] = st["held_5h"]
         st["idle_since"] = None
         log("5-hour window reset: told the main chat")
     # Armed: the threads were stopped on purpose, so a used-up 5-hour window is no reason to stay up for its reset.
@@ -561,7 +578,9 @@ def cmd_check(args, at_end=False):
     else:
         st.pop("net_since", None)
         st.pop("net_over", None)
-    if hold and not st.get("told_5h"):
+    if over(st, path):
+        return 0
+    if hold and not told_reset(st, hold):
         if st.get("held_5h") != hold:
             log(f"every session idle, but the 5-hour window is used up and resets at "
                 f"{datetime.fromtimestamp(hold):%H:%M}: staying up for that")
