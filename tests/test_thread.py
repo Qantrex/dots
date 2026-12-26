@@ -910,6 +910,18 @@ class HeldTest(WatchBase):
         self.assertEqual((got["fresh"], got["gone"], got["demo"]), ("working", "idle", "needs you"))
         self.assertEqual(got["runs"], "working")
 
+    def test_a_failed_claude_agents_does_not_make_a_working_thread_look_gone(self):
+        progress = os.path.join(self.e.dir, "state", "agentic", "progress")
+        os.makedirs(progress, exist_ok=True)
+        at = int(time.time() - 600)
+        with open(os.path.join(progress, "demo.json"), "w") as f:            # no window of its own (an adopted one)
+            json.dump({"name": "demo", "state": "working", "detail": "x", "at": at, "since": at}, f)
+        with open(os.path.join(self.e.dir, ".local", "bin", "claude"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        self.e.run("watch")
+        with open(os.path.join(progress, "demo.json")) as f:
+            self.assertEqual(json.load(f)["state"], "working")
+
     def test_the_watch_finds_lead_without_local_bin_in_its_path(self):
         local = os.path.join(self.e.dir, ".local", "bin")
         with open(os.path.join(local, "lead"), "w") as f:
@@ -4911,6 +4923,7 @@ class BudgetPauseTest(unittest.TestCase):
         self.sent, self.told = [], []
         self.t.budget_tell = lambda text, level="needs": self.told.append(text) or True
         self.t.live_state = lambda *a: "paused"
+        self.real_read = self.t.read
         self.t.read = lambda n: ({"status": "running", "progress": "1/4 x"}, "")
         self.t.steps = lambda fm: (1, 4)
         self.now = datetime(2026, 1, 5, 22, 0).timestamp()
@@ -4962,6 +4975,15 @@ class BudgetPauseTest(unittest.TestCase):
         finally:
             self.t.json.dump = dump
         self.assertEqual([len(json.loads(x or "[]")) for x in seen], [40])
+
+    def test_a_state_file_moved_away_during_a_write_is_written_whole(self):
+        self.t.write("demo", {"name": "demo", "status": "running", "session": "s"}, "## Goal\nx\n")
+        real = self.real_read
+        fm, body = real("demo")
+        fm["status"] = "stopped"
+        self.t.read = lambda n: (None, "")                  # `thread bare` moved it between the two looks
+        self.t.write("demo", fm, body)
+        self.assertEqual(real("demo")[0]["status"], "stopped")
 
     def test_a_hanging_resume_does_not_lose_the_other_pauses(self):
         reset = self.now + 3600

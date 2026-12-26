@@ -432,9 +432,9 @@ def write(name, fm, body):
     os.makedirs(RUN, exist_ok=True)
     with open(os.path.join(RUN, name + ".state-lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if isinstance(fm, Front) and os.path.exists(path(name)):
+        disk, disk_body = read(name) if isinstance(fm, Front) else (None, "")
+        if disk is not None:                    # None: a new one, or moved away meanwhile
             (base, base_body), mine, mine_body = fm.base, dict(fm), body
-            disk, disk_body = read(name)
             for k in {**base, **mine}:
                 if mine.get(k) != base.get(k):
                     disk.pop(k, None)
@@ -5608,7 +5608,8 @@ def marked_stuck(name):
 def stuck_gone(ag, wins, now):
     """A thread whose session is gone (closed window, crash, reboot) ran no stop hook, so its progress still says
     working or stuck: idle, so the bar doesn't name it for hours. Its state file still says what was going on. Not in
-    the first 2 min after its last news, since a thread that just starts has no window yet."""
+    the first 2 min after its last news, since a thread that just starts has no window yet, and not while `claude
+    agents` lists nothing at all, which is also what a failed call looks like."""
     live = {t["name"]: live_state(t, ag, wins) for t in all_threads()}
     changed = False
     for path in glob.glob(os.path.join(PROGRESS, "*.json")):
@@ -5618,7 +5619,7 @@ def stuck_gone(ag, wins, now):
             continue
         if p.get("state") not in ("stuck", "working") or live.get(p.get("name"), "stopped") not in ("stopped", "left open"):
             continue
-        if p["state"] == "working" and now - (p.get("at") or 0) < 120:
+        if p["state"] == "working" and (not ag or now - (p.get("at") or 0) < 120):
             continue
         p.update(state="idle", detail="its session is gone", since=int(now))
         p.pop("signal", None)
