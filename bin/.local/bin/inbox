@@ -445,7 +445,12 @@ def main():
         key = next((x[6:] for x in flags if x.startswith("--key=") and len(x) > 6), None)
         e = add(rest[0], rest[1], " ".join(rest[2:]), untrusted="--untrusted" in flags, want_wake="--wake" in flags,
                 limit=LONG if "--long" in flags else SHORT, key=key, quiet="--quiet" in flags)
-        if e and "--wake" in flags and not wake(e):
+        try:
+            woke = not e or "--wake" not in flags or wake(e)
+        except Exception as x:          # the line is saved: an error here would make the sender add it again
+            woke = False
+            print(f"inbox: the wake failed: {x!r}", file=sys.stderr)
+        if not woke:
             print("queued; the main chat is busy or not running and gets it with the next prompt")
     elif cmd == "flush":
         flush()

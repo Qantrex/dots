@@ -189,6 +189,13 @@ esac''')
         self.assertIn("skipped: ", self.needs("demo", "your yes"))
         self.assertFalse(self.events()[-1]["shown"])
 
+    def test_a_wake_that_breaks_does_not_say_the_line_was_not_taken(self):
+        os.makedirs(os.path.join(self.state, "inbox.wake.lock"))              # the wake can't open its lock
+        r = subprocess.run([sys.executable, INBOX, "add", "--wake", "needs", "thread", "'demo': x"], env=self.env,
+                           capture_output=True, text=True)
+        self.assertEqual((r.returncode, len(self.events())), (0, 1), r.stderr)
+        self.assertIn("queued", r.stdout)
+
     def test_an_event_the_prompt_hook_already_showed_is_not_typed_too(self):
         go, asked = os.path.join(self.dir, "go"), os.path.join(self.dir, "asked")
         with open(os.path.join(self.dir, ".local", "bin", "claude"), "w") as f:     # `claude agents` takes a while
