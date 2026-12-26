@@ -11,7 +11,7 @@ the threads' state and faults, which threads of osu! and which programs used the
 waits for processor, disk and memory, and how late this script itself woke up. One "map" line
 per map says how many stalls it had, so that a quiet map is on record too.
 """
-import glob, json, os, sys, time
+import glob, json, os, subprocess, sys, time
 from collections import deque
 
 STEP = 0.02
@@ -102,6 +102,15 @@ class Log:
                 self.playing = False
 
 
+def in_front():
+    """the window in front; osu! slows itself down when it isn't"""
+    try:
+        out = subprocess.run(["hyprctl", "-j", "activewindow"], capture_output=True, text=True, timeout=1).stdout
+        return json.loads(out).get("class")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
 def write(row):
     with open(OUT, "a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -130,7 +139,7 @@ def record(pid):
     threads = table(glob.glob(base + "/*"))
     programs = table(glob.glob("/proc/[0-9]*"))
     t_threads = t_programs = t_log = last = time.monotonic()
-    press, open_stall, was, count, began = pressure(), None, False, 0, last
+    press, open_stall, held, was, count, began = pressure(), None, None, False, 0, last
     while os.path.exists(base):
         time.sleep(STEP)
         now = time.monotonic()
@@ -138,7 +147,16 @@ def record(pid):
         if now - t_log > 0.25:
             log.poll()
             t_log = now
+            if held and (log.playing != was or now - held[0] > 1):
+                # osu! hangs or slows down at the end of a map: on record, but not counted
+                if log.playing != was:
+                    held[1]["kind"] = "end"
+                else:
+                    count += 1
+                write(held[1])
+                held = None
             if log.playing != was:
+                open_stall = None
                 if was:
                     write({"kind": "map", "end": time.strftime("%F %T"), "seconds": round(now - began), "stalls": count})
                 was, count, began = log.playing, 0, now
@@ -180,10 +198,14 @@ def record(pid):
                                "programs": used(programs, new_p), "programs_over_s": round(now - t_programs, 2),
                                "system_waits_ms": {k: round((p2[k] - press[k]) / 1000, 1) for k in p2},
                                "hyprland": stat(f"/proc/{hypr}/stat") if hypr else None}
-                write(open_stall)
+                open_stall["in_front"] = in_front()
+                if held:
+                    write(held[1])
+                    count += 1
+                held = (now, open_stall)
                 threads, programs, press, open_stall = new_t, new_p, p2, None
                 t_threads = t_programs = now
-                count += 1
+                last = time.monotonic()
         elif now - t_threads > 1:
             threads, press, t_threads = table(glob.glob(base + "/*")), pressure(), now
             faults = {k: threads.get(p, (0, 0, faults[k]))[2] for k, p in main.items()}
@@ -200,7 +222,8 @@ def show(n):
         if r["kind"] == "map":
             print(f"{r['end']}  map of {r['seconds']} s, {r['stalls']} stalls")
         else:
-            print(f"{r['at']}  STALL {r['peak_ms']} ms in {', '.join(r.get('still', [])) or 'the whole system'}, waits {r['system_waits_ms']}, {r['state']}")
+            what = "STALL" if r["kind"] == "stall" else "at the end of a map, not counted:"
+            print(f"{r['at']}  {what} {r['peak_ms']} ms in {', '.join(r.get('still', [])) or 'the whole system'}, in front {r.get('in_front')}, waits {r['system_waits_ms']}, {r['state']}")
             print("    osu!: ", *(f"{x['name']} {x['ms']}ms/{x['faults']}f" for x in r["osu_threads"]), sep="  ")
             print("    other:", *(f"{x['name']} {x['ms']}ms/{x['faults']}f" for x in r["programs"]), sep="  ")
 
