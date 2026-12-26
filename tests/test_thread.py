@@ -2602,6 +2602,44 @@ class AskWhereTest(WatchBase):
             f.write(json.dumps(waited(60)) + "\n")
         self.assertEqual(self.where()[0], 1)
 
+    def test_a_long_turn_does_not_hide_the_owners_prompt(self):
+        """2026-12-26: only the transcript's last 400 lines counted, and 390 of 941 prompts of the owner had more after
+        them within 15 min: a thread they were talking to took them for gone."""
+        busy = [x for i in range(300) for x in (bash(self.now - 100, f"b{i}", "true"), result(self.now - 99, f"b{i}", "ok"))]
+        path = self.e.transcript("s-demo", self.talk(120) + busy)
+        self.assertEqual(self.where(), (0, ""))
+        self.assertEqual(subprocess.run([sys.executable, THREAD, "talking", "demo"], env=self.e.env).returncode, 0)
+        out = self.e.run("signal", "demo", "--transcript", path)
+        self.assertEqual(out.split("\t")[2].strip(), "owner")                # the main chat hears nothing of this stop
+        self.main_chat(60)
+        main = glob.glob(os.path.join(self.e.dir, ".claude", "projects", "*", "m.jsonl"))[0]
+        with open(main, "a") as f:
+            f.writelines(json.dumps(x) + "\n" for x in busy)
+        self.assertEqual(self.where()[0], 1, "they wrote to the main chat since")
+
+    def test_after_a_long_turn_an_old_needs_is_over_and_a_handoff_is_one(self):
+        busy = [x for i in range(300) for x in (bash(self.now - 100, f"b{i}", "true"), result(self.now - 99, f"b{i}", "ok"))]
+        self.e.env["AGENTIC_THREAD"] = ""
+        self.e.run("needs", "demo", "say OK")
+        at = os.path.join(self.e.threads, ".run", "demo.needs-at")
+        with open(at, "w") as f:
+            f.write(str(T0 + self.now - 5000))                              # set long before this turn
+        self.e.run("step", "demo", "2/3", "last")
+        path = self.e.transcript("s-demo", [prompt(self.now - 4000, "OK, go on")] + busy)
+        with open(os.path.join(self.e.threads, "demo.md")) as f:
+            text = f.read()
+        with open(os.path.join(self.e.threads, "demo.md"), "w") as f:
+            f.write(text.replace("progress: 2/3 last", "progress: 3/3 done"))
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", path).split("\t")[0], "done")
+        # Another thread's message began the turn, the answer went back to it early, then 600 lines of work.
+        peer = {"type": "user", "isMeta": True, "timestamp": iso(self.now - 4000), "origin": {
+            "kind": "peer", "from": "uds:/x", "name": "other"}, "message": {"content": "look at this"}}
+        back = {"type": "assistant", "timestamp": iso(self.now - 3990), "message": {"content": [
+            {"type": "tool_use", "id": "m1", "name": "SendMessage", "input": {"to": "other", "message": "done"}}]}}
+        path = self.e.transcript("s-demo", [peer, back] + busy)
+        self.e.run("step", "demo", "1/3", "next")
+        self.assertEqual(self.e.run("signal", "demo", "--transcript", path).split("\t")[2].strip(), "peer")
+
     def test_after_a_handover_by_hand_the_re_ask_goes_to_the_main_chat(self):
         self.e.transcript("s-demo", self.talk(60))
         handed = os.path.join(self.e.dir, "state", "agentic", "handed")
