@@ -37,7 +37,7 @@ Managed with [GNU Stow](https://www.gnu.org/software/stow/) for clean symlinks a
 | `desktop-entries` | `yazi.desktop` and `micro-foot.desktop`: open in a foot window, so folders / text files can default to them. `claude-office.desktop` and its icon: starts `~/Projects/claude-office` |
 | `btop` / `cava` | btop settings and `theme.theme`, cava config, both from the theme |
 | `mangohud` | In-game overlay (`theme/templates/MangoHud.conf`): one compact line, hidden until Right Shift + F12, greys with gold/love when FPS or load get bad |
-| `gamemode` | `gamemode.ini`: priority, performance CPU governor, and `scripts/game-mode.sh`, which turns Hyprland's blur, glow and animations off while a game runs and puts the saved values back after |
+| `gamemode` | `gamemode.ini`: priority, performance CPU governor, and `scripts/game-mode.sh`, which turns Hyprland's blur, glow and animations off while a game runs, moves terminal jobs to 6 of the 12 threads, and puts both back after |
 | `wireplumber` | `50-no-wine-stream-state.conf`: WirePlumber keeps no saved volume or output for Windows programs (Wine, Proton), which would otherwise stay in `~/.local/state/wireplumber/` under their `.exe` name |
 | `millennium` | Steam's Quick CSS for Millennium (`theme/templates/steam-quick.css`): recolours the Simply Dark theme to the palette. See [Gaming](#gaming) |
 | `mpv` / `imv` / `zathura` | Video, image and PDF viewers, black with Iosevka text |
