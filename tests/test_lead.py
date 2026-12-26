@@ -638,6 +638,42 @@ class LeadTest(unittest.TestCase):
         e.run("stopped", "demo-ui", "paused 1/2", "x")
         self.assertEqual(self.logged("inbox.log")[2], "add|--wake|needs|lead|demo: 16 % of a week spent, budget 30 %|")
 
+    def test_a_failed_price_is_asked_again(self):
+        e = self.e
+        self.spend_setup({"s-lead": 2.5, "s-ui": 4})
+        tool = os.path.join(e.bin, "claude-usage")
+        good = open(tool).read()
+        with open(tool, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        self.assertEqual(json.loads(e.run("status", "--json").stdout)["spend"]["week_percent"], 0)
+        with open(tool, "w") as f:
+            f.write(good)
+        self.assertEqual(json.loads(e.run("status", "--json").stdout)["spend"]["week_percent"], 6.5)
+
+    def test_a_budget_line_the_inbox_did_not_take_is_sent_again(self):
+        e = self.e
+        e.set("budget", "10")
+        self.spend_setup({"s-lead": 1, "s-ui": 11})
+        tool = os.path.join(e.bin, "inbox")
+        good = open(tool).read()
+        with open(tool, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        e.run("stopped", "demo-ui", "done", "x")
+        with open(tool, "w") as f:
+            f.write(good)
+        for _ in range(2):
+            e.run("stopped", "demo-ui", "done", "x")
+        self.assertEqual(len(self.logged("inbox.log")), 1)
+
+    def test_many_stops_at_once_are_all_logged(self):
+        e = self.e
+        ps = [subprocess.Popen([os.path.join(e.bin, "lead"), "stopped", "demo-ui", "done", f"n{i}"], cwd=e.repo,
+                               env=e.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for i in range(40)]
+        errors = [x for x in (p.communicate()[1] for p in ps) if x]
+        self.assertEqual(errors, [])
+        with open(os.path.join(os.path.dirname(e.file), "stops.log")) as f:
+            self.assertEqual(sorted(l.split()[-1] for l in f), sorted(f"n{i}" for i in range(40)))
+
     def test_without_a_budget_a_stop_prices_nothing(self):
         self.spend_setup({"s-lead": 1})
         self.e.run("stopped", "demo-ui", "done", "x")
@@ -712,6 +748,12 @@ class LeadTest(unittest.TestCase):
         self.e.threads = []
         self.e.write_thread_stub()
         self.assertEqual(self.stop_lead("paused 3/8"), 1)
+
+    def test_a_sleep_before_the_first_look_does_not_count(self):
+        self.inbox_stub()
+        self.lead_at_rest(600, others=[self.UI_WORKS])      # the lid shut within 5 minutes of its pause
+        self.e.run("waits", "--slept", str(598 * 60))
+        self.assertEqual(self.told(), [])
 
     def test_a_stuck_lead_is_told_once_per_wait(self):
         self.inbox_stub()

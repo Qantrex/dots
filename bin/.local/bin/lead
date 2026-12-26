@@ -72,6 +72,8 @@ Data: $XDG_DATA_HOME/agentic/projects/<project>/ (project.md, checks/, passed/, 
 inside the repo. A session is an agent when CLAUDECODE or AGENTIC_ROLE is set; a thread's name is
 AGENTIC_THREAD. `git push --no-verify` is the owner's way around the gate.
 """
+import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -935,6 +937,14 @@ def project_since(p):
         return t, datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")
 
 
+@contextlib.contextmanager
+def locked(p, what):
+    """Two stops at the same moment both load, change and save `what`: one after the other. Not to be nested."""
+    with open(os.path.join(p.dir, f".{what}.lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 def spend(p):
     """{"week_percent", "sessions", "since", "budget"}: the sessions of the project's threads with an event
     since it started, each priced by `claude-usage session <id> --json`. A session whose transcript has not
@@ -959,7 +969,7 @@ def spend(p):
         cache = json.load(open(cache_f))
     except (OSError, ValueError):
         cache = {}
-    total, changed = 0.0, False
+    total, new = 0.0, {}
     for sid in sessions:
         t = glob.glob(os.path.join(HOME, ".claude", "projects", "*", sid + ".jsonl"))
         mtime = max((os.path.getmtime(x) for x in t), default=0)
@@ -969,15 +979,21 @@ def spend(p):
                 out = subprocess.run(["claude-usage", "session", sid, "--json"], capture_output=True, text=True,
                                      timeout=60).stdout
                 pct = float(json.loads(out).get("week_percent") or 0)
-            except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
-                pct = (c or {}).get("week_percent", 0)
-            c, changed = {"mtime": mtime, "week_percent": pct}, True
-            cache[sid] = c
+            except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                total += (c or {}).get("week_percent", 0)      # not into the cache: priced again next time
+                continue
+            c = new[sid] = {"mtime": mtime, "week_percent": pct}
         total += c["week_percent"]
-    if changed:
-        with open(cache_f + ".tmp", "w") as f:
-            json.dump(cache, f)
-        os.replace(cache_f + ".tmp", cache_f)
+    if new:
+        with locked(p, "spend"):
+            try:
+                cache = json.load(open(cache_f))
+            except (OSError, ValueError):
+                cache = {}
+            cache.update(new)
+            with open(cache_f + ".tmp", "w") as f:
+                json.dump(cache, f)
+            os.replace(cache_f + ".tmp", cache_f)
     try:
         budget = float(p.f.get("budget") or 0) or None
     except ValueError:
@@ -995,6 +1011,11 @@ def check_budget(p):
     if budget <= 0:
         return None
     sp = spend(p)["week_percent"]
+    with locked(p, "budget"):
+        return budget_line(p, budget, sp)
+
+
+def budget_line(p, budget, sp):
     f = os.path.join(p.dir, "budget-told")
     try:
         told = json.load(open(f))
@@ -1008,10 +1029,12 @@ def check_budget(p):
     text = f"{p.name}: {sp:g} % of a week spent, budget {budget:g} %"
     inbox = shutil.which("inbox") or os.path.join(HOME, ".local/bin/inbox")
     try:
-        subprocess.run([inbox, "add", "--wake", "needs", "lead", text], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=20)
+        r = subprocess.run([inbox, "add", "--wake", "needs", "lead", text], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if r.returncode != 0:
+        return None                 # it never went out: again at the next stop
     told["told"] += due
     with open(f, "w") as fh:
         json.dump(told, fh)
@@ -1517,6 +1540,13 @@ def progress_of(name):
 
 def lead_told(p, **change):
     """What the main chat was told about this lead: {"told": when, "since", "slept"}; `change` is written."""
+    if not change:
+        return lead_told_now(p)
+    with locked(p, "lead-told"):
+        return lead_told_now(p, **change)
+
+
+def lead_told_now(p, **change):
     f = os.path.join(p.dir, "lead-told.json")
     try:
         d = json.load(open(f))
@@ -1544,13 +1574,14 @@ def working(t):
 
 def log_stop(p, thread, label, text):
     f = os.path.join(p.dir, "stops.log")
-    try:
-        old = open(f).read().splitlines()[-199:]
-    except OSError:
-        old = []
-    with open(f + ".tmp", "w") as fh:
-        fh.write("\n".join(old + [f"{now()} {thread} [{label}] {text}"]) + "\n")
-    os.replace(f + ".tmp", f)
+    with locked(p, "stops"):
+        try:
+            old = open(f).read().splitlines()[-199:]
+        except OSError:
+            old = []
+        with open(f + ".tmp", "w") as fh:
+            fh.write("\n".join(old + [f"{now()} {thread} [{label}] {text}"]) + "\n")
+        os.replace(f + ".tmp", f)
 
 
 def cmd_stopped(args):
@@ -1596,7 +1627,8 @@ def cmd_waits(args):
         if d.get("told", 0) >= since:               # the main chat has this pause, or was told it lasts too long
             continue
         if d.get("since") != since:
-            d = lead_told(p, since=since, slept=0)
+            # The machine may have slept since the lead stopped, before any look here.
+            d = lead_told(p, since=since, slept=min(max(slept, 0), max(at - since, 0)))
         elif slept > 0:
             d = lead_told(p, slept=d.get("slept", 0) + slept)
         if at - since - d.get("slept", 0) < WAIT_ALONE:
