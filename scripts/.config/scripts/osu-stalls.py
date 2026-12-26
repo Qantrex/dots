@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Notes what happened when osu! hangs for a moment. Only reads /proc and osu!'s own log.
+
+    osu-stalls.py            wait for osu!, record until this is stopped
+    osu-stalls.py show [n]   the last n stalls (20)
+
+While a map runs it looks 50 times a second at osu!'s draw and update threads. When one of them
+gets nothing done for STALL_MS, it writes one JSON line to ~/.local/state/osu-stalls/stalls.jsonl:
+the threads' state and faults, which threads of osu! and which programs used the processor,
+waits for processor, disk and memory, and how late this script itself woke up. One "map" line
+per map says how many stalls it had, so that a quiet map is on record too.
+"""
+import glob, json, os, sys, time
+from collections import deque
+
+STEP = 0.02
+STALL_MS = 60          # shorter hitches are normal scheduling noise at this resolution
+OUT = os.path.expanduser("~/.local/state/osu-stalls/stalls.jsonl")
+LOGS = os.path.expanduser("~/.local/share/osu/logs/*.runtime.log")
+TICK = os.sysconf("SC_CLK_TCK")
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:          # the thread or program has ended
+        return ""
+
+
+def stat(path):
+    """name, state, major faults, processor seconds"""
+    s = read(path)
+    if not s:
+        return None
+    name, rest = s[s.index("(") + 1:s.rindex(")")], s[s.rindex(")") + 2:].split()
+    return name, rest[0], int(rest[9]), (int(rest[11]) + int(rest[12])) / TICK
+
+
+def sched(path):
+    """nanoseconds on the processor, nanoseconds waiting for it, times it got to run"""
+    v = read(path).split()
+    return tuple(map(int, v)) if len(v) == 3 else None
+
+
+def pressure():
+    out = {}
+    for k in ("cpu", "io", "memory"):
+        line = read(f"/proc/pressure/{k}").split("\n")[0]
+        out[k] = int(line.rsplit("=", 1)[1]) if "total=" in line else 0
+    return out
+
+
+def find(name):
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        if read(f"/proc/{p}/comm").strip() == name:
+            return p
+
+
+def table(paths):
+    return {p: s for p in paths if (s := stat(p + "/stat"))}
+
+
+def used(old, new, n=6):
+    """who used the processor or fetched memory from disk between two tables"""
+    rows = []
+    for p, s in new.items():
+        o = old.get(p) or (s[0], "", s[2], s[3])
+        if s[3] - o[3] > 0.005 or s[2] > o[2]:
+            rows.append((round((s[3] - o[3]) * 1000), s[2] - o[2], s[0], p.rsplit("/", 1)[1]))
+    return [dict(ms=a, faults=b, name=c, id=d) for a, b, c, d in sorted(rows, reverse=True)[:n]]
+
+
+class Log:
+    """follows osu!'s newest log to know whether a map is running"""
+    def __init__(self):
+        self.path, self.pos, self.playing = max(glob.glob(LOGS), key=os.path.getmtime), 0, False
+        self.poll()
+
+    def poll(self):
+        with open(self.path, "rb") as f:
+            f.seek(self.pos)
+            data = f.read()
+        data = data[:data.rfind(b"\n") + 1]
+        self.pos += len(data)
+        for line in data.splitlines():
+            if b"started via call to StartGameplayClock" in line:
+                self.playing = True
+            elif b"stopped via call to StopGameplayClock" in line or b"exit from SoloPlayer" in line or b"suspended SoloPlayer" in line:
+                self.playing = False
+
+
+def write(row):
+    with open(OUT, "a") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def record(pid):
+    base = f"/proc/{pid}/task"
+    main = {}
+    for t in os.listdir(base):
+        n = read(f"{base}/{t}/comm")
+        if n.startswith(("Draw", "Update")):
+            main[n.split()[0]] = f"{base}/{t}"
+    if len(main) < 2:
+        return
+    hypr = find("Hyprland")
+    log, history = Log(), deque(maxlen=50)
+    prev = {k: sched(p + "/schedstat") for k, p in main.items()}
+    faults = {k: stat(p + "/stat")[2] for k, p in main.items()}
+    quiet = dict.fromkeys(main, 0.0)       # how long each thread has done nothing
+    threads = table(glob.glob(base + "/*"))
+    programs = table(glob.glob("/proc/[0-9]*"))
+    t_threads = t_programs = t_log = last = time.monotonic()
+    press, open_stall, was, count, began = pressure(), None, False, 0, last
+    while os.path.exists(base):
+        time.sleep(STEP)
+        now = time.monotonic()
+        gap, last = now - last, now
+        if now - t_log > 0.25:
+            log.poll()
+            t_log = now
+            if log.playing != was:
+                if was:
+                    write({"kind": "map", "end": time.strftime("%F %T"), "seconds": round(now - began), "stalls": count})
+                was, count, began = log.playing, 0, now
+                quiet = dict.fromkeys(main, 0.0)
+        if not log.playing:
+            time.sleep(0.2)
+            last = time.monotonic()
+            prev = {k: sched(p + "/schedstat") or prev[k] for k, p in main.items()}
+            continue
+        sample = {"late_ms": round((gap - STEP) * 1000, 1)}
+        for k, p in main.items():
+            c = sched(p + "/schedstat")
+            if not c:
+                return
+            ran, runs = (c[0] - prev[k][0]) / 1e6, c[2] - prev[k][2]
+            sample[k] = {"ran_ms": round(ran, 1), "waited_ms": round((c[1] - prev[k][1]) / 1e6, 1), "runs": runs}
+            prev[k] = c
+            quiet[k] = quiet[k] + gap if ran < gap * 1000 * 0.02 else 0.0
+        history.append(sample)
+        worst = max(quiet.values())
+        if open_stall is None and (worst * 1000 >= STALL_MS or sample["late_ms"] >= STALL_MS):
+            open_stall = {"kind": "stall", "at": time.strftime("%F %T") + f".{int(time.time() * 1000) % 1000:03d}",
+                          "in_map_s": round(now - began, 1), "peak_ms": 0, "before": list(history)[-15:],
+                          "state": {k: dict(state=(s := stat(p + "/stat"))[1], faults_since_look=s[2] - faults[k],
+                                            in_kernel=read(p + "/wchan")) for k, p in main.items()}}
+        if open_stall is not None:
+            open_stall["peak_ms"] = max(open_stall["peak_ms"], round(worst * 1000), round(sample["late_ms"]))
+            if worst == 0:
+                p2 = pressure()
+                new_t, new_p = table(glob.glob(base + "/*")), table(glob.glob("/proc/[0-9]*"))
+                open_stall |= {"osu_threads": used(threads, new_t), "osu_over_s": round(now - t_threads, 2),
+                               "programs": used(programs, new_p), "programs_over_s": round(now - t_programs, 2),
+                               "system_waits_ms": {k: round((p2[k] - press[k]) / 1000, 1) for k in p2},
+                               "hyprland": stat(f"/proc/{hypr}/stat") if hypr else None}
+                write(open_stall)
+                threads, programs, press, open_stall = new_t, new_p, p2, None
+                t_threads = t_programs = now
+                count += 1
+        elif now - t_threads > 1:
+            threads, press, t_threads = table(glob.glob(base + "/*")), pressure(), now
+            faults = {k: threads.get(p, (0, 0, faults[k]))[2] for k, p in main.items()}
+            if now - t_programs > 5:
+                programs, t_programs = table(glob.glob("/proc/[0-9]*")), now
+            last = time.monotonic()
+
+
+def show(n):
+    for line in open(OUT).read().splitlines()[-n:]:
+        r = json.loads(line)
+        if r["kind"] == "map":
+            print(f"{r['end']}  map of {r['seconds']} s, {r['stalls']} stalls")
+        else:
+            print(f"{r['at']}  STALL {r['peak_ms']} ms, waits {r['system_waits_ms']}, {r['state']}")
+            print("    osu!: ", *(f"{x['name']} {x['ms']}ms/{x['faults']}f" for x in r["osu_threads"]), sep="  ")
+            print("    other:", *(f"{x['name']} {x['ms']}ms/{x['faults']}f" for x in r["programs"]), sep="  ")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["show"]:
+        show(int(sys.argv[2]) if len(sys.argv) > 2 else 20)
+        sys.exit()
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    while True:
+        if pid := find("osu!"):
+            record(pid)
+        time.sleep(5)
