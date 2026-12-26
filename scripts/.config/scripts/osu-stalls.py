@@ -168,6 +168,8 @@ def record(pid):
 
 
 def show(n):
+    if not os.path.exists(OUT):
+        sys.exit("nothing recorded yet")
     for line in open(OUT).read().splitlines()[-n:]:
         r = json.loads(line)
         if r["kind"] == "map":
