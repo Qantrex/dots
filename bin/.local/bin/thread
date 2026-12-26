@@ -4317,10 +4317,11 @@ def owner_words(text):
 
 def owner_prompt_at(name, tpath, queued=False, last=400, wide=False):
     """Unix time of the newest prompt the owner typed into the thread's window, else 0. Not the owner's: a peer
-    message, code's lines (CODE_LINES, a relay's wording) and anything `thread send`, `thread start` or
-    `thread resume` typed (note_typed, the durations log) shortly before. queued: also what they typed while a turn
-    ran. last: how many of the transcript's last lines count, 0 for all. wide: rather count one too many
-    (make_room): also owner_words, and what code typed hides one prompt each, not every prompt of the next 2 minutes."""
+    message, code's lines (CODE_LINES, a relay's wording) and what `thread send`, `thread start` or `thread resume`
+    typed (note_typed, the durations log): each of these hides the one prompt nearest to it, never the owner's next one
+    (2026-12-26: typed 12 s after a `thread send`, it didn't count, and the thread's question went to the main chat).
+    queued: also what they typed while a turn ran. last: how many of the transcript's last lines count, 0 for all.
+    wide: rather count one too many (make_room): also owner_words."""
     try:
         with open(tpath, encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()[-last:]
@@ -4336,7 +4337,8 @@ def owner_prompt_at(name, tpath, queued=False, last=400, wide=False):
         except ValueError:
             continue
         a = e.get("attachment") or {}
-        if queued and a.get("type") == "queued_command":
+        waited = a.get("type") == "queued_command"
+        if waited:
             e = {"type": "user", "timestamp": e.get("timestamp", ""), "origin": a.get("origin"),
                  "message": {"content": a.get("prompt")}}
         if e.get("type") != "user" or "toolUseResult" in e or e.get("isMeta") or peer_message(e):
@@ -4348,8 +4350,9 @@ def owner_prompt_at(name, tpath, queued=False, last=400, wide=False):
             continue
         text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))
         at = iso_ts(e.get("timestamp", "")) or 0
-        if (text.lstrip().startswith(CODE_LINES) or relay_text(text, names)) and not (wide and owner_words(text)):
-            hidden.append(at)
+        if waited and not queued or (text.lstrip().startswith(CODE_LINES) or relay_text(text, names)) \
+                and not (wide and owner_words(text)):
+            hidden.append(at)                   # still the one that code's typing hides
             continue
         prompts.append(at)
     if not prompts:
@@ -4370,18 +4373,14 @@ def owner_prompt_at(name, tpath, queued=False, last=400, wide=False):
         except ValueError:
             continue
         if ev.get("thread") == name and ev.get("event") in ("start", "resume"):
-            (opened if wide else typed).append(ev.get("ts") or 0)
-    if wide:
-        rest = sorted([(t, True) for t in prompts] + [(t, False) for t in hidden])
-        for x, after in [(x, 120) for x in typed] + [(x, 15) for x in opened]:     # a brief is there within 3 s
-            code = next((p for p in rest if x - 10 <= p[0] <= x + after), None)
-            if code:
-                rest.remove(code)
-        return max([t for t, owner in rest if owner], default=0)
-    for t in sorted(prompts, reverse=True):
-        if not any(t - 120 <= x <= t + 10 for x in typed):
-            return t
-    return 0
+            opened.append(ev.get("ts") or 0)
+    # A typed text is a prompt within 2 s of its time, later when it had to wait; a brief is there within 15 s.
+    rest = [(t, True) for t in prompts] + [(t, False) for t in hidden]
+    for x, after in [(x, 120) for x in typed] + [(x, 15) for x in opened]:
+        code = min((p for p in rest if x - 10 <= p[0] <= x + after), key=lambda p: abs(p[0] - x), default=None)
+        if code:
+            rest.remove(code)
+    return max([t for t, owner in rest if owner], default=0)
 
 
 def owner_in_turn(name, tpath):

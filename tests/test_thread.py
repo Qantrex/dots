@@ -2354,6 +2354,32 @@ class AskWhereTest(WatchBase):
         self.e.transcript("s-demo", self.talk(16 * 60))                     # too long ago
         self.assertEqual(self.where()[0], 1)
 
+    def code_typed(self, *ago):
+        d = os.path.join(self.e.dir, "state", "agentic", "typed")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "demo.json"), "w") as f:
+            json.dump([T0 + self.now - a for a in ago], f)
+
+    def test_the_owner_typed_right_after_a_thread_send(self):
+        """2026-12-26: `thread send` at 02:07:14, the owner's prompt at 02:07:26, the question at 02:09:50. The prompt
+        counted as code's, and the question went to the main chat."""
+        typed = lambda ago, text: dict(prompt(self.now - ago, text), origin={"kind": "human"}, promptSource="typed")
+        self.main_chat(171)                                                 # the main chat, whose turn ran the send
+        self.code_typed(156)
+        for sent in ("From the main chat: go on with step 2", "go on with step 2"):
+            before = [typed(473, "is it live?"), answer(self.now - 460), typed(156.03, sent)]
+            self.e.transcript("s-demo", before + [answer(self.now - 100)])
+            self.assertEqual(self.where()[0], 1, "only code typed since")
+            self.e.transcript("s-demo", before + [typed(144, "move the button to a corner"), answer(self.now - 100)])
+            self.assertEqual(self.where(), (0, ""))
+            self.e.transcript("s-demo", before[:2] + [typed(160, "move the button"), before[2], answer(self.now - 100)])
+            self.assertEqual(self.where(), (0, ""), "typed 4 s before it")
+        # Sent while a turn ran, it is recorded as a waiting one, and the owner's next prompt is still theirs.
+        waited = {"type": "attachment", "timestamp": iso(self.now - 156), "attachment": {
+            "type": "queued_command", "prompt": "go on with step 2", "origin": {"kind": "human"}}}
+        self.e.transcript("s-demo", [waited, answer(self.now - 150), typed(144, "move the button")])
+        self.assertEqual(self.where(), (0, ""))
+
     def test_after_a_handover_by_hand_the_re_ask_goes_to_the_main_chat(self):
         self.e.transcript("s-demo", self.talk(60))
         handed = os.path.join(self.e.dir, "state", "agentic", "handed")
