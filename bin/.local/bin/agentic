@@ -106,7 +106,7 @@ off)
     if has_main_window; then
         # Gracefully when nothing is typed; otherwise just close the window (nothing gets answered).
         pane=$(main_pane)
-        main_idle_prompt && { tmux send-keys -t "$pane" '/exit' Enter; sleep 2; }
+        main_idle_prompt && { tmux copy-mode -q -t "$pane"; tmux send-keys -t "$pane" '/exit' Enter; sleep 2; }
         tmux kill-window -t "$pane" 2>/dev/null
     fi
     echo "Main chat, its threads and the focus recorder are off; data kept. 'agentic on' brings them back."
@@ -201,6 +201,7 @@ restart)
     if ! main_idle_prompt || tmux capture-pane -p -t "$pane" | grep -v '^[[:space:]]*$' | tail -8 | grep -q 'esc to interrupt'; then
         echo "The main chat is answering, or has something typed or a question open; restart it when it's idle."; exit 1
     fi
+    tmux copy-mode -q -t "$pane"                # scrolled up, it would take the keys for itself
     tmux send-keys -t "$pane" '/exit' Enter; sleep 2
     start_main                                  # before the old window goes, so the session never runs empty
     tmux kill-window -t "$pane" 2>/dev/null

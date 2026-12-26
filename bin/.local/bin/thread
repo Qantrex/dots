@@ -755,6 +755,7 @@ def stop(name):
         if not empty_prompt(pane):
             print(f"'{name}' has a question, a dialog or typed text open; not stopping it (answer or close it yourself).")
             return False
+        leave_copy_mode(pane)
         if fm.get("origin") == "bare":       # slash commands are off there: Ctrl+D twice, as a person quits
             sh(["tmux", "send-keys", "-t", pane, "C-d"])
             time.sleep(0.3)
@@ -946,6 +947,7 @@ def interrupt(pane, tpath=""):
     stopped a hung test, a message queued 30 min before started the next turn at once, and the pane, still
     "esc to interrupt", made --now give up and type nothing)."""
     before = size_of(tpath) if tpath else -1
+    leave_copy_mode(pane)
     if subprocess.run(["tmux", "send-keys", "-t", pane, "Escape"]).returncode:
         return False, ""
     end = time.time() + 8
@@ -1000,6 +1002,12 @@ def shows(pane, typed, wait=5.0):
         time.sleep(0.02)
 
 
+def leave_copy_mode(pane):
+    """A window left scrolled up is in tmux's copy mode, which takes every key for itself while send-keys still says 0:
+    a message was lost and counted as sent, an /exit never arrived (2026-12-26). Call before typing."""
+    sh(["tmux", "copy-mode", "-q", "-t", pane])
+
+
 def send_to(pane, text, name="", quiet=True):
     if not empty_prompt(pane):
         if not quiet:
@@ -1026,6 +1034,7 @@ def send_to(pane, text, name="", quiet=True):
     # takes a second, and a dialog that comes up in that time must not get the rest or the Enter.
     # -l: literal keys, --: a text starting with a dash is still text.
     paced = len(text) > PIECE or "\n" in text
+    leave_copy_mode(pane)
     for n in range(0, len(text), PIECE):
         if n:
             time.sleep(0.03)
@@ -4228,6 +4237,7 @@ def handover(name, why):
         return False
     sh(["tmux", "set-option", "-wu", "-t", pane, "@asking"])
     if not empty_prompt(pane):
+        leave_copy_mode(pane)
         subprocess.run(["tmux", "send-keys", "-t", pane, "Escape"])
         end = time.time() + 8
         while time.time() < end and not empty_prompt(pane):

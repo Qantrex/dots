@@ -2328,7 +2328,7 @@ import json, os, sys
 d = os.environ["HOME"]; st = os.path.join(d, "pane.json")
 s = json.load(open(st)) if os.path.exists(st) else {"typed": "", "sent": [], "keys": 0, "pieces": [],
                                                     "running": bool(os.environ.get("RUNNING")), "queued": [],
-                                                    "esc": 0}
+                                                    "esc": 0, "scrolled": bool(os.environ.get("SCROLLED"))}
 a = sys.argv[1:]; rc = 0
 if a[0] == "list-windows":
     print("demo\t2\t100\t%0\t0")
@@ -2344,6 +2344,10 @@ elif a[0] == "capture-pane":
     else:
         print("some output\n" + ("  \u23bf  Interrupted \u00b7 What should Claude do instead?\n" if s["esc"] else "")
               + "\u276f " + shown + "\n  status line" + (" \u00b7 1 shell" if os.environ.get("SHELLS") else ""))
+elif a[0] == "copy-mode" and "-q" in a:
+    s["scrolled"] = False
+elif a[0] == "send-keys" and s["scrolled"]:     # copy mode takes the keys for itself, and tmux says 0
+    pass
 elif a[0] == "send-keys":
     s["keys"] += 1
     if str(s["keys"]) == os.environ.get("FAIL_AT"):
@@ -2403,6 +2407,11 @@ class SendTest(unittest.TestCase):
         self.assertEqual((code, p["sent"]), (0, ["-x starts with a dash"]))
         code, p, _ = self.send("x" * 300)
         self.assertEqual((code, p["pieces"]), (0, [300]))
+
+    def test_a_window_left_scrolled_up_gets_the_message_too(self):
+        """2026-12-26: `thread send` said sent, and tmux had taken every key for its copy mode."""
+        code, p, _ = self.send("go on", SCROLLED=1)
+        self.assertEqual((code, p["sent"]), (0, ["go on"]))
 
     def test_a_long_text_is_typed_in_pieces_and_arrives_whole(self):
         long = "".join(chr(97 + i % 26) for i in range(2000))

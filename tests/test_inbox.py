@@ -141,6 +141,87 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(self.read(self.typed).count("Part one."), 1)
         self.assertIn("cut to 4000 of 4500", self.run_inbox("add", "--long", "info", "pc", "y" * 4500).stderr)
 
+    def stub(self, name, body):
+        path = os.path.join(self.dir, "stubbin", name)
+        with open(path, "w") as f:
+            f.write("#!/bin/bash\n" + body + "\n")
+        os.chmod(path, 0o755)
+
+    def start(self, *args):
+        return subprocess.Popen([sys.executable, INBOX, *args], env=self.env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+
+    def events(self):
+        return [json.loads(l) for l in self.read(os.path.join(self.state, "inbox.jsonl")).splitlines()]
+
+    def test_a_wake_leaves_the_scrolled_up_view_first(self):
+        """In copy mode (the owner scrolled up) tmux takes the keys for itself and says 0: the wake was lost and counted
+        as shown (2026-12-26)."""
+        mode = os.path.join(self.dir, "copy-mode")
+        open(mode, "w").close()
+        self.stub("tmux", f'''case "$1" in
+  list-windows) printf "main\\t0\\t%%1\\n" ;;
+  capture-pane) echo "❯ " ;;
+  copy-mode) [[ " $* " == *" -q "* ]] && rm -f {mode} ;;
+  send-keys) [[ -e {mode} ]] || echo "$*" >> {self.typed} ;;
+esac; exit 0''')
+        self.needs("demo", "your yes")
+        self.assertTrue(os.path.exists(self.typed), "typed into the scrolled-up view")
+        self.assertIn("your yes", self.read(self.typed))
+
+    def test_two_wakes_at_once_do_not_type_into_each_other(self):
+        self.stub("tmux", f'''case "$1" in
+  list-windows) printf "main\\t0\\t%%1\\n" ;;
+  capture-pane) echo "❯ " ;;
+  send-keys) if [[ " $* " == *" Enter "* ]]; then echo ENTER >> {self.typed}; else echo "TEXT" >> {self.typed}; sleep 0.5; fi ;;
+esac''')
+        for p in [self.start("add", "--wake", "broke", "systemd", f"unit u{i} failed") for i in (1, 2)]:
+            p.wait(timeout=30)
+        self.assertEqual(self.read(self.typed).split(), ["TEXT", "ENTER", "TEXT", "ENTER"])
+        self.assertEqual(len(self.read(os.path.join(self.state, "inbox.wakes")).splitlines()), 2)
+
+    def test_a_wake_tmux_refused_is_not_marked_shown(self):
+        self.stub("tmux", '''case "$1" in
+  list-windows) printf "main\\t0\\t%%1\\n" ;;
+  capture-pane) echo "❯ " ;;
+  send-keys) echo "can't find pane: %1" >&2; exit 1 ;;
+esac''')
+        self.assertIn("skipped: ", self.needs("demo", "your yes"))
+        self.assertFalse(self.events()[-1]["shown"])
+
+    def test_an_event_the_prompt_hook_already_showed_is_not_typed_too(self):
+        go, asked = os.path.join(self.dir, "go"), os.path.join(self.dir, "asked")
+        with open(os.path.join(self.dir, ".local", "bin", "claude"), "w") as f:     # `claude agents` takes a while
+            f.write(f'#!/bin/sh\ntouch {asked}\nwhile [ ! -e {go} ]; do sleep 0.05; done\n'
+                    'echo \'[{"name":"main-chat","status":"idle"}]\'\n')
+        p = self.start("add", "--wake", "needs", "thread", "'demo': needs: your yes")
+        end = time.time() + 20
+        while not os.path.exists(asked) and time.time() < end:
+            time.sleep(0.02)
+        self.assertIn("your yes", self.run_inbox("new", "--context").stdout)         # the owner's prompt took it
+        open(go, "w").close()
+        p.wait(timeout=30)
+        self.assertFalse(os.path.exists(self.typed), "typed once more")
+
+    def test_one_latin1_file_name_does_not_stop_collect(self):
+        d = os.path.join(self.dir, "Downloads")
+        os.makedirs(d)
+        open(os.path.join(os.fsencode(d), b"Pr\xfcfung.pdf"), "wb").close()              # as out of an old zip
+        self.stub("systemctl", 'echo "backup.service loaded failed failed Backup"')
+        self.run_inbox("collect")
+        self.run_inbox("collect")
+        out = self.run_inbox("list").stdout
+        self.assertIn("backup.service", out)
+        self.assertEqual(out.count("fung.pdf"), 1)
+
+    def test_a_download_that_lands_while_collect_runs_is_reported_next_time(self):
+        d = os.path.join(self.dir, "Downloads")
+        os.makedirs(d)
+        self.stub("systemctl", f"[[ -e {d}/late.pdf ]] || {{ sleep 0.1; echo x > {d}/late.pdf; sleep 0.1; }}")
+        self.run_inbox("collect")
+        self.run_inbox("collect")
+        self.assertEqual(self.run_inbox("list").stdout.count("late.pdf"), 1)
+
     def test_parallel_writers_lose_nothing_and_leave_no_temp_files(self):
         """Two units that fail in the same second both run `inbox add` (2026-12-04: one shared .tmp name, one
         writer renamed the other's file away and crashed). 24 writers at once, plus an `ack` racing them."""

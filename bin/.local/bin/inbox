@@ -99,6 +99,9 @@ WAKE_TEXT = 400               # a longer event wakes with its start only; the pr
 
 
 def add(level, source, text, untrusted=False, key=None, want_wake=False, limit=SHORT, quiet=False):
+    # A file name that isn't UTF-8 (out of an old zip) can't be saved as it is: every later `inbox collect` died on it.
+    source, text, key = (s and s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+                         for s in (source, text, key))
     if len(text) > limit:
         print(f"inbox: text cut to {limit} of {len(text)} characters", file=sys.stderr)
     with locked():
@@ -219,9 +222,33 @@ def wake_key(e):
 
 def wake(e):
     """Tell the idle main chat by typing one line into its prompt, only when nobody is typing there."""
-    r = try_wake(e)
+    r = wake_alone(e)
     log_wake(e, r)
     return r == "woken"
+
+
+def wake_alone(e):
+    """try_wake, one at a time: two at once typed into each other's line (2026-12-26). Its own lock, since try_wake
+    takes the inbox's."""
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, "inbox.wake.lock"), "a") as f:
+        end = time.time() + 6                       # a stop hook has 10 s in all
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return try_wake(e)
+            except BlockingIOError:
+                if time.time() > end:
+                    return "skipped: another wake is being typed (inbox flush at the main chat's next stop)"
+                time.sleep(0.05)
+
+
+def keys(pane, *args):
+    """Whether tmux took the keys."""
+    try:
+        return subprocess.run(["tmux", "send-keys", "-t", pane, *args], capture_output=True, timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def try_wake(e):
@@ -293,8 +320,13 @@ def try_wake(e):
                + f" … ({len(e['text'])} characters: the whole message is in the inbox lines added below)")
     else:
         msg = "[inbox, from code] " + fmt(e)[2:] + " (inbox new shows the rest)"
-    sh(["tmux", "send-keys", "-t", pane, "-l", msg.replace("\n", " ")])
-    sh(["tmux", "send-keys", "-t", pane, "Enter"])
+    now_ = [x for x in load() if x["ts"] == e["ts"] and x["source"] == e["source"]]
+    if now_ and all(x.get("shown") or x.get("woken") for x in now_):
+        return "skipped: the main chat has it already"      # its prompt hook took it while this looked at the screen
+    # A window left scrolled up is in copy mode: tmux takes the keys for itself there and still says 0.
+    sh(["tmux", "copy-mode", "-q", "-t", pane])
+    if not keys(pane, "-l", msg.replace("\n", " ")) or not keys(pane, "Enter"):
+        return f"skipped: tmux did not take the keys for pane {pane}"
     with open(wf, "w") as f:
         f.write("\n".join(f"{t} {k}" + (" reply" if r else "") for t, k, r in recent + [(time.time(), key, reply)])
                 + "\n")
@@ -328,7 +360,7 @@ def flush():
         e = dict(p)
         if len(pending) > 1:
             e["text"] = e["text"][:200] + f" (+{len(pending) - 1} more waiting)"
-        r = try_wake(e)
+        r = wake_alone(e)
         if not r.startswith("skipped: wake limit"):
             break
     log_wake(e, "flush: " + r)
@@ -363,6 +395,7 @@ def prune(days=7):
 
 def collect():
     prune(7)
+    began = time.time()                 # what lands while this looks counts next time
     last = os.path.getmtime(MARK) if os.path.exists(MARK) else time.time() - 86400
     found = 0
     for folder, label in ((os.path.join(HOME, "Downloads"), "download"),
@@ -394,6 +427,7 @@ def collect():
             found += 1
     os.makedirs(STATE, exist_ok=True)
     open(MARK, "w").close()
+    os.utime(MARK, (began, began))
     return found
 
 
