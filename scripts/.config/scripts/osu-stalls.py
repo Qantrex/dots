@@ -55,6 +55,19 @@ def interrupts():
     return n
 
 
+def desktop(path):
+    """Hyprland's major faults and its processor time in ms, in its own code and in the kernel"""
+    s = read(path + "/stat")
+    f = s[s.rindex(")") + 2:].split() if s else [0] * 13
+    return int(f[9]), int(f[11]) * 1000 // TICK, int(f[12]) * 1000 // TICK
+
+
+def unpacked():
+    """pages fetched back from compressed swap in RAM and from the disk, whole system"""
+    v = dict(line.split() for line in read("/proc/vmstat").splitlines())
+    return int(v.get("zswpin", 0)), int(v.get("pswpin", 0))
+
+
 def pressure():
     out = {}
     for k in ("cpu", "io", "memory"):
@@ -131,6 +144,7 @@ def record(pid):
     if hypr := find("Hyprland"):
         main["Hyprland"] = f"/proc/{hypr}/task/{hypr}"
     card = interrupts()
+    desk, pages = desktop(main.get("Hyprland", "")), unpacked()
     log, history = Log(), deque(maxlen=50)
     prev = {k: sched(p + "/schedstat") for k, p in main.items()}
     faults = {k: stat(p + "/stat")[2] for k, p in main.items()}
@@ -166,6 +180,7 @@ def record(pid):
             last = time.monotonic()
             prev = {k: sched(p + "/schedstat") or prev[k] for k, p in main.items()}
             card = interrupts()
+            desk, pages = desktop(main.get("Hyprland", "")), unpacked()
             continue
         sample = {"late_ms": round((gap - STEP) * 1000, 1)}
         for k, p in main.items():
@@ -181,11 +196,16 @@ def record(pid):
             c = interrupts()
             sample["Graphics"], card = c - card, c
             quiet["Graphics"] = quiet["Graphics"] + gap if sample["Graphics"] < gap * ALIVE["Graphics"] else 0.0
+        # since the last look: Hyprland's faults, ms in its own code, ms in the kernel; pages unpacked, pages from disk
+        d, u = desktop(main.get("Hyprland", "")), unpacked()
+        sample["swap"], desk, pages = [b - a for a, b in zip(desk + pages, d + u)], d, u
         history.append(sample)
+        if open_stall is not None:
+            open_stall["during"].append(sample["swap"])
         worst = max(quiet.values())
         if open_stall is None and (worst * 1000 >= STALL_MS or sample["late_ms"] >= STALL_MS):
             open_stall = {"kind": "stall", "at": time.strftime("%F %T") + f".{int(time.time() * 1000) % 1000:03d}",
-                          "still": [], "in_map_s": round(now - began, 1), "peak_ms": 0, "before": list(history)[-15:],
+                          "still": [], "during": [], "in_map_s": round(now - began, 1), "peak_ms": 0, "before": list(history)[-15:],
                           "state": {k: dict(state=(s := stat(p + "/stat"))[1], faults_since_look=s[2] - faults[k],
                                             in_kernel=read(p + "/wchan")) for k, p in main.items()}}
         if open_stall is not None:
@@ -224,6 +244,9 @@ def show(n):
         else:
             what = "STALL" if r["kind"] == "stall" else "at the end of a map, not counted:"
             print(f"{r['at']}  {what} {r['peak_ms']} ms in {', '.join(r.get('still', [])) or 'the whole system'}, in front {r.get('in_front')}, waits {r['system_waits_ms']}, {r['state']}")
+            if r.get("during"):
+                a = [sum(c) for c in zip(*r["during"], *(b["swap"] for b in r["before"][-4:]))]
+                print(f"    Hyprland: {a[0]} faults, {a[1]} ms own code, {a[2]} ms kernel; system: {a[3]} pages unpacked, {a[4]} from disk")
             print("    osu!: ", *(f"{x['name']} {x['ms']}ms/{x['faults']}f" for x in r["osu_threads"]), sep="  ")
             print("    other:", *(f"{x['name']} {x['ms']}ms/{x['faults']}f" for x in r["programs"]), sep="  ")
 
