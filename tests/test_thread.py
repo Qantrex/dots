@@ -1135,7 +1135,7 @@ class BackgroundStallTest(ProcWatchBase):
         self.e.transcript("s-demo", [prompt(0), bash(5, "t1", "run the check in the background")])
         time.sleep(0.5)
 
-    def lines_after_twenty_minutes(self):
+    def lines_after_twenty_minutes(self, quiet=1500):
         self.e.run("watch")
         watch = os.path.join(self.e.dir, "state", "agentic", "watch")
         with open(watch + ".cpu.json") as f:
@@ -1146,7 +1146,7 @@ class BackgroundStallTest(ProcWatchBase):
             json.dump(c, f)
         with open(os.path.join(watch, "demo.json")) as f:
             w = json.load(f)
-        w["busy_at"] -= 1500
+        w["busy_at"] -= quiet
         with open(os.path.join(watch, "demo.json"), "w") as f:
             json.dump(w, f)
         time.sleep(1.5)
@@ -1184,6 +1184,45 @@ class BackgroundStallTest(ProcWatchBase):
         time.sleep(1)
         self.assertEqual(len(self.lines_after_twenty_minutes()), 1)          # stuck again, but no second line
         self.assertEqual(self.bar()["demo"]["state"], "stuck")
+
+    # What Claude Code's grep function does to the shell of a call: its name and command line become "_".
+    RENAMED = "exec zsh -fc 'jobs -Z _; while :; do sleep 10; done'"
+
+    def turn_ended(self):
+        said = answer(9, "It goes on once the game is closed.")
+        said["message"]["stop_reason"] = "end_turn"
+        self.e.transcript("s-demo", [prompt(0), bash(5, "t1", "check the game"), result(6, "t1", "open"), said])
+
+    def test_a_polling_loop_after_the_turn_is_a_wait(self):
+        """2026-12-26: a loop waited until a game had been closed for 10 minutes; "no process of its own runs"."""
+        self.thread_running(self.RENAMED)
+        self.turn_ended()
+        self.assertEqual(self.lines_after_twenty_minutes(), [])
+        lines = self.lines_after_twenty_minutes(2 * 3600)                    # it may poll for what never comes
+        self.assertEqual(len(lines), 1)
+        self.assertIn("`sleep 10`", lines[0])
+
+    def test_a_renamed_shell_in_a_running_turn_stalls_with_what_it_runs(self):
+        self.thread_running(self.RENAMED)
+        lines = self.lines_after_twenty_minutes()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("`sleep 10`", lines[0])
+
+    def test_after_the_turn_a_shell_that_is_gone_stalls(self):
+        self.thread_running("true")
+        self.turn_ended()
+        lines = self.lines_after_twenty_minutes()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("no process of its own runs", lines[0])
+
+    def test_after_the_turn_a_wait_for_an_idle_lock_holder_stalls(self):
+        self.start(["flock", self.lock, "sleep", "120"])
+        time.sleep(0.3)
+        self.thread_running(f"flock {self.lock} true; true")
+        self.turn_ended()
+        lines = self.lines_after_twenty_minutes()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("which is idle", lines[0])
 
     def test_a_live_monitor_or_a_named_start_time_is_waiting(self):
         self.thread_running("while :; do sleep 30; done")
@@ -1344,6 +1383,16 @@ class HungTest(ProcWatchBase):
         time.sleep(1)
         self.e.run("watch")
         self.assertEqual(len(self.lines()), 1)
+
+    def test_a_shell_that_renamed_itself_is_seen(self):
+        self.calling(f'exec zsh -fc "jobs -Z _; {self.HANGS}; true"')
+        self.five_idle_minutes()
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_a_planned_sleep_in_a_renamed_shell_is_not_hung(self):
+        self.calling("exec zsh -fc 'jobs -Z _; sleep 420; true'")
+        self.five_idle_minutes()
+        self.assertEqual(self.lines(), [])
 
     def test_a_hang_next_to_a_sleep_is_hung(self):
         self.calling(self.HANGS + " & sleep 420; true")

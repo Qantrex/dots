@@ -232,7 +232,8 @@
                                              right after a resume from suspend, gives one [stuck] inbox line
                                              with a wake and progress "stuck", once per quiet period (never
                                              while background shells or agents run for it; those give [stalled]
-                                             after 20 min, a Bash call without CPU [hung] after 5; both are
+                                             after 20 min, or 2 h once its turn is over and
+                                             its shell lives, a Bash call without CPU [hung] after 5; both are
                                              "stuck" in the progress and the bar too, until it moves). A turn that ended on an API error gets the same,
                                              except after a lost connection (or a 5xx): then the watch continues
                                              the thread by itself, the main chat and silent threads too, once the
@@ -5320,6 +5321,10 @@ QUIET_WOKE = 180    # the same right after a resume from suspend (see cmd_watch)
 # its own caller's lock for 32 min, a sleep loop polling for runs that had finished). A sleep loop costs about
 # 2 s of CPU in 5 min, a build hundreds: busy means at least STALL_CPU of one core.
 STALL_AFTER = 20 * 60
+# Once its turn is over, a live background shell is a wait on purpose: a loop that polls until a game is closed
+# (2026-12-26). What it polls for may never come, so after WAIT_AFTER there is one line all the same. A shell that is
+# gone, or one behind a lock whose holder is idle, gives the line after STALL_AFTER.
+WAIT_AFTER = 2 * 3600
 STALL_CPU = float(os.environ.get("THREAD_STALL_CPU", "0.05"))
 SHELLS = {"bash", "zsh", "sh", "dash", "fish"}
 # A Bash call in the foreground whose own processes use (almost) no CPU is hung? (2026-12-04: a test binary in a
@@ -5506,6 +5511,26 @@ def waiting_until(tpath):
             if at.timestamp() - ts <= WAIT_NAMED:
                 until = max(until, at.timestamp())
     return until
+
+
+def turn_over(tpath):
+    """The transcript's newest turn has ended: nothing said, called or answered after its last answer."""
+    try:
+        with open(tpath, "rb") as f:
+            f.seek(max(0, os.path.getsize(tpath) - 262144))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return False
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") == "system" and e.get("subtype") == "turn_duration":
+            return True
+        if e.get("type") in ("user", "assistant") or (e.get("attachment") or {}).get("type") == "queued_command":
+            return e["type"] == "assistant" and (e.get("message") or {}).get("stop_reason") == "end_turn"
+    return False
 
 
 def last_entry_ts(tpath, tail=262144):
@@ -6208,15 +6233,25 @@ def subtree(pid, kids):
     return out
 
 
+def is_shell(pid):
+    """A shell, also one that renamed itself: the grep, find and rg functions in Claude Code's shell snapshot run
+    `jobs -Z _`, after which name and command line are just "_" (2026-12-26). Its program is still the shell. A script
+    keeps its path in the command line and counts by its name, as before."""
+    try:
+        comm = open(f"/proc/{pid}/comm").read().strip()
+        if comm in SHELLS:
+            return True
+        prog = os.path.basename(os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)"))
+    except OSError:
+        return False
+    return prog in SHELLS and cmd_of(pid)[:15] == comm
+
+
 def work_tree(claude_pid, snap, kids):
     """The processes a session started: its shells and everything under them (not its MCP servers or LSPs)."""
     out = []
     for k in kids.get(claude_pid, []):
-        try:
-            comm = open(f"/proc/{k}/comm").read().strip()
-        except OSError:
-            continue
-        if comm in SHELLS:
+        if is_shell(k):
             out.extend(subtree(k, kids))
     return out
 
@@ -6308,7 +6343,7 @@ def tree_state(tree, cpu):
             if h not in own and cpu["busy"](subtree(h, cpu["kids"])):
                 return True, f"queues for {path} behind {holder or 'pid %d' % h}"
             return False, f"waits for {path}, held by {holder or 'pid %d' % h}, which is idle"
-    leaves = sorted({c[:60] for q in tree if not cpu["kids"].get(q) and (c := cmd_of(q))})
+    leaves = sorted({"a shell" if c == "_" else c[:60] for q in tree if not cpu["kids"].get(q) and (c := cmd_of(q))})
     return False, ("its processes idle: " + ", ".join(f"`{c}`" for c in leaves[:3])) if leaves else \
         "no process of its own runs"
 
@@ -6386,12 +6421,8 @@ def call_shell(claude_pid, since, snap, kids):
     hz, bt = os.sysconf("SC_CLK_TCK"), boot_wall()
     best = None
     for k in kids.get(claude_pid, []):
-        try:
-            comm = open(f"/proc/{k}/comm").read().strip()
-        except OSError:
-            continue
         start = bt + snap[k][1] / hz
-        if comm in SHELLS and since - 5 <= start <= since + 300 and (best is None or start < best[1]):
+        if since - 5 <= start <= since + 300 and (best is None or start < best[1]) and is_shell(k):
             best = (k, start)
     return best[0] if best else None
 
@@ -6402,7 +6433,7 @@ def planned_sleep(tree, cpu):
     for q in tree:
         argv = cmd_of(q).split()
         prog = os.path.basename(argv[0]).lstrip("-") if argv else ""
-        if prog in SHELLS or prog == "timeout" and cpu["kids"].get(q):
+        if prog in SHELLS or is_shell(q) or prog == "timeout" and cpu["kids"].get(q):
             continue
         times = [re.fullmatch(r"(\d+\.?\d*|\.\d+)([smhd]?)", a) for a in argv[1:]]
         if prog != "sleep" or not times or None in times:      # `sleep infinity` is no planned wait either
@@ -6460,16 +6491,19 @@ def hung_check(name, t, ag, w, act, now, cpu, tpath):
 
 
 def background_stall(name, t, ag, w, act, now, cpu, tpath):
-    """For a working thread with background work: one [stalled] line when it looks stuck (see STALL_AFTER).
+    """For a working thread with background work: one [stalled] line when it looks stuck (see STALL_AFTER, WAIT_AFTER).
     Shares w["reported"] with the screen rule, so one quiet spell is one line whichever rule sees it."""
     pid = (ag.get(t.get("session", "")) or {}).get("pid")
-    busy, what = True, ""
+    busy, what, after = True, "", STALL_AFTER
     if cpu and pid:
-        busy, what = tree_state(work_tree(int(pid), cpu["snap"], cpu["kids"]), cpu)
+        tree = work_tree(int(pid), cpu["snap"], cpu["kids"])
+        busy, what = tree_state(tree, cpu)
+        if any(cmd_of(q) for q in tree) and not what.startswith("waits for ") and turn_over(tpath):   # no zombies
+            after = WAIT_AFTER
     if busy or not w.get("busy_at"):
         w["busy_at"] = now
     last = max(w["busy_at"], act, waiting_until(tpath) if tpath else 0)
-    if now - last < STALL_AFTER:
+    if now - last < after:
         if (cpu and pid) or now - act < STALL_AFTER:       # without a CPU snapshot nothing was seen to move
             unmark_stuck(name, "stalled", "in the background: moving again")
         return
