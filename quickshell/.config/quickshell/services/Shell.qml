@@ -81,6 +81,9 @@ Singleton {
     IpcHandler {
         target: "notifs"
         function dnd(): void { Notifs.setDnd(!Notifs.dnd); }
+        // Popups "on" or "off", for scripts that must put back what they found (osu! turns them off while it runs).
+        function state(): string { return Notifs.dnd ? "off" : "on"; }
+        function set(popups: string): void { Notifs.setDnd(popups === "off"); }
         function clear(): void { Notifs.clearAll(); }
     }
 
