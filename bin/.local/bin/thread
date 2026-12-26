@@ -4551,7 +4551,7 @@ def main_prompt_at():
         newest = max(glob.glob(os.path.join(MAIN_PROJECTS, "*.jsonl")), key=os.path.getmtime)
     except (ValueError, OSError):
         return 0
-    return owner_prompt_at("main", newest)
+    return owner_prompt_at("main", newest, queued=True)
 
 
 def ask_here(name):
@@ -4571,7 +4571,7 @@ def ask_here(name):
         return ""
     fm = read(name)[0] or {}
     tpath = transcript_of(fm.get("session", "")) if fm.get("session") else None
-    at = owner_prompt_at(name, tpath) if tpath else 0
+    at = owner_prompt_at(name, tpath, queued=True) if tpath else 0
     if at and time.time() - at < OWNER_TALK and at >= main_prompt_at():
         return ""
     return "the owner is not working with you in your window"

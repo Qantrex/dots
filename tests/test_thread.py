@@ -7,6 +7,7 @@ Everything runs in a throwaway HOME and XDG folders. Only commands that never to
 signal, durations), or `watch` and `send` with tmux, `claude agents` and `inbox` stubbed, so the real threads and
 the main chat are never typed into.
 """
+import glob
 import json
 import shlex
 import time
@@ -2379,6 +2380,17 @@ class AskWhereTest(WatchBase):
             "type": "queued_command", "prompt": "go on with step 2", "origin": {"kind": "human"}}}
         self.e.transcript("s-demo", [waited, answer(self.now - 150), typed(144, "move the button")])
         self.assertEqual(self.where(), (0, ""))
+
+    def test_typed_while_a_turn_ran_counts_in_both_windows(self):
+        waited = lambda ago: {"type": "attachment", "timestamp": iso(self.now - ago), "attachment": {
+            "type": "queued_command", "prompt": "a smaller one, please", "origin": {"kind": "human"}}}
+        self.main_chat(200)
+        self.e.transcript("s-demo", self.talk(300) + [waited(100)])
+        self.assertEqual(self.where(), (0, ""))
+        main = glob.glob(os.path.join(self.e.dir, ".claude", "projects", "*", "m.jsonl"))[0]
+        with open(main, "a") as f:
+            f.write(json.dumps(waited(60)) + "\n")
+        self.assertEqual(self.where()[0], 1)
 
     def test_after_a_handover_by_hand_the_re_ask_goes_to_the_main_chat(self):
         self.e.transcript("s-demo", self.talk(60))
