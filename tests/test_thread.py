@@ -1198,9 +1198,38 @@ class BackgroundStallTest(ProcWatchBase):
         self.thread_running(self.RENAMED)
         self.turn_ended()
         self.assertEqual(self.lines_after_twenty_minutes(), [])
-        lines = self.lines_after_twenty_minutes(2 * 3600)                    # it may poll for what never comes
-        self.assertEqual(len(lines), 1)
-        self.assertIn("`sleep 10`", lines[0])
+        self.assertEqual(self.lines_after_twenty_minutes(2 * 3600), [])      # 14:15 the same day: a line after 2 h
+
+    def test_a_waiter_marked_stuck_is_working_again(self):
+        self.thread_running(self.RENAMED)                                    # its turn still runs: stalled
+        self.assertEqual(len(self.lines_after_twenty_minutes()), 1)
+        self.assertEqual(self.bar()["demo"]["state"], "stuck")
+        self.turn_ended()
+        self.e.run("watch")
+        self.assertEqual(self.bar()["demo"]["state"], "working")
+
+    def test_other_waits_after_the_turn(self):
+        """A loop whose check takes most of its time, and one long sleep."""
+        for cmd in ("while :; do timeout 0.7 tail -f /dev/null; done", "sleep 9000; true"):
+            with self.subTest(cmd):
+                self.thread_running(cmd)
+                self.turn_ended()
+                self.assertEqual(self.lines_after_twenty_minutes(2 * 3600), [])
+
+    def test_a_hung_command_after_the_turn_stalls_after_two_hours(self):
+        """Alone, next to a waiter in the same shell, and a sleep without an end."""
+        hangs = HungTest.HANGS
+        for n, cmd in enumerate((hangs + "; true", hangs + " & while :; do sleep 10; done", "sleep infinity; true")):
+            with self.subTest(cmd):
+                if os.path.exists(self.added):
+                    os.remove(self.added)
+                shutil.rmtree(os.path.join(self.e.dir, "state", "agentic", "watch"), ignore_errors=True)
+                self.thread_running(cmd)
+                self.turn_ended()
+                self.assertEqual(self.lines_after_twenty_minutes(), [])
+                lines = self.lines_after_twenty_minutes(2 * 3600)
+                self.assertEqual(len(lines), 1)
+                self.assertIn("sleep infinity" if n == 2 else "import signal", lines[0])
 
     def test_a_renamed_shell_in_a_running_turn_stalls_with_what_it_runs(self):
         self.thread_running(self.RENAMED)

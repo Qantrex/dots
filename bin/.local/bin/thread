@@ -232,8 +232,9 @@
                                              right after a resume from suspend, gives one [stuck] inbox line
                                              with a wake and progress "stuck", once per quiet period (never
                                              while background shells or agents run for it; those give [stalled]
-                                             after 20 min, or 2 h once its turn is over and
-                                             its shell lives, a Bash call without CPU [hung] after 5; both are
+                                             after 20 min; once its turn is over, a command
+                                             that stands still after 2 h, a loop that only
+                                             waits never; a Bash call without CPU [hung] after 5; both are
                                              "stuck" in the progress and the bar too, until it moves). A turn that ended on an API error gets the same,
                                              except after a lost connection (or a 5xx): then the watch continues
                                              the thread by itself, the main chat and silent threads too, once the
@@ -5321,9 +5322,10 @@ QUIET_WOKE = 180    # the same right after a resume from suspend (see cmd_watch)
 # its own caller's lock for 32 min, a sleep loop polling for runs that had finished). A sleep loop costs about
 # 2 s of CPU in 5 min, a build hundreds: busy means at least STALL_CPU of one core.
 STALL_AFTER = 20 * 60
-# Once its turn is over, a live background shell is a wait on purpose: a loop that polls until a game is closed
-# (2026-12-26). What it polls for may never come, so after WAIT_AFTER there is one line all the same. A shell that is
-# gone, or one behind a lock whose holder is idle, gives the line after STALL_AFTER.
+# Once its turn is over, a background shell that only waits (only_waits: a loop that polls until a game is closed) is
+# never reported, however long it takes (2026-12-26: a line after 2 h of it was a false one). A command that stands
+# still there gives the line after WAIT_AFTER: it may be a server or a wait for something remote. A shell that is gone,
+# or one behind a lock whose holder is idle, gives it after STALL_AFTER.
 WAIT_AFTER = 2 * 3600
 STALL_CPU = float(os.environ.get("THREAD_STALL_CPU", "0.05"))
 SHELLS = {"bash", "zsh", "sh", "dash", "fish"}
@@ -6490,22 +6492,37 @@ def hung_check(name, t, ag, w, act, now, cpu, tpath):
     return True
 
 
+def only_waits(tree, cpu):
+    """All that a background shell runs at the moment is a `sleep` with an end, or a command started since the last
+    watch run: a waiter that still polls. A hung command is the same process in both runs. A look that falls between
+    two commands of the loop sees only the shell and says no; that is one run of many (background_stall)."""
+    leaves = [q for q in tree if not cpu["kids"].get(q) and cmd_of(q)]
+    def waits(q):
+        old = cpu["prev"].get(str(q))
+        if not old or old[0] != cpu["snap"][q][1]:
+            return True
+        argv = cmd_of(q).split()
+        return os.path.basename(argv[0]) == "sleep" and len(argv) > 1 \
+            and all(re.fullmatch(r"[\d.]+[smhd]?", a) for a in argv[1:])
+    return bool(leaves) and all(waits(q) for q in leaves)
+
+
 def background_stall(name, t, ag, w, act, now, cpu, tpath):
     """For a working thread with background work: one [stalled] line when it looks stuck (see STALL_AFTER, WAIT_AFTER).
     Shares w["reported"] with the screen rule, so one quiet spell is one line whichever rule sees it."""
     pid = (ag.get(t.get("session", "")) or {}).get("pid")
-    busy, what, after = True, "", STALL_AFTER
+    busy, what, after, waiter = True, "", STALL_AFTER, False
     if cpu and pid:
         tree = work_tree(int(pid), cpu["snap"], cpu["kids"])
         busy, what = tree_state(tree, cpu)
         if any(cmd_of(q) for q in tree) and not what.startswith("waits for ") and turn_over(tpath):   # no zombies
-            after = WAIT_AFTER
-    if busy or not w.get("busy_at"):
+            after, waiter = WAIT_AFTER, only_waits(tree, cpu)
+    if busy or waiter or not w.get("busy_at"):
         w["busy_at"] = now
     last = max(w["busy_at"], act, waiting_until(tpath) if tpath else 0)
     if now - last < after:
         if (cpu and pid) or now - act < STALL_AFTER:       # without a CPU snapshot nothing was seen to move
-            unmark_stuck(name, "stalled", "in the background: moving again")
+            unmark_stuck(name, "stalled", "in the background: " + ("waiting" if waiter else "moving again"))
         return
     lt = last_tool(tpath) if tpath else ""
     if w.get("reported") != act:
