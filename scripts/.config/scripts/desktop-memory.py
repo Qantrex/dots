@@ -12,7 +12,7 @@ else first (browser, jobs in tmux, services); it is no hard limit, so it can't c
 """
 import os, re, subprocess, sys, time
 
-SIZE = "4G"
+SIZE = "6G"          # an evening with osu! peaked at 3.7 GB in RAM and 1.7 GB in swap
 FILES = {
     "/etc/systemd/system/user.slice.d/50-desktop-memory.conf": "Slice",
     "/etc/systemd/system/user-.slice.d/50-desktop-memory.conf": "Slice",
@@ -29,7 +29,7 @@ def do(*cmd):
 
 def hyprland():
     r = subprocess.run(["pgrep", "-ox", "Hyprland"], capture_output=True, text=True)
-    return r.stdout.strip() or sys.exit("Hyprland isn't running")
+    return r.stdout.strip()
 
 
 def units(pid):
@@ -72,8 +72,8 @@ def fetch(pid):
 
 def status(pid):
     for i, u in enumerate(path := units(pid)):
-        low = open("/sys/fs/cgroup/" + "/".join(path[:i + 1]) + "/memory.low").read().strip()
-        print(f"{u}: protected {int(low) >> 20 if low != 'max' else low} MB")
+        low, now = (open("/sys/fs/cgroup/" + "/".join(path[:i + 1]) + "/memory." + f).read().strip() for f in ("low", "current"))
+        print(f"{u}: protected {int(low) >> 20 if low != 'max' else low} MB, uses {int(now) >> 20} MB")
     print(f"Hyprland: {swapped(pid)} MB swapped out")
     print("after a boot:", "on" if all(map(os.path.exists, FILES)) else "off")
 
@@ -83,6 +83,9 @@ def main():
     if what not in ("on", "off", "status"):
         sys.exit(__doc__)
     pid = hyprland()
+    if not pid and what != "off":
+        sys.exit("Hyprland isn't running")
+    path_now = units(pid) if pid else []       # stops here, before any change, when it runs somewhere unexpected
     if what != "status":
         if os.geteuid() and not DRY:
             sys.exit("needs root: sudo " + " ".join(sys.argv))
@@ -99,11 +102,12 @@ def main():
                 if not os.listdir(os.path.dirname(path)):
                     os.rmdir(os.path.dirname(path))
         do("systemctl", "daemon-reload")
-        for u in units(pid):
+        for u in path_now:
             do("systemctl", "set-property", "--runtime", u, "MemoryLow=" + (SIZE if what == "on" else "0"))
         if what == "on" and not DRY:
             print(f"fetched {fetch(pid)} pages of Hyprland back into RAM")
-    status(pid)
+    if pid:
+        status(pid)
 
 
 if __name__ == "__main__":
