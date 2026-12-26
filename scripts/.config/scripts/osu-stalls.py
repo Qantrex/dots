@@ -4,8 +4,9 @@
     osu-stalls.py            wait for osu!, record until this is stopped
     osu-stalls.py show [n]   the last n stalls (20)
 
-While a map runs it looks 50 times a second at osu!'s draw and update threads. When one of them
-gets nothing done for STALL_MS, it writes one JSON line to ~/.local/state/osu-stalls/stalls.jsonl:
+While a map runs it looks 50 times a second at osu!'s draw and update threads and at the way of the
+picture to the screen: osu!'s Wayland thread, Hyprland and the graphics card's interrupts. When one
+of them gets (almost) nothing done for STALL_MS, it writes one JSON line to ~/.local/state/osu-stalls/stalls.jsonl:
 the threads' state and faults, which threads of osu! and which programs used the processor,
 waits for processor, disk and memory, and how late this script itself woke up. One "map" line
 per map says how many stalls it had, so that a quiet map is on record too.
@@ -15,6 +16,9 @@ from collections import deque
 
 STEP = 0.02
 STALL_MS = 60          # shorter hitches are normal scheduling noise at this resolution
+# Fewer than this many per second means the picture stands still. Measured in a map on 2026-12-26,
+# lowest 20 ms: Hyprland 2200, Wayland thread 1750, interrupts 1500 per second.
+ALIVE = {"Hyprland": 500, "Wayland": 400, "Graphics": 400}
 OUT = os.path.expanduser("~/.local/state/osu-stalls/stalls.jsonl")
 LOGS = os.path.expanduser("~/.local/share/osu/logs/*.runtime.log")
 TICK = os.sysconf("SC_CLK_TCK")
@@ -41,6 +45,14 @@ def sched(path):
     """nanoseconds on the processor, nanoseconds waiting for it, times it got to run"""
     v = read(path).split()
     return tuple(map(int, v)) if len(v) == 3 else None
+
+
+def interrupts():
+    n = 0
+    for line in read("/proc/interrupts").splitlines():
+        if "nvidia" in line:
+            n += sum(int(v) for v in line.split()[1:] if v.isdigit())
+    return n
 
 
 def pressure():
@@ -104,11 +116,17 @@ def record(pid):
             main[n.split()[0]] = f"{base}/{t}"
     if len(main) < 2:
         return
-    hypr = find("Hyprland")
+    for t in os.listdir(base):
+        if read(f"{base}/{t}/comm").startswith("wl_event_thread"):
+            main.setdefault("Wayland", f"{base}/{t}")
+    if hypr := find("Hyprland"):
+        main["Hyprland"] = f"/proc/{hypr}/task/{hypr}"
+    card = interrupts()
     log, history = Log(), deque(maxlen=50)
     prev = {k: sched(p + "/schedstat") for k, p in main.items()}
     faults = {k: stat(p + "/stat")[2] for k, p in main.items()}
-    quiet = dict.fromkeys(main, 0.0)       # how long each thread has done nothing
+    watched = [*main, "Graphics"] if card else [*main]
+    quiet = dict.fromkeys(watched, 0.0)    # how long each of them has done nothing
     threads = table(glob.glob(base + "/*"))
     programs = table(glob.glob("/proc/[0-9]*"))
     t_threads = t_programs = t_log = last = time.monotonic()
@@ -124,11 +142,12 @@ def record(pid):
                 if was:
                     write({"kind": "map", "end": time.strftime("%F %T"), "seconds": round(now - began), "stalls": count})
                 was, count, began = log.playing, 0, now
-                quiet = dict.fromkeys(main, 0.0)
+                quiet = dict.fromkeys(watched, 0.0)
         if not log.playing:
             time.sleep(0.2)
             last = time.monotonic()
             prev = {k: sched(p + "/schedstat") or prev[k] for k, p in main.items()}
+            card = interrupts()
             continue
         sample = {"late_ms": round((gap - STEP) * 1000, 1)}
         for k, p in main.items():
@@ -138,15 +157,21 @@ def record(pid):
             ran, runs = (c[0] - prev[k][0]) / 1e6, c[2] - prev[k][2]
             sample[k] = {"ran_ms": round(ran, 1), "waited_ms": round((c[1] - prev[k][1]) / 1e6, 1), "runs": runs}
             prev[k] = c
-            quiet[k] = quiet[k] + gap if ran < gap * 1000 * 0.02 else 0.0
+            still = runs < gap * ALIVE[k] if k in ALIVE else ran < gap * 1000 * 0.02
+            quiet[k] = quiet[k] + gap if still else 0.0
+        if "Graphics" in quiet:
+            c = interrupts()
+            sample["Graphics"], card = c - card, c
+            quiet["Graphics"] = quiet["Graphics"] + gap if sample["Graphics"] < gap * ALIVE["Graphics"] else 0.0
         history.append(sample)
         worst = max(quiet.values())
         if open_stall is None and (worst * 1000 >= STALL_MS or sample["late_ms"] >= STALL_MS):
             open_stall = {"kind": "stall", "at": time.strftime("%F %T") + f".{int(time.time() * 1000) % 1000:03d}",
-                          "in_map_s": round(now - began, 1), "peak_ms": 0, "before": list(history)[-15:],
+                          "still": [], "in_map_s": round(now - began, 1), "peak_ms": 0, "before": list(history)[-15:],
                           "state": {k: dict(state=(s := stat(p + "/stat"))[1], faults_since_look=s[2] - faults[k],
                                             in_kernel=read(p + "/wchan")) for k, p in main.items()}}
         if open_stall is not None:
+            open_stall["still"] = sorted({*open_stall["still"], *(k for k, q in quiet.items() if q * 1000 >= STALL_MS)})
             open_stall["peak_ms"] = max(open_stall["peak_ms"], round(worst * 1000), round(sample["late_ms"]))
             if worst == 0:
                 p2 = pressure()
@@ -175,7 +200,7 @@ def show(n):
         if r["kind"] == "map":
             print(f"{r['end']}  map of {r['seconds']} s, {r['stalls']} stalls")
         else:
-            print(f"{r['at']}  STALL {r['peak_ms']} ms, waits {r['system_waits_ms']}, {r['state']}")
+            print(f"{r['at']}  STALL {r['peak_ms']} ms in {', '.join(r.get('still', [])) or 'the whole system'}, waits {r['system_waits_ms']}, {r['state']}")
             print("    osu!: ", *(f"{x['name']} {x['ms']}ms/{x['faults']}f" for x in r["osu_threads"]), sep="  ")
             print("    other:", *(f"{x['name']} {x['ms']}ms/{x['faults']}f" for x in r["programs"]), sep="  ")
 
