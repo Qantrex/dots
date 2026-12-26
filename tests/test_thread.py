@@ -4379,6 +4379,19 @@ class BudgetTest(WatchBase):
         self.assertIn("Budget", self.step("a"))
         self.assertEqual(self.inbox(), [])
 
+    def test_a_weekly_reset_used_early_makes_the_next_crossing_count(self):
+        """2026-12-24: the week went from 99 to 0 % with the same reset time, so the cap must warn everyone again."""
+        self.meter(90)
+        self.e.run("budget", "stop", "95")
+        self.meter(99)
+        self.assertIn("Budget: the owner's cap is passed", self.step("a"))
+        self.meter(0)
+        self.assertNotIn("Budget", self.step("a", "3/4"))
+        self.meter(96)
+        self.assertIn("Budget: the owner's cap is passed", self.step("a"))
+        self.assertNotIn("Budget", self.step("a", "3/4"))
+        self.assertEqual(len(self.inbox()), 2)
+
     def test_relative_caps_5h_meter_expiry_and_off(self):
         self.meter(13, five=40)
         self.e.run("budget", "stop", "+5")
@@ -4563,10 +4576,12 @@ class BudgetTest(WatchBase):
         self.assertIn("leave them paused until then", self.inbox()[0])
         self.e.run("watch")
         self.assertEqual(typed(), [])                                      # its reset is still ahead
-        self.meter(13, five=3, five_reset=18000)                           # the new window, first points in
+        self.meter(13, five=59)                                            # a small step back is no reset
         self.e.run("watch")
-        self.assertEqual(typed(), [])                                      # the pause saw a later reset
+        self.assertEqual(typed(), [])
+        self.meter(13, five=61)
         reset_passed()
+        self.meter(13, five=3, five_reset=18000)                           # the new window, first points in
         self.e.run("watch")
         self.assertEqual(sorted(typed()), ["%0", "%1"])                    # a and b, never c
         self.assertIn("continued a, b with one message each", self.inbox()[-1])
@@ -4578,6 +4593,21 @@ class BudgetTest(WatchBase):
         self.meter(13, five=1, five_reset=18000)
         self.e.run("watch")
         self.assertEqual(typed()[2:], ["%0"])
+        self.meter(13, five=65)                                            # a reset used before the window's end:
+        self.assertIn("Budget pause", self.step("a"))                      # goes on at once, and the cap holds again
+        told_lines = len(self.inbox())
+        self.meter(13, five=0)
+        self.e.run("watch")
+        self.assertEqual(typed()[3:], ["%0"])
+        open(sent, "w").close()
+        self.meter(13, five=62)
+        self.assertIn("Budget pause", self.step("a"))
+        self.assertEqual(len(self.inbox()), told_lines + 2)                # continued, cap passed
+        self.meter(13, five=1)
+        self.e.run("watch")
+        with open(sent, "a") as f:                                         # three as before
+            f.write("send-keys -t %0 budget pause is over\n" * 2)
+        self.assertEqual(len(typed()), 3)
         self.e.run("budget", "stop", "20")                                 # another cap passed holds it
         self.meter(25, five=70)
         self.assertIn("Budget pause", self.step("a"))

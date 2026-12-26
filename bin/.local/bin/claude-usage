@@ -55,6 +55,7 @@ PEER_CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser
 BUCKET = 600            # seconds per bucket of `dollars`
 PEER_DAYS = 15          # what `fetch` asks for: this window and the last one
 PEER_KEEP = 30 * 86400  # buckets older than this are dropped from the cache
+RESET_FALL = 10         # points a meter falls within its window only when a reset is used early (statusline.sh too)
 PEER_EVERY = 900        # `fetch` asks each machine at most this often
 
 
@@ -244,8 +245,8 @@ def peer_cover(peers=None):
 
 
 def meter_points(since, until=None, log=None):
-    """How many points the weekly meter moved between since and until, across resets: per window its highest
-    reading by `until` minus its highest reading by `since` (0 for a window that began after since)."""
+    """How many points the weekly meter moved between since and until, across resets: per window every
+    rise after `since` (from 0 for a window that began after it), also after a reset used within the window."""
     until = time.time() if until is None else until
     log = read_log() if log is None else log
     total = 0.0
@@ -256,10 +257,11 @@ def meter_points(since, until=None, log=None):
         rows = [r for r in log if r[4] == reset and r[0] <= until]
         if not rows:
             continue
-        top = max(r[3] for r in rows)
         before = [r[3] for r in rows if r[0] <= since]
-        base = max(before) if before else (0 if start >= since else min(r[3] for r in rows))
-        total += max(top - base, 0)
+        last = before[-1] if before else (0 if start >= since else rows[0][3])
+        for r in rows[len(before):]:
+            total += max(r[3] - last, 0)
+            last = r[3]
     return total
 
 
@@ -331,22 +333,57 @@ def read_log():
                 out.append(tuple(float(x) if x else 0 for x in p))
     except OSError:
         pass
+    return in_force(out)
+
+
+def in_force(rows):
+    """The log with every line replaced by the reading in force at that time. Since 2026-12-26 the status line
+    writes only those (statusline.sh); before, idle sessions wrote their old readings too. By nearly the same rule,
+    without the sessions' ids: a line of an older window or one seen before in this 5-hour window is no news, and
+    of a new one the higher value of each meter counts, unless one fell by RESET_FALL points or more: a reset used
+    before the window's end."""
+    out, seen, cur = [], set(), None
+    for t, *r in rows:
+        r = tuple(r)
+        if cur is None:
+            cur = r
+        elif r[1] < cur[1] - 60 or r[3] < cur[3] - 60:
+            continue
+        elif r not in seen:
+            five, week = r[1] > cur[1] + 60, r[3] > cur[3] + 60         # a new window of this meter
+            if five or week:
+                seen = set()
+            if not five and cur[0] - r[0] >= RESET_FALL or not week and cur[2] - r[2] >= RESET_FALL:
+                cur = r
+            else:
+                cur = (r[0] if five else max(cur[0], r[0]), r[1] if five else cur[1],
+                       r[2] if week else max(cur[2], r[2]), r[3] if week else cur[3])
+        seen.add(r)
+        out.append((t, *cur))
     return out
 
 
-def window_reading(log, ip, ia):
-    """The current window of one meter: (start-independent reset time, highest value, time it applied).
-    Idle sessions keep writing stale readings (lower values, or the previous window's reset time), so the
-    newest reset time and the highest value in it are the real state. The time is the middle of the span in
-    which that highest value was seen, since the meter shows whole percent."""
+def window_reading(log, ip, ia, length):
+    """The current window of one meter: (when its count began, points since then, highest value, time it applied).
+    The count begins at the window's start, or at the last reset used early, within the window (2026-12-24: the
+    week went from 99 to 0 % two days before its end) or by starting it before the last one's end (the 5 hours that
+    day). The time is the middle of the span in which the value was seen, since the meter shows whole percent."""
     resets = [r[ia] for r in log if r[ia]]
     if not resets:
         return None
     reset = max(resets)
     vals = [r for r in log if r[ia] == reset]
+    start, base = reset - length, 0
+    before = [r[ia] for r in log if r[ia] and r[ia] < reset and r[0] <= vals[0][0]]
+    if before and max(before) > vals[0][0] + 60:
+        start = max(start, vals[0][0])
+    for i in range(len(vals) - 1, 0, -1):
+        if vals[i - 1][ip] - vals[i][ip] >= RESET_FALL:
+            start, base, vals = vals[i][0], vals[i][ip], vals[i:]
+            break
     top = max(r[ip] for r in vals)
     seen = [r[0] for r in vals if r[ip] == top]
-    return reset, top, (min(seen) + max(seen)) / 2
+    return start, top - base, top, (min(seen) + max(seen)) / 2
 
 
 def calibrate_values(verbose=False):
@@ -372,12 +409,11 @@ def calibrate_values(verbose=False):
     if log and cover:
         pi, _, gen = pi_usage()
         for name, ip, ia, length in (("5h", 1, 2, 5 * 3600), ("week", 3, 4, 7 * 86400)):
-            w = window_reading([r for r in log if r[0] <= cover], ip, ia)
+            w = window_reading([r for r in log if r[0] <= cover], ip, ia, length)
             if not w:
                 continue
-            reset, top, at = w
-            start = reset - length
-            if top < 5:
+            start, points, top, at = w
+            if points < 5:
                 if verbose:
                     print(f"{name:5} meter at {top:.0f} %, too low to measure; keeping "
                           f"{'$%.2f' % cache[name] if cache.get(name) else 'the fallback'}")
@@ -385,12 +421,12 @@ def calibrate_values(verbose=False):
             laptop = sum(r[2] for r in load(start) if r[0] <= at)
             home = sum(d for t, m, d, j in pi if start <= t <= at)
             other = peer_dollars(start, at, peers)
-            result[name] = (laptop + home + other) / top
+            result[name] = (laptop + home + other) / points
             if verbose:
                 print(f"{name:5} 1 % ≈ ${result[name]:.2f}  (${laptop + home + other:.0f} since "
                       f"{datetime.fromtimestamp(start):%a %m-%d %H:%M}, of which other machines ${other:.2f}, "
                       f"homelab agent ${home:.2f}, "
-                      f"meter {top:.0f} % at {datetime.fromtimestamp(at):%m-%d %H:%M}; whole percent, so ±{50 / top:.0f} % of this value)")
+                      f"meter {top:.0f} % at {datetime.fromtimestamp(at):%m-%d %H:%M}; whole percent, so ±{50 / points:.0f} % of this value)")
         if verbose:
             if gen:
                 print(f"Homelab agent counted up to its export of {datetime.fromtimestamp(gen):%m-%d %H:%M}.")
@@ -431,6 +467,8 @@ def step_values(log):
                 top[key] = (val, t)
                 continue
             best, since = top[key]
+            if val < best:              # a reset used within the window
+                top[key] = (val, t)
             if val <= best:
                 continue
             dollars = sum(x[2] for x in rows if since <= x[0] < t and (t <= gen or x[1] != "pi"))
@@ -529,11 +567,10 @@ def report_context(rows, ppp):
 
 def report_window(ppp):
     """Since the weekly reset: what the transcripts add up to, next to what the meter says."""
-    w = window_reading(read_log(), 3, 4)
+    w = window_reading(read_log(), 3, 4, 7 * 86400)
     if not w:
         return
-    reset, top, at = w
-    start = reset - 7 * 86400
+    start, _, top, at = w
     laptop = sum(r[2] for r in load(start))
     pi, _, _ = pi_usage()
     home = sum(d for t, m, d, j in pi if t >= start)

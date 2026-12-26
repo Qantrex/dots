@@ -2025,6 +2025,7 @@ BUDGET_LOG = os.path.join(STATE_DIR, "budget.log")
 USAGE_LOG = os.path.join(STATE_DIR, "usage.log")
 METERS = {"week": "the week", "5h": "the 5-hour window"}
 ROOM_MIN = 3            # points left under a spend target that are worth telling the main chat
+RESET_FALL = 10         # points the meter falls within its window only when a reset is used early (statusline.sh too)
 ROOM_BEFORE = 3600      # told at most this long before the deadline, and only in the last quarter of the span
 BUDGET_USAGE = ('thread budget                                      the budget and the meters\n'
                 'thread budget stop <X|+X> [5h] [--until <when>] [--resume] [--only <who>] [--note "<owner\'s words>"]\n'
@@ -2051,8 +2052,9 @@ LIFTED_TEXT = ("The usage cap that paused you was raised or lifted. Continue whe
 
 
 def meter(now=None):
-    """{"week", "5h", "week_at", "5h_at", "at"} from the last complete line of usage.log; a window whose reset
-    time has passed reads 0 (the status line writes only when a number changes). None without a reading."""
+    """{"week", "5h", "week_at", "5h_at", "at"} from the last complete line of usage.log, the reading in
+    force (statusline.sh leaves out what idle sessions still show); a window whose reset time has passed reads 0
+    (the status line writes only when a number changes). None without a reading."""
     now = now or time.time()
     try:
         with open(USAGE_LOG, "rb") as f:
@@ -2387,9 +2389,14 @@ def budget_check(name="", now=None):
                 t["threads"] = t.get("threads") or []
                 told["caps"][b.get("id")] = t
                 used, line = m[b["meter"]], budget_line(b, m, now)
-                # One crossing per window. Within a window the meter only rises, but every session's status line
-                # writes its own, partly old reading, up to 2 points apart (2026-12-18: 74, 75, 74, ... at a 75 %
-                # cap gave the same inbox line four times), so only a new reset time makes a crossing news again.
+                # One crossing per window, and a reset the owner uses before its end begins a new one: the meter
+                # fell far below its highest reading (small steps back were old readings, 2026-12-18: 74, 75, 74,
+                # ... at a 75 % cap gave the same inbox line four times). Whom the cap paused goes on then.
+                if used <= t.get("top", 0) - RESET_FALL:
+                    t.update(main=False, threads=[], top=used,
+                             paused={n: min(at, now) for n, at in (t.get("paused") or {}).items()})
+                    t.pop("window", None)
+                t["top"] = max(t.get("top", 0), used)
                 window = m[b["meter"] + "_at"]
                 if t.get("main") or t["threads"]:
                     t.setdefault("window", window)
@@ -2490,8 +2497,7 @@ def asked_in_pause(fm, since, reset=0):
 
 def budget_resume(ag, wins, now=None):
     """At `thread watch`: under a --resume cap, each thread its pause reached is continued with one message once
-    the meter's reset time it saw has passed (not on a reading of 0: the status line may already have written the
-    new window's first points), while the cap is in force and no cap that limits it is passed. Only the paused names, never
+    the meter's reset time it saw has passed or budget_check saw a reset used before it, while the cap is in force and no cap that limits it is passed. Only the paused names, never
     other threads. Sent outside the lock, since typing takes seconds and every `thread step` waits on it; a
     thread with a dialog open or no room yet is tried again at the next watch. One whose steps are all done goes on
     only when a message reached it during the pause, also one stopped since, but no archived one. Never fails the

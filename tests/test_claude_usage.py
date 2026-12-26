@@ -191,6 +191,44 @@ class MeterTest(unittest.TestCase):
         finally:
             e.close()
 
+    def test_old_readings_in_the_log_never_replace_the_newer_one(self):
+        """The log lines of 2026-12-26 from before the status line sorted them out: (5h, week)."""
+        cu = Env()
+        self.addCleanup(cu.close)
+        rows = [(T0 + i, five, T0 + 3600, week, RESET) for i, (five, week) in enumerate(
+            ((13, 41), (51, 46), (60, 47), (51, 46), (60, 47), (13, 41), (60, 47), (59, 48), (13, 41)))]
+        self.assertEqual([(r[1], r[3]) for r in cu.module().in_force(rows)],
+                         [(13, 41), (51, 46)] + [(60, 47)] * 5 + [(60, 48)] * 2)
+
+    def test_a_reset_used_within_the_week_starts_the_count_again(self):
+        """2026-12-24: 99 % of the week, then 0 % with the same weekly reset, while old sessions still say 99."""
+        e = Env()
+        self.addCleanup(e.close)
+        used = T0 + 7200
+        with open(os.path.join(e.dir, ".local", "state", "agentic", "usage.log"), "w") as f:
+            for t, five, five_at, week in ((T0, 90, T0 + 9000, 90), (T0 + 3600, 100, T0 + 9000, 99),
+                                           (used, 0, T0 + 20000, 0), (used + 5, 100, T0 + 9000, 99),
+                                           (used + 60, 3, T0 + 20000, 0), (used + 3600, 40, T0 + 20000, 10)):
+                f.write(f"{int(t)} {five} {int(five_at)} {week} {int(RESET)}\n")
+        cu = e.module()
+        self.assertEqual(cu.window_reading(cu.read_log(), 3, 4, 7 * 86400), (used, 10, 10, used + 3600))
+        self.assertEqual(cu.meter_points(T0 + 60, used + 7200), 9 + 10)
+        e.requests([T0 + 1800, used + 600, used + 1200])                    # $4 before the reset, $8 after
+        e.run("calibrate")
+        self.assertEqual(e.calibration()["week"], 8 / 10)
+        self.assertEqual(e.calibration()["5h"], 8 / 40)                     # not what was spent just before it
+
+    def test_a_late_answer_at_a_window_change_is_no_reset(self):
+        e = Env()
+        self.addCleanup(e.close)
+        with open(os.path.join(e.dir, ".local", "state", "agentic", "usage.log"), "w") as f:
+            for i, (five_at, week) in enumerate(((T0 + 3600, 30), (T0 + 3600, 40), (T0 + 21600, 39),
+                                                 (T0 + 21600, 40), (T0 + 21600, 42))):
+                f.write(f"{int(T0 + i * 1800)} 9 {int(five_at)} {week} {int(RESET)}\n")
+        cu = e.module()
+        self.assertEqual(cu.window_reading(cu.read_log(), 3, 4, 7 * 86400), (RESET - 7 * 86400, 42, 42, T0 + 7200))
+        self.assertEqual(cu.meter_points(T0 + 60, T0 + 9000), 12)
+
 
 if __name__ == "__main__":
     unittest.main()
