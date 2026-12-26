@@ -604,8 +604,10 @@ def last_activity(t):
 
 
 def finished(t):
-    """Done, nothing open for the owner, and not a thread that stays (KEEP_OPEN, a standing profile)."""
+    """Done, nothing open for the owner, no message that waits for the end of a budget pause, and not a thread that
+    stays (KEEP_OPEN, a standing profile)."""
     return stop_label(t["name"], t)[0] == "done" and t["name"] not in KEEP_OPEN \
+        and not asked_in_pause(t, open_pauses().get(t["name"])) \
         and not (t.get("profile") and t.get("archive") != "auto")
 
 
@@ -2492,7 +2494,9 @@ def budget_resume(ag, wins, now=None):
     new window's first points), while the cap is in force and no cap that limits it is passed. Only the paused names, never
     other threads. Sent outside the lock, since typing takes seconds and every `thread step` waits on it; a
     thread with a dialog open or no room yet is tried again at the next watch. One whose steps are all done goes on
-    only when a message reached it during the pause. Never fails the watch."""
+    only when a message reached it during the pause, also one stopped since, but no archived one. Never fails the
+    watch. Returns the names it typed into."""
+    resumed, lost = [], []
     try:
         now = now or time.time()
         bs, m = load_budgets(now), meter(now)
@@ -2502,7 +2506,7 @@ def budget_resume(ag, wins, now=None):
         except (OSError, ValueError, AttributeError):
             lifted = None
         if not (caps or lifted) or not m:
-            return
+            return []
         passed = [b for b in bs if b["kind"] == "stop" and m[b["meter"]] >= b["percent"]]
 
         def take(told):
@@ -2518,13 +2522,14 @@ def budget_resume(ag, wins, now=None):
                 due.append(("", n, waits.pop(n)))
             return due, dict(told.get("since") or {})
         due, since = told_update(take)
-        resumed, again, lost, freed = [], [], [], {n for cid, n, _ in due if not cid}
+        again, freed = [], {n for cid, n, _ in due if not cid}
         for cid, n, at in due:
             fm = read(n)[0]
             st = steps(fm or {})
             ended = bool(st) and st[0] == st[1]
             if fm is None or fm.get("origin") == "bare" or live_state(fm, ag, wins) == "working" \
-                    or ended and not asked_in_pause(fm, since.get(n), at if cid else 0):
+                    or ended and (fm.get("status") == "archived"
+                                  or not asked_in_pause(fm, since.get(n), at if cid else 0)):
                 continue                       # gone, a bare run, already working again, or finished with nothing waiting
             r = subprocess.run([sys.executable, os.path.realpath(__file__), "resume", n, "--",
                                 (RESUME_ASKED if cid else LIFTED_ASKED) if ended else
@@ -2549,7 +2554,8 @@ def budget_resume(ag, wins, now=None):
         for n in resumed:
             _budget_log({"event": "resumed", "thread": n})
     except Exception:
-        return
+        pass
+    return resumed + lost
 
 
 def swap_caps(gone, caps):
@@ -4535,17 +4541,18 @@ def foot_of(pid):
 
 
 def pane_focused(pane):
-    """A tmux client shows the pane and its foot window has the focus (as the stop hook's on_screen)."""
+    """A tmux client shows the pane, also beside the active one of a split window, and its foot window has
+    the focus (as the stop hook's on_screen)."""
     if not pane:
         return False
     try:
         focused = str(json.loads(sh(["hyprctl", "activewindow", "-j"]) or "{}").get("pid") or "")
-        clients = sh(["tmux", "list-clients", "-F", "#{client_pid}:#{pane_id}"]).split() if focused else []
+        clients = sh(["tmux", "list-clients", "-F", "#{client_pid}:#{P:#{pane_id},}"]).split() if focused else []
     except (OSError, ValueError, AttributeError):
         return False
     for line in clients:
         cpid, _, cpane = line.partition(":")
-        if cpane == pane and foot_of(cpid) == focused:
+        if pane in cpane.split(",") and foot_of(cpid) == focused:
             return True
     return False
 
@@ -5667,25 +5674,27 @@ def in_background(screen, p):
         or str(p.get("detail", "")).startswith("in the background") or p.get("signal") == "stalled"
 
 
-def retire_finished(ag, wins, now=None):
+def retire_finished(ag, wins, now=None, resumed=()):
     """Stop and archive threads that are finished: idle (or left open, its session gone) at total/total,
     nothing open for the owner, their last
     event a done stop whose result card exists, and nothing new in the transcript for RETIRE_AFTER (TALK_AFTER for
-    one the owner talks to). Never one with a message that waits for the end of a budget pause, never KEEP_OPEN or
+    one the owner talks to). Never one with a message that waits for the end of a budget pause, never one this watch
+    run has just continued (resumed: its transcript may not show it yet), never KEEP_OPEN or
     adopted sessions, never a thread the owner has on screen (a tmux client shows its pane) or one with a dialog or
     typed text (stop() checks). One quiet inbox line each, no wake. Returns the names."""
     now = now or time.time()
     last = {}
     for e in load_events():
         last[(e["thread"], e.get("session", ""))] = e
-    shown = set(sh(["tmux", "list-clients", "-F", "#{pane_id}"]).split())
+    shown = set(sh(["tmux", "list-clients", "-F", "#{P:#{pane_id} }"]).split())     # all panes of a split window
     done, pauses = [], open_pauses()
     for t in all_threads():
         name, session = t["name"], t.get("session", "")
         st = steps(t)
         state = live_state(t, ag, wins)
         keep = t.get("profile") and t.get("archive") != "auto"      # profile threads stay unless archive: auto
-        if name in KEEP_OPEN or keep or t.get("origin") == "adopted" or not st or st[0] != st[1] or t.get("needs") \
+        if name in KEEP_OPEN or name in resumed or keep or t.get("origin") == "adopted" \
+                or not st or st[0] != st[1] or t.get("needs") \
                 or open_round(name) or not (state == "idle" and name in wins or state == "left open"):
             continue
         e = last.get((name, session))
@@ -5698,6 +5707,7 @@ def retire_finished(ag, wins, now=None):
         try:
             if state == "left open":             # its session is gone already (a reboot): nothing to stop
                 clear_progress(name)
+                free_window(name)
             elif not stop(name):
                 continue
         except Exception as ex:                  # one thread that can't be stopped never stops the watch
@@ -6658,7 +6668,7 @@ def cmd_watch(args):
     stuck_gone(ag, wins, now)
     asks_over(now)
     budget_check(now=now)       # a cap passed while no thread steps, or room left near a spend deadline
-    budget_resume(ag, wins, now)  # threads a --resume cap paused, once its meter has reset
+    resumed = budget_resume(ag, wins, now)  # threads a --resume cap paused, once its meter has reset
     session_check(now)          # the session's end is 15 min away
     inbox_retry(now)
     release_held(wins, now)     # the owner left a thread they talked to: what is still open goes to the main chat
@@ -6666,7 +6676,7 @@ def cmd_watch(args):
     away_check()                # `thread away on` ends once the screen here was locked and unlocked again
     forwarded_check(now)        # a round sent to the other machine that nobody answered there
     home_check(now)             # a thread the other machine took over while this one was away
-    if retire_finished(ag, wins, now):
+    if retire_finished(ag, wins, now, resumed):
         wins = windows()
     seen = set()
     cpu, slept = cpu_context(now)

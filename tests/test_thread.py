@@ -2013,16 +2013,14 @@ class SplitWindowTest(unittest.TestCase):
             with open(os.path.join(local, name), "w") as f:
                 f.write("#!/bin/sh\n" + body + "\n")
             os.chmod(os.path.join(local, name), 0o755)
+        self.addCleanup(self.e.close)
+        self.addCleanup(self.tmux, "kill-server")
         self.tmux("-f", "/dev/null", "new-session", "-d", "-s", "main", "-x", "120", "-y", "40", "sleep 300")
         self.e.state("demo", "s-demo", status="stopped")
         self.e.run("resume", "demo")
         self.own = self.panes()[0]
         self.wait(lambda: "❯" in self.tmux("capture-pane", "-p", "-t", self.own))
         self.shell = self.tmux("split-window", "-P", "-F", "#{pane_id}", "-t", self.own, "sleep 300").strip()
-
-    def tearDown(self):
-        self.tmux("kill-server")
-        self.e.close()
 
     def tmux(self, *args):
         return subprocess.run(["tmux", *args], capture_output=True, text=True, env=self.e.env).stdout
@@ -2072,8 +2070,8 @@ class RetireTest(WatchBase):
             f.write("#!/bin/sh\n"
                     f'[ "$1" = list-windows ] && cat {self.wins}\n'
                     f'[ "$1" = list-clients ] && cat {self.e.dir}/clients 2>/dev/null\n'
-                    f'[ "$1" = send-keys ] && grep -v "\t$3\t" {self.wins} > {self.wins}.n; '
-                    f'[ "$1" = send-keys ] && mv {self.wins}.n {self.wins}\n'
+                    f'[ "$4" = /exit ] && grep -v "\t$3\t" {self.wins} > {self.wins}.n; '
+                    f'[ "$4" = /exit ] && mv {self.wins}.n {self.wins}\n'
                     f'[ "$1" = capture-pane ] && echo "done." && echo "❯ "\n'
                     "exit 0\n")
         self.cards = os.path.join(self.e.dir, "Notes", "Results")
@@ -2117,6 +2115,43 @@ class RetireTest(WatchBase):
         self.assertEqual({n: self.status(n) for n in ("lunch", "yesterday", "plain")},
                          {"lunch": "running", "yesterday": "archived", "plain": "archived"})
         self.assertIn("'yesterday': finished and idle for 12 h", open(self.added).read())
+
+    def test_a_message_that_waits_for_the_reset_keeps_a_finished_thread(self):
+        """Neither archived during the pause, nor in the watch run that has just continued it."""
+        self.threads([(n, "3/3 done", "idle") for n in ("asked", "nothing")])
+        now = time.time()
+        self.e.events([dict(self.finished(n), ts=now - T0 - 5400) for n in ("asked", "nothing")])
+        state = os.path.join(self.e.dir, "state", "agentic")
+        os.makedirs(state, exist_ok=True)
+        told = os.path.join(state, "budget-told.json")
+        pause = {"caps": {"c1": {"threads": [], "paused": {n: now + 600 for n in ("asked", "nothing")}}},
+                 "since": {n: now - 7200 for n in ("asked", "nothing")}}
+        with open(told, "w") as f:
+            json.dump(pause, f)
+        for n, at in (("asked", 5500), ("nothing", 9000)):
+            self.e.transcript("s-" + n, [prompt(now - T0 - at), answer(now - T0 - 5450)])
+            tp = os.path.join(self.e.projects, f"s-{n}.jsonl")
+            os.utime(tp, (now - 5400, now - 5400))
+        self.e.run("watch")
+        self.assertEqual((self.status("asked"), self.status("nothing")), ("running", "archived"))
+        with open(told, "w") as f:                                         # the reset: continued, and left at work
+            json.dump(dict(pause, caps={}, lifted={"asked": now - 1}), f)
+        with open(os.path.join(state, "usage.log"), "w") as f:
+            f.write(f"{now:.0f} 3 {now + 18000:.0f} 13 {now + 400000:.0f}\n")
+        self.e.run("watch")
+        self.assertEqual(self.status("asked"), "running")
+        self.assertIn('"thread": "asked"', open(os.path.join(state, "budget.log")).read())      # it was continued
+
+    def test_a_finished_thread_beside_a_split_that_is_on_screen_stays(self):
+        self.threads([("shown", "3/3 done", "idle")])
+        self.e.events([self.finished("shown")])
+        tm = os.path.join(self.bin, "tmux")
+        body = open(tm).read().replace("#!/bin/sh\n", '#!/bin/sh\n[ "$1" = list-clients ] && '
+                                       '{ case "$3" in *P:*) echo "%0 %9";; *) echo "%9";; esac; exit; }\n', 1)
+        with open(tm, "w") as f:
+            f.write(body)                                                 # the client's active pane is the shell %9
+        self.e.run("watch")
+        self.assertEqual(self.status("shown"), "running")
 
     def test_a_finished_thread_left_open_is_archived_without_a_stop(self):
         self.threads([("live", "1/3 x", "busy")])
