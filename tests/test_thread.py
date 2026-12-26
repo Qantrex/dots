@@ -871,6 +871,45 @@ class HeldTest(WatchBase):
         self.e.run("watch")
         self.assertEqual(len(self.lines()), 1)                              # once
 
+    def test_a_held_needs_the_inbox_did_not_take_goes_out_at_the_next_watch(self):
+        self.e.run("needs", "demo", "replace the recovery code")
+        self.e.run("hold", "demo", "needs")
+        self.talk(16 * 60)
+        inbox = os.path.join(self.e.dir, ".local", "bin", "inbox")
+        with open(inbox) as f:
+            good = f.read()
+        with open(inbox, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        self.e.run("watch")
+        with open(inbox, "w") as f:
+            f.write(good)
+        for _ in range(2):
+            self.e.run("watch")
+        out = [l for l in self.lines() if "the owner left its window" in l]
+        self.assertEqual(len(out), 1, self.lines())
+
+    def test_a_thread_whose_session_is_gone_is_not_shown_as_working(self):
+        """A reboot or a crash runs no stop hook, so the bar kept counting it as working."""
+        progress = os.path.join(self.e.dir, "state", "agentic", "progress")
+        os.makedirs(progress, exist_ok=True)
+        now = time.time()
+        self.threads([("runs", "1/2 x", "working")])
+        with open(os.path.join(self.e.dir, "screen-0"), "w") as f:
+            f.write("✻ Thinking… (esc to interrupt)\n")
+        for n in ("fresh", "gone"):
+            self.e.state(n, "s-" + n, progress="1/2 x")
+        for n, at in (("runs", now - 600), ("fresh", now - 5), ("gone", now - 600), ("demo", now - 600)):
+            with open(os.path.join(progress, n + ".json"), "w") as f:
+                json.dump({"name": n, "state": "needs you" if n == "demo" else "working", "detail": "x", "at": int(at),
+                           "since": int(at)}, f)
+        self.e.run("watch")
+        got = {}
+        for n in ("runs", "fresh", "gone", "demo"):
+            with open(os.path.join(progress, n + ".json")) as f:
+                got[n] = json.load(f)["state"]
+        self.assertEqual((got["fresh"], got["gone"], got["demo"]), ("working", "idle", "needs you"))
+        self.assertEqual(got["runs"], "working")
+
     def test_the_watch_finds_lead_without_local_bin_in_its_path(self):
         local = os.path.join(self.e.dir, ".local", "bin")
         with open(os.path.join(local, "lead"), "w") as f:
@@ -4903,6 +4942,26 @@ class BudgetPauseTest(unittest.TestCase):
     def pause(self, *names):
         for n in names:
             self.assertIn("Budget pause", self.t.budget_check(n, self.now) or "")
+
+    def test_the_bars_file_is_never_seen_half_written(self):
+        os.makedirs(self.t.PROGRESS, exist_ok=True)
+        for i in range(40):
+            with open(os.path.join(self.t.PROGRESS, f"t{i}.json"), "w") as f:
+                json.dump({"name": f"t{i}", "state": "idle", "detail": "x" * 400, "at": i}, f)
+        self.t.rebuild_progress()
+        out, seen, dump = self.d + "/cache/agentic-threads.json", [], self.t.json.dump
+
+        def slow(obj, f, **kw):                  # the bar reads while it is being written
+            f.flush()
+            with open(out) as r:
+                seen.append(r.read())
+            return dump(obj, f, **kw)
+        self.t.json.dump = slow
+        try:
+            self.t.rebuild_progress()
+        finally:
+            self.t.json.dump = dump
+        self.assertEqual([len(json.loads(x or "[]")) for x in seen], [40])
 
     def test_a_hanging_resume_does_not_lose_the_other_pauses(self):
         reset = self.now + 3600

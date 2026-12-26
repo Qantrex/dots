@@ -799,8 +799,10 @@ def rebuild_progress():
     items.sort(key=lambda p: -p.get("at", 0))
     cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
     os.makedirs(cache, exist_ok=True)
-    with open(os.path.join(cache, "agentic-threads.json"), "w") as f:
+    tmp = os.path.join(cache, f"agentic-threads.json.{os.getpid()}")     # the bar reads it at any moment
+    with open(tmp, "w") as f:
         json.dump(items, f)
+    os.replace(tmp, os.path.join(cache, "agentic-threads.json"))
 
 
 def empty_prompt(target):
@@ -4732,13 +4734,18 @@ def release_held(wins, now=None):
         if last.get("open") == open_items and owner_prompt_at(name, tpath) <= (last.get("at") or 0):
             continue                # told once already, unchanged, and the owner hasn't been back since
         os.makedirs(RUN, exist_ok=True)
-        with open(said, "w") as fh:
-            json.dump({"open": open_items, "at": round(now)}, fh)
         since = datetime.fromtimestamp(h.get("since") or now).strftime("%H:%M")
         text = (f"'{name}': the owner left its window ({away or f'no prompt typed there for {OWNER_TALK // 60} min'}); "
                 f"still open for them: {'; '.join(open_items)} (lines held since {since})")
-        subprocess.run([inbox, "add", "--wake", "needs", "thread", text[:400]],
-                       stdin=subprocess.DEVNULL, capture_output=True)
+        if subprocess.run([inbox, "add", "--wake", "needs", "thread", text[:400]],
+                          stdin=subprocess.DEVNULL, capture_output=True).returncode:
+            if not os.path.exists(f):       # the inbox did not take it: held again, for the next watch
+                with open(f + ".tmp", "w") as fh:
+                    json.dump(h, fh)
+                os.replace(f + ".tmp", f)
+            continue
+        with open(said, "w") as fh:
+            json.dump({"open": open_items, "at": round(now)}, fh)
         if fm.get("needs"):                 # told: the next stop with the same needs says "unchanged"
             os.makedirs(RUN, exist_ok=True)
             with open(told_path(name), "w", encoding="utf-8") as f:
@@ -5599,8 +5606,9 @@ def marked_stuck(name):
 
 
 def stuck_gone(ag, wins, now):
-    """A stuck thread whose session is gone (closed window, crash, reboot) has nothing left to unstick: idle, so the
-    bar doesn't name it for hours. Its state file still says what was going on."""
+    """A thread whose session is gone (closed window, crash, reboot) ran no stop hook, so its progress still says
+    working or stuck: idle, so the bar doesn't name it for hours. Its state file still says what was going on. Not in
+    the first 2 min after its last news, since a thread that just starts has no window yet."""
     live = {t["name"]: live_state(t, ag, wins) for t in all_threads()}
     changed = False
     for path in glob.glob(os.path.join(PROGRESS, "*.json")):
@@ -5608,7 +5616,9 @@ def stuck_gone(ag, wins, now):
             p = json.load(open(path))
         except (OSError, ValueError):
             continue
-        if p.get("state") != "stuck" or live.get(p.get("name"), "stopped") not in ("stopped", "left open"):
+        if p.get("state") not in ("stuck", "working") or live.get(p.get("name"), "stopped") not in ("stopped", "left open"):
+            continue
+        if p["state"] == "working" and now - (p.get("at") or 0) < 120:
             continue
         p.update(state="idle", detail="its session is gone", since=int(now))
         p.pop("signal", None)
