@@ -1911,6 +1911,25 @@ class RoomTest(WatchBase):
         self.assertEqual(self.start().returncode, 0)
         self.assertEqual(self.stopped(), ["chatty"])
 
+    def test_a_thread_the_owner_talks_to_goes_last(self):
+        # 2026-12-26: 6/6 between the owner's messages, so it was "finished" and the first to be stopped for room.
+        self.eight({"chatty": ("6/6 done", "idle"), "halfway": ("2/6 x", "idle")})
+        self.talk("chatty", 200)
+        self.talk("halfway", answer_at=5)
+        self.assertIn("the last to be stopped", self.e.run("talk", "chatty"))
+        self.e.run("step", "chatty", "6/6", "done")                                 # the mark outlives a rewrite
+        r = self.start()
+        self.assertEqual((r.returncode, self.stopped()), (0, ["halfway"]), r.stderr)
+        os.remove(os.path.join(self.e.threads, "extra.md"))
+        self.eight({"chatty": ("6/6 done", "idle")})                                # nobody else can go: then it does
+        self.e.run("talk", "chatty")
+        self.talk("chatty", 200)
+        r = self.start()
+        self.assertIn("chatty", self.stopped(), r.stderr)
+        self.assertIn("'chatty' was stopped to make room for 'extra' (the owner talks to it", self.inbox())
+        self.e.run("talk", "chatty", "off")
+        self.assertNotIn("talk:", open(os.path.join(self.e.threads, "chatty.md")).read())
+
     def test_a_thread_whose_reviewer_still_runs_and_the_ones_that_stay_open_are_no_finished_ones(self):
         self.eight({"reviewed": ("3/3 done", "idle"), "fixes": ("3/3 done", "idle"), "quiet": ("1/3 x", "idle")})
         for n, m in (("reviewed", 600), ("fixes", 100), ("quiet", 200)):
@@ -1976,6 +1995,73 @@ class SettleTest(WatchBase):
         self.assertEqual(sum(1 for l in open(self.e.log) if '"stop"' in l), 2)
 
 
+@unittest.skipUnless(shutil.which("tmux"), "no tmux")
+class SplitWindowTest(unittest.TestCase):
+    """A thread's window that somebody split, on a tmux server of its own (its socket lies in the throwaway home).
+    2026-12-26: after /exit only the split's shell was left; the thread stayed "starting" and kept its place."""
+
+    def setUp(self):
+        self.e = Env()
+        self.e.env.pop("TMUX", None)
+        self.e.env.pop("TMUX_PANE", None)
+        self.e.env.update(TMUX_TMPDIR=self.e.dir, SHELL="/bin/sh")
+        local = os.path.join(self.e.dir, ".local", "bin")
+        os.makedirs(local)
+        for name, body in (("claude", '[ "$1" = agents ] && { echo "[]"; exit; }\n'
+                                      'while printf "\\342\\235\\257 "; read -r l; do [ "$l" = /exit ] && exit; done'),
+                           ("inbox", "exit 0")):
+            with open(os.path.join(local, name), "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(local, name), 0o755)
+        self.tmux("-f", "/dev/null", "new-session", "-d", "-s", "main", "-x", "120", "-y", "40", "sleep 300")
+        self.e.state("demo", "s-demo", status="stopped")
+        self.e.run("resume", "demo")
+        self.own = self.panes()[0]
+        self.wait(lambda: "❯" in self.tmux("capture-pane", "-p", "-t", self.own))
+        self.shell = self.tmux("split-window", "-P", "-F", "#{pane_id}", "-t", self.own, "sleep 300").strip()
+
+    def tearDown(self):
+        self.tmux("kill-server")
+        self.e.close()
+
+    def tmux(self, *args):
+        return subprocess.run(["tmux", *args], capture_output=True, text=True, env=self.e.env).stdout
+
+    def panes(self):
+        return self.tmux("list-panes", "-t", "=main:demo", "-F", "#{pane_id}").split()
+
+    def wait(self, ready):
+        for _ in range(50):
+            if ready():
+                return
+            time.sleep(0.1)
+        self.fail("tmux took over 5 s")
+
+    def row(self):
+        return [t["state"] for t in json.loads(self.e.run("list", "--json")) if t["name"] == "demo"]
+
+    def test_the_shell_left_after_a_stop_takes_no_place(self):
+        self.tmux("select-pane", "-t", self.own)
+        self.e.run("stop", "demo")
+        self.assertEqual(self.row(), ["stopped"])
+
+    def test_stop_types_into_the_threads_own_pane_and_frees_its_place(self):
+        self.assertEqual(self.row(), ["starting"])                   # no session in `claude agents` here
+        self.assertNotIn("not stopping", self.e.run("stop", "demo"))  # the split's shell is the active pane
+        self.assertEqual(self.row(), ["stopped"])
+        every = self.tmux("list-panes", "-s", "-t", "=main", "-F", "#{pane_id} #{automatic-rename}").splitlines()
+        self.assertNotIn(self.own, [l.split()[0] for l in every])
+        self.assertIn(self.shell + " 1", every)                      # the shell goes on, in a plain window
+
+    def test_a_thread_whose_claude_ended_beside_a_split_can_start_again(self):
+        self.tmux("send-keys", "-t", self.own, "/exit", "Enter")
+        self.wait(lambda: self.own not in self.tmux("list-panes", "-s", "-t", "=main", "-F", "#{pane_id}").split())
+        self.assertEqual(self.row(), ["left open"])
+        self.e.run("resume", "demo")
+        self.assertEqual(self.row(), ["starting"])
+        self.assertNotIn(self.shell, self.panes())                   # a window of its own, the only one of that name
+
+
 class RetireTest(WatchBase):
     """`thread watch` stops and archives a finished thread: done, card written, idle 30 min."""
 
@@ -2020,6 +2106,17 @@ class RetireTest(WatchBase):
         listed = [l.split()[0] for l in self.e.run("list").splitlines()]
         self.assertNotIn("old", listed)
         self.assertIn("old", [l.split()[0] for l in self.e.run("list", "--all").splitlines()])
+
+    def test_a_thread_the_owner_talks_to_is_archived_only_after_twelve_quiet_hours(self):
+        self.threads([(n, "3/3 done", "idle") for n in ("lunch", "yesterday", "plain")])
+        ev = [dict(self.finished(n), ts=time.time() - T0 - h * 3600) for n, h in (("lunch", 3), ("yesterday", 13), ("plain", 3))]
+        self.e.events(ev)
+        for n in ("lunch", "yesterday"):
+            self.e.run("talk", n)
+        self.e.run("watch")
+        self.assertEqual({n: self.status(n) for n in ("lunch", "yesterday", "plain")},
+                         {"lunch": "running", "yesterday": "archived", "plain": "archived"})
+        self.assertIn("'yesterday': finished and idle for 12 h", open(self.added).read())
 
     def test_a_finished_thread_left_open_is_archived_without_a_stop(self):
         self.threads([("live", "1/3 x", "busy")])
@@ -4344,6 +4441,48 @@ class BudgetTest(WatchBase):
         self.assertIn("Budget cap: stop at 20 % of the week", self.e.run("progress", "--brief"))
         self.assertIn("Budget cap: stop at 20 % of the week", self.e.run("progress"))
         self.assertTrue(self.e.run("budget", "--line").startswith("cap: stop at 20 %"))
+
+    def test_a_paused_thread_with_all_steps_done_goes_on_when_a_message_waits(self):
+        """2026-12-26: two threads at N/N were paused, one with a message that came during the pause, one with work
+        parked until the reset; the watch continued neither."""
+        names = ["asked", "nothing", "before", "again", "parked"]
+        self.threads([(n, "6/6 done", "idle") for n in names])
+        for i in range(len(names)):
+            with open(os.path.join(self.e.dir, f"screen-{i}"), "w") as f:
+                f.write("done\n❯ \n")
+        tmux, sent = os.path.join(self.bin, "tmux"), os.path.join(self.e.dir, "sent")
+        body = open(tmux).read().replace("#!/bin/sh\n", f'#!/bin/sh\n[ "$1" = send-keys ] && echo "$*" >> {sent}\n'
+                                         'for last; do :; done\n', 1).replace('"${4#%}"', '"${last#%}"')
+        open(tmux, "w").write(body)
+        end = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d 23:00")
+        self.meter(13, five=50)
+        self.e.run("budget", "stop", "60", "5h", "--until", end, "--resume")
+        self.meter(13, five=61)
+        for n in names:
+            out = self.step(n, "6/6")
+            self.assertIn("continues you only if a message reached you during the pause", out)
+            self.assertIn("thread step 6/7", out)
+        self.step("parked", "6/7")                                         # as the pause told it to
+        told = os.path.join(self.e.dir, "state", "agentic", "budget-told.json")
+        t = json.load(open(told))                                          # paused an hour ago, reset 10 min ago
+        now = time.time()
+        t["since"] = {n: now - 3600 for n in names}
+        for c in t["caps"].values():
+            c["paused"] = {n: now - 600 for n in c["paused"]}
+        json.dump(t, open(told, "w"))
+        self.meter(13, five=3, five_reset=18000)
+        ago = lambda m: now - m * 60 - T0
+        peer = lambda m: dict(prompt(ago(m), "please also do this"), isMeta=True, origin={"kind": "peer"})
+        self.e.transcript("s-asked", [prompt(ago(90)), answer(ago(55)), peer(40), answer(ago(39))])
+        self.e.transcript("s-nothing", [prompt(ago(90)), answer(ago(55))])
+        self.e.transcript("s-before", [prompt(ago(90)), peer(70), answer(ago(55))])
+        self.e.transcript("s-again", [prompt(ago(90)), answer(ago(55)), peer(40), answer(ago(39)), peer(8),
+                                      answer(ago(6))])                     # a message after the reset woke it already
+        self.e.run("watch")
+        lines = [l for l in open(sent) if "budget pause is over" in l]
+        self.assertEqual(sorted(l.split()[2] for l in lines), ["%0", "%4"])
+        self.assertIn("a message reached you during the pause", [l for l in lines if "%0" in l][0])
+        self.assertIn("go on with the next step", [l for l in lines if "%4" in l][0])
 
     def test_a_resume_cap_pauses_threads_and_the_watch_continues_them_after_the_reset(self):
         """`--resume`: past the cap each thread pauses at its next step; after the meter's reset the watch types

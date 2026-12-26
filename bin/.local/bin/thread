@@ -80,6 +80,8 @@
                                              there once its turn has ended, or, that machine off, from the copy
                                              Syncthing brought (exit 5 and a question when it may have been
                                              working there: --take to go ahead)
+  thread talk <name> [on|off]                a thread the owner talks to (front matter `talk: yes`): the last one
+                                             stopped to make room, archived after 12 quiet hours, not 30 min
   thread model <name> <model>                switch the model (only while it's idle)
   thread send [--now] <name|main> <text...>  type a message into a thread or the main chat and send it, as if
                                              typed there (several lines stay several lines, one message).
@@ -330,6 +332,7 @@ UNCOUNTED = {"misc"}  # never counted toward MAX_RUNNING, never stopped to make 
 # A thread idle this long after a done stop, with its result card written, is stopped and archived by
 # `thread watch`, except these (owner, 2026-11-21). `thread resume` brings any of them back.
 RETIRE_AFTER = 30 * 60
+TALK_AFTER = 12 * 3600     # the same for a thread the owner talks to (`thread talk`): they come back hours later
 KEEP_OPEN = UNCOUNTED | {"fixes"}
 # Profiles: standing threads, one Markdown file each (front matter: model, folder, report, archive, description;
 # the body is the standing prompt). `thread start <name>` starts one from its file, `thread profiles` lists them.
@@ -399,7 +402,7 @@ def write(name, fm, body):
     os.makedirs(DIR, exist_ok=True)
     fm["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
     keys = ["name", "folder", "model", "effort", "advisor", "status", "origin", "vs", "verdict", "ref", "profile",
-            "report", "archive",
+            "report", "archive", "talk",
             "session", "started", "updated", "progress", "needs", "home", "gen", "taken"]
     head = "\n".join(f"{k}: {fm[k]}" for k in keys if k in fm)
     with open(path(name) + ".tmp", "w", encoding="utf-8") as f:
@@ -461,22 +464,44 @@ def agents():
     return {(a.get("sessionId") or a.get("id") or ""): a for a in j}
 
 
-def windows():
+def windows(lost=None):
     """tmux windows of the main session that belong to the main chat or a thread: {name: (index, pane pid, pane id)}.
     Only windows with automatic-rename off: tmux names a plain shell window after its folder, so a shell in
     ~/.local/share/agentic/main is also called "main" (2026-11-19 that made `main:main` ambiguous and every
-    wake failed). The main chat and threads switch renaming off when they start. Lowest index wins."""
+    wake failed). The main chat and threads switch renaming off when they start. Lowest index wins.
+    A thread's pane is the one that runs its launch script, not the window's active pane: in a split window that
+    may be a shell. When only a shell of the split is left, the window is no longer the thread's: it is left out, and
+    added to `lost` as (name, pane id) (2026-12-26: a stopped thread's split kept it "starting" and its place taken)."""
     out = {}
     for line in sh(["tmux", "list-windows", "-t", "=" + SESSION, "-F",
-                    "#{window_name}\t#{window_index}\t#{pane_pid}\t#{pane_id}\t#{automatic-rename}"]).splitlines():
+                    "#{window_name}\t#{window_index}\t#{pane_pid}\t#{pane_id}\t#{automatic-rename}\t"
+                    "#{P:#{?#{m:*/" + os.path.basename(RUN) + "/#{window_name}.sh*,#{pane_start_command}},"
+                    "#{pane_id} #{pane_pid} ,}}"]).splitlines():
         try:
-            n, i, p, pane, auto = line.split("\t")
+            n, i, p, pane, auto, *own = line.split("\t")
         except ValueError:
             continue
         if auto == "1" or n in out:
             continue
+        own = own[0].split() if own else [pane, p]
+        if own:
+            pane, p = own[:2]
+        elif n != "main" and os.path.exists(os.path.join(RUN, n + ".sh")):      # `thread` started it, that pane is gone
+            if lost is not None:
+                lost.append((n, pane))
+            continue
         out[n] = (int(i), int(p), pane)
     return out
+
+
+def free_window(name):
+    """What a thread's window still holds once its own pane is gone (a shell somebody split off) stays open as a plain
+    shell window that tmux names itself, so the name is free for the thread's next start."""
+    lost = []
+    windows(lost)
+    for n, pane in lost:
+        if n == name:
+            sh(["tmux", "set-option", "-w", "-t", pane, "automatic-rename", "on"])
 
 
 def target(name, wins=None):
@@ -539,6 +564,7 @@ def launch(name, folder, cmd_args, env=None, role="thread"):
     os.chmod(script, 0o755)
     if subprocess.run(["tmux", "has-session", "-t", "=" + SESSION], capture_output=True).returncode:
         sys.exit("No tmux session 'main' (run `agentic on`).")
+    free_window(name)
     pane = sh(["tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", SESSION + ":", "-n", name, "-c", folder, script],
               check=True).strip()
     sh(["tmux", "set-option", "-w", "-t", pane, "automatic-rename", "off"])
@@ -583,6 +609,29 @@ def finished(t):
         and not (t.get("profile") and t.get("archive") != "auto")
 
 
+def talks(t):
+    """A thread that is there for talking with the owner (`thread talk <name>`). Its steps are done all the time, which
+    says nothing about whether the owner still needs it (2026-12-26: one was stopped for room and archived in between
+    their messages)."""
+    return t.get("talk") == "yes"
+
+
+def cmd_talk(args):
+    if not args or args[1:] not in ([], ["on"], ["off"]):
+        sys.exit("thread talk <name> [on|off]")
+    name = slug(args[0])
+    fm, body = read(name)
+    if not fm:
+        sys.exit(f"No thread '{name}'.")
+    if args[1:] == ["off"]:
+        fm.pop("talk", None)
+    else:
+        fm["talk"] = "yes"
+    write(name, fm, body)
+    print(f"'{name}' is " + (f"a thread the owner talks to: the last to be stopped for room, archived only after "
+                             f"{TALK_AFTER // 3600} quiet hours." if talks(fm) else "an ordinary thread again."))
+
+
 def background_work(name):
     """The thread's turn is over but something it started still runs, such as its reviewer: `claude agents` calls that
     idle, the stop hook's progress file says working."""
@@ -594,7 +643,8 @@ def background_work(name):
 
 def make_room(ag, wins, starting):
     """Stop idle threads until `starting` fits under MAX_RUNNING: finished ones first, then the one where nothing
-    happened for longest. Never one the owner wrote to in the last ROOM_OWNER seconds: rather refuse and name it."""
+    happened for longest, and only then one the owner talks to (talks). Never one the owner wrote to in the last
+    ROOM_OWNER seconds: rather refuse and name it."""
     live = running(ag, wins)
     need = len(live) - MAX_RUNNING + 1
     if need <= 0:
@@ -609,8 +659,8 @@ def make_room(ag, wins, starting):
         if now - owner < ROOM_OWNER:
             kept.append((owner, t["name"], silent(t)))
         else:
-            free.append((not finished(t), at, t["name"], t))
-    free.sort(key=lambda x: x[:3])
+            free.append((talks(t), not finished(t), at, t["name"], t))
+    free.sort(key=lambda x: x[:4])
     if len(free) < need:
         text = (f"{len(live)} threads run (at most {MAX_RUNNING}) and "
                 + (f"only {len(free)} of the {need} that would have to go" if free else "none")
@@ -620,12 +670,13 @@ def make_room(ag, wins, starting):
                 n + ("" if hush else f" ({datetime.fromtimestamp(at):%H:%M})") for at, n, hush in sorted(kept))
                 + ". Those only with the owner's yes: thread stop <name>.")
         if free:
-            text += f" Free to stop: {', '.join(x[2] for x in free)}."
+            text += f" Free to stop: {', '.join(x[3] for x in free)}."
         sys.exit(text)
-    for unfinished, at, name, t in free:
+    for talk, unfinished, at, name, t in free:
         if need <= 0:
             break
         why = f" (last active {datetime.fromtimestamp(at):%d.%m. %H:%M})" if unfinished else " (finished)"
+        why = " (the owner talks to it, but no other could go)" if talk else why
         why = "" if silent(t) else why                       # of a silent thread only its name
         print(f"Stopping '{name}'{why} to stay at {MAX_RUNNING} (thread resume brings it back).")
         if not stop(name):
@@ -661,10 +712,11 @@ def stop(name):
             if target(name) != pane:
                 break
         if target(name) == pane:
-            sh(["tmux", "kill-window", "-t", pane])
+            sh(["tmux", "kill-pane", "-t", pane])       # with it the window, unless somebody split it
     elif fm.get("session") in agents():
         print(f"'{name}' runs outside tmux; close it there.")
         return
+    free_window(name)
     fm["status"] = "stopped"
     write(name, fm, body)
     clear_progress(name)
@@ -1988,6 +2040,10 @@ BUDGET_USAGE = ('thread budget                                      the budget a
                 '  Threads a --resume cap paused go on when it is raised or lifted, at the next `thread watch` (5 min).')
 RESUME_TEXT = ("The usage window has reset, so the budget pause is over. Continue where you stopped: read your state "
                "file and go on with the next step.")
+RESUME_ASKED = ("The usage window has reset, so the budget pause is over. Your steps were all done, but a message reached "
+               "you during the pause: do now what it asks, if that still waits. If nothing does, say so in one line.")
+LIFTED_ASKED = ("The usage cap that paused you was raised or lifted. Your steps were all done, but a message reached you "
+                "during the pause: do now what it asks, if that still waits. If nothing does, say so in one line.")
 LIFTED_TEXT = ("The usage cap that paused you was raised or lifted. Continue where you stopped: read your state file and "
                "go on with the next step.")
 
@@ -2366,6 +2422,16 @@ def budget_check(name="", now=None):
                 *_, b, t, line, back = min(of_meter)
                 if b.get("resume"):
                     t.setdefault("paused", {})[name] = m[b["meter"] + "_at"]
+                    told.setdefault("since", {})[name] = now
+                    st = steps(read(name)[0] or {})
+                    if st and st[0] == st[1]:
+                        warns.append(f"Budget pause: the owner's cap is passed ({line}). Your steps are all done, so "
+                                     f"after the reset at {back} `thread watch` continues you only if a message reached "
+                                     f"you during the pause. If work of yours waits for the reset, make it a step now "
+                                     f"(`thread step {st[0]}/{st[1] + 1} \"<what waits>\"`) and write it into your state "
+                                     f"file: then you are continued. Start nothing new and end your turn with a "
+                                     f"one-line summary that says the budget paused you and what waits.")
+                        continue
                     warns.append(f"Budget pause: the owner's cap is passed ({line}). Finish or park this step now, "
                                  f"write where you are and what comes next into your state file, start nothing new "
                                  f"(no background work), and end your turn with a one-line summary that says the "
@@ -2403,12 +2469,30 @@ def told_update(fn):
     return out
 
 
+def open_pauses():
+    """{thread: when a --resume cap paused it}, of the pauses that still last."""
+    try:
+        told = json.load(open(BUDGET_TOLD, encoding="utf-8"))
+        names = set(told.get("lifted") or {}).union(*((c.get("paused") or {}) for c in told["caps"].values()))
+        return {n: at for n, at in (told.get("since") or {}).items() if n in names}
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return {}
+
+
+def asked_in_pause(fm, since, reset=0):
+    """A message or prompt reached the thread after its pause began, and none since the reset (that one started it
+    again already)."""
+    tpath = transcript_of(fm.get("session")) if since else None
+    return bool(tpath) and prompt_after(tpath, since) and not (reset and prompt_after(tpath, reset))
+
+
 def budget_resume(ag, wins, now=None):
     """At `thread watch`: under a --resume cap, each thread its pause reached is continued with one message once
     the meter's reset time it saw has passed (not on a reading of 0: the status line may already have written the
     new window's first points), while the cap is in force and no cap that limits it is passed. Only the paused names, never
     other threads. Sent outside the lock, since typing takes seconds and every `thread step` waits on it; a
-    thread with a dialog open or no room yet is tried again at the next watch. Never fails the watch."""
+    thread with a dialog open or no room yet is tried again at the next watch. One whose steps are all done goes on
+    only when a message reached it during the pause. Never fails the watch."""
     try:
         now = now or time.time()
         bs, m = load_budgets(now), meter(now)
@@ -2432,16 +2516,18 @@ def budget_resume(ag, wins, now=None):
             waits = told.get("lifted") or {}                # their cap was raised or lifted: no reset to wait for
             for n in [n for n in waits if not any(cap_covers(b, n) for b in passed)]:
                 due.append(("", n, waits.pop(n)))
-            return due
-        due = told_update(take)
+            return due, dict(told.get("since") or {})
+        due, since = told_update(take)
         resumed, again, lost, freed = [], [], [], {n for cid, n, _ in due if not cid}
         for cid, n, at in due:
             fm = read(n)[0]
-            prog = re.match(r"(\d+)/(\d+)", (fm or {}).get("progress", ""))
-            if fm is None or fm.get("origin") == "bare" or (prog and prog.group(1) == prog.group(2)) \
-                    or live_state(fm, ag, wins) == "working":
-                continue                       # gone, a bare run, finished, or already working again
+            st = steps(fm or {})
+            ended = bool(st) and st[0] == st[1]
+            if fm is None or fm.get("origin") == "bare" or live_state(fm, ag, wins) == "working" \
+                    or ended and not asked_in_pause(fm, since.get(n), at if cid else 0):
+                continue                       # gone, a bare run, already working again, or finished with nothing waiting
             r = subprocess.run([sys.executable, os.path.realpath(__file__), "resume", n, "--",
+                                (RESUME_ASKED if cid else LIFTED_ASKED) if ended else
                                 RESUME_TEXT if cid else LIFTED_TEXT],
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
             if r.returncode == 0:
@@ -5584,15 +5670,16 @@ def in_background(screen, p):
 def retire_finished(ag, wins, now=None):
     """Stop and archive threads that are finished: idle (or left open, its session gone) at total/total,
     nothing open for the owner, their last
-    event a done stop whose result card exists, and nothing new in the transcript for RETIRE_AFTER. Never
-    KEEP_OPEN or adopted sessions, never a thread the owner has on screen (a tmux client shows its pane) or one
-    with a dialog or typed text (stop() checks). One quiet inbox line each, no wake. Returns the names."""
+    event a done stop whose result card exists, and nothing new in the transcript for RETIRE_AFTER (TALK_AFTER for
+    one the owner talks to). Never one with a message that waits for the end of a budget pause, never KEEP_OPEN or
+    adopted sessions, never a thread the owner has on screen (a tmux client shows its pane) or one with a dialog or
+    typed text (stop() checks). One quiet inbox line each, no wake. Returns the names."""
     now = now or time.time()
     last = {}
     for e in load_events():
         last[(e["thread"], e.get("session", ""))] = e
     shown = set(sh(["tmux", "list-clients", "-F", "#{pane_id}"]).split())
-    done = []
+    done, pauses = [], open_pauses()
     for t in all_threads():
         name, session = t["name"], t.get("session", "")
         st = steps(t)
@@ -5604,9 +5691,9 @@ def retire_finished(ag, wins, now=None):
         e = last.get((name, session))
         if not e or e.get("event") != "stop" or e.get("label") != "done" or not (find_card(session) or silent(t)):
             continue
-        tpath = transcript_of(session)
-        if now - max(e["ts"], newest_mtime(tpath) if tpath else 0.0) < RETIRE_AFTER \
-                or name in wins and wins[name][2] in shown:
+        tpath, quiet = transcript_of(session), TALK_AFTER if talks(t) else RETIRE_AFTER
+        if now - max(e["ts"], newest_mtime(tpath) if tpath else 0.0) < quiet \
+                or name in wins and wins[name][2] in shown or name in pauses and asked_in_pause(t, pauses[name]):
             continue
         try:
             if state == "left open":             # its session is gone already (a reboot): nothing to stop
@@ -5618,10 +5705,11 @@ def retire_finished(ag, wins, now=None):
             continue
         fm, body = read(name)
         fm["status"] = "archived"
+        idle = f"{quiet // 3600} h" if quiet >= 3600 else f"{quiet // 60} min"
         write(name, fm, body)
         if not silent(fm):                       # a silent thread leaves no inbox line, not even this one
           subprocess.run([os.path.join(HOME, ".local/bin/inbox"), "add", "archived", "thread",
-                        f"'{name}': finished and idle for {RETIRE_AFTER // 60} min, stopped and archived "
+                        f"'{name}': finished and idle for {idle}, stopped and archived "
                         f"(result in `results`, `thread resume {name}` brings it back)"],
                        stdin=subprocess.DEVNULL, capture_output=True)
         done.append(name)
@@ -8314,6 +8402,8 @@ def main():
         cmd_card(rest)
     elif cmd == "hold":
         cmd_hold(rest)
+    elif cmd == "talk":
+        cmd_talk(rest)
     elif cmd == "talking":
         cmd_talking(rest)
     elif cmd == "result":
