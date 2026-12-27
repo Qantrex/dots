@@ -140,6 +140,12 @@ def in_front():
         return None
 
 
+def slowed_itself(row):
+    """osu! goes down to about 60 steps a second when another window has the focus: long, asleep by its own timer, desktop fine"""
+    return (row["peak_ms"] > 500 and "Update" in row["still"] and "Hyprland" not in row["still"]
+            and row["state"]["Update"]["in_kernel"] == "hrtimer_nanosleep")
+
+
 def write(row):
     with open(OUT, "a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -238,7 +244,11 @@ def record(pid):
                 if held:
                     write(held[1])
                     count += 1
-                held = (now, open_stall)
+                    held = None
+                if slowed_itself(open_stall):
+                    write(open_stall | {"kind": "slow"})
+                else:
+                    held = (now, open_stall)
                 threads, programs, press, open_stall = new_t, new_p, p2, None
                 t_threads = t_programs = now
                 last = time.monotonic()
@@ -258,7 +268,8 @@ def show(n):
         if r["kind"] == "map":
             print(f"{r['end']}  map of {r['seconds']} s, {r['stalls']} stalls")
         else:
-            what = "STALL" if r["kind"] == "stall" else "at the end of a map, not counted:"
+            what = {"stall": "STALL", "slow": "osu! slowed itself down (another window had the focus?), not counted:"}.get(
+                r["kind"], "at the end of a map, not counted:")
             print(f"{r['at']}  {what} {r['peak_ms']} ms in {', '.join(r.get('still', [])) or 'the whole system'}, in front {r.get('in_front')}, waits {r['system_waits_ms']}, {r['state']}")
             if r.get("during"):
                 a = [sum(c) for c in zip(*r["during"], *(b["swap"] for b in r["before"][-4:]))]
