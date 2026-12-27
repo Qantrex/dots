@@ -112,8 +112,8 @@ class PeerOutboxTest(unittest.TestCase):
         with open(os.path.join(stubs, "ssh"), "w") as f:
             f.write('#!/bin/bash\nwhile [ "$1" = -o ]; do shift 2; done\nshift\n'
                     'case $SSH_MODE in\n'
-                    '  check) echo "# Tailscale SSH requires an additional check." >&2; sleep 30 ;;\n'
-                    '  hang) sleep 30 ;;\n'
+                    '  check) echo "# Tailscale SSH requires an additional check." >&2; exec sleep 30 ;;\n'
+                    '  hang) exec sleep 30 ;;\n'
                     '  down) exit 255 ;;\n'
                     '  nodone) [[ $* == *outbox-done* ]] && exit 255 ;;&\n'
                     '  *) HOME=$REMOTE XDG_STATE_HOME=$REMOTE/state exec bash -c "$*" ;;\n'
