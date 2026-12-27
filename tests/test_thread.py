@@ -5011,6 +5011,42 @@ class BudgetPauseTest(unittest.TestCase):
         self.assertNotIn("told", json.load(open(self.t.SESSION_FILE)), "marked told, though nothing was told")
 
 
+    @unittest.skipUnless(shutil.which("tmux"), "no tmux")
+    def test_a_pane_beside_the_active_one_is_in_front_but_not_one_hidden_by_a_zoom(self):
+        # With a real tmux on a socket of its own: a stub can't tell whether tmux understands the format.
+        tm = ["tmux", "-S", self.d + "/sock", "-f", "/dev/null"]
+        env = dict(os.environ, TERM="xterm")
+        run = lambda *a: subprocess.run(tm + list(a), capture_output=True, text=True, env=env, check=True).stdout
+        run("new-session", "-d", "-s", "x", "-x", "100", "-y", "40", "sleep 60")
+        foot = os.path.join(self.d, "foot")                 # the terminal: a shell named foot with the client in it
+        shutil.copy(shutil.which("bash"), foot)
+        master, slave = os.openpty()
+        p = subprocess.Popen([foot, "-c", shlex.join(tm + ["attach", "-t", "x"]) + "; :"], stdin=slave, stdout=slave,
+                             stderr=slave, env=env, start_new_session=True)
+        try:
+            end = time.time() + 10
+            while not run("list-clients") and time.time() < end:
+                time.sleep(0.05)
+            self.t.sh = lambda cmd, *a, **kw: json.dumps({"pid": p.pid}) if cmd[0] == "hyprctl" else run(*cmd[1:])
+            one = run("list-panes", "-t", "x", "-F", "#{pane_id}").strip()
+            self.assertTrue(self.t.pane_focused(one), "the only pane of the window in front")
+            run("split-window", "-t", "x", "sleep 60")
+            two = run("display", "-p", "-t", "x", "#{pane_id}").strip()
+            self.assertNotEqual(one, two)
+            self.assertTrue(self.t.pane_focused(two), "the active pane")
+            self.assertTrue(self.t.pane_focused(one), "the pane beside it")
+            self.assertFalse(self.t.pane_focused("%99"))
+            run("resize-pane", "-Z", "-t", two)
+            self.assertTrue(self.t.pane_focused(two))
+            self.assertFalse(self.t.pane_focused(one), "behind a zoomed pane nobody sees it")
+        finally:
+            subprocess.run(tm + ["kill-server"], capture_output=True)
+            p.kill()
+            p.wait()
+            os.close(master)
+            os.close(slave)
+
+
 class BareTest(WatchBase):
     """`thread bare`: a plain session as a baseline, followed only from outside (no hooks load in it)."""
 
