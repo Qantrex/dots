@@ -191,6 +191,36 @@ class Night(unittest.TestCase):
         self.assertEqual(self.called()[-1], "systemctl suspend")
         self.assertEqual(self.last()["how"], "the end time")
 
+    def test_a_machine_woken_by_hand_after_the_end_stays_on(self):
+        # Suspended by hand at 23:00 with night mode on, woken at 08:00: the missed end timer runs at once.
+        for how in ("end", "check"):
+            for build in (False, True):
+                with self.subTest(how=how, build=build), open(self.heavy) as f:
+                    if build:
+                        fcntl.flock(f, fcntl.LOCK_EX)
+                    open(self.calls, "w").close()
+                    self.env["NIGHT_ASLEEP"] = "100"               # an earlier sleep in this boot
+                    self.night()
+                    self.sessions(busy=())
+                    self.night("check", at=1500)
+                    self.env["NIGHT_ASLEEP"] = str(100 + 9 * 3600)
+                    self.night(how, at=9.5 * 3600)
+                    self.assertNotIn("systemctl suspend", self.called())
+                    self.assertIn("asusctl profile set Balanced", self.called())
+                    self.assertIsNone(self.state())
+                    self.assertIn("asleep", self.last()["how"])
+                    self.night("check", at=9.5 * 3600 + 300)
+                    self.assertNotIn("systemctl suspend", self.called())
+
+    def test_a_night_that_slept_before_its_end_still_ends_with_a_suspend(self):
+        self.env["NIGHT_ASLEEP"] = "0"
+        self.night()
+        self.env["NIGHT_ASLEEP"] = "3600"                          # asleep 23:00 to 00:00, a check after it
+        self.night("check", at=2 * 3600)
+        self.sessions(busy=())
+        self.night("end", at=7.5 * 3600)
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+
     def test_a_build_tool_process_counts_as_a_build(self):
         self.night()
         self.sessions(busy=())

@@ -21,6 +21,8 @@
         Run by the timers: every 5 minutes, and at the end time. With --dry-run, check prints why it would
         wait, or what it would do.
 
+A machine that slept over the end time (suspended by hand) and is woken after it stays on: the night just ends.
+
 The end of a night: the profile goes back, then the machine suspends, so tmux and every thread survive and
 the morning is a resume. --poweroff powers it off instead (bauarch-pc: long suspends hung the GPU on resume,
 Xid 119 on 2026-11-06 and 2026-11-07; threads come back with `thread resume`). It never sleeps while a build
@@ -73,6 +75,12 @@ DRY = False
 
 def now():
     return float(os.environ.get("NIGHT_NOW") or time.time())
+
+
+def asleep():
+    """Seconds this machine has been suspended since its boot."""
+    v = os.environ.get("NIGHT_ASLEEP")
+    return float(v) if v else time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
 
 
 def log(text):
@@ -415,7 +423,7 @@ def cmd_on(args):
         prev = prev or "Balanced"
         run(["asusctl", "profile", "set", QUIET], check=True)
     st = {"since": t, "since_text": stamp(t), "until": until, "until_text": stamp(until), "profile": prev or None,
-          "action": action, "idle_since": None, "boot_id": boot_id()}
+          "action": action, "idle_since": None, "boot_id": boot_id(), "asleep": asleep()}
     write_state(st)
     schedule(until)
     # The lock idle.sh uses, in the user manager (it has Hyprland's environment). Not `loginctl lock-sessions`:
@@ -542,10 +550,15 @@ def cmd_check(args, at_end=False):
         if DRY:
             print(f"would wait: armed, nothing happens before {st['from_text']}")
         return 0
+    slept = asleep() - st.get("asleep", asleep()) > 5            # since the last check
+    st["asleep"] = asleep()
+    due = at_end or t >= st["until"] - 30
+    if due and slept and not armed:                   # its timers run at the wake: somebody wants the machine now
+        end_night(st, "the end time, which passed while the machine was asleep", action=None)
+        return 0
     b = builds()
     if over(st, path):
         return 0
-    due = at_end or t >= st["until"] - 30
     if due:
         if armed:                                     # armed: the end just ends, it never sleeps then
             end_night(st, "the end time", action=None)
