@@ -138,7 +138,7 @@
                                              (--line --for <folder or thread>[,...]: only the caps that limit those).
                                              `stop ... --resume` pauses instead: past the cap each thread ends
                                              its turn at its next step, and `thread watch` continues each with
-                                             one message once the meter has reset, until the cap ends.
+                                             one message once the meter has reset or the cap has ended.
                                              A project's share is `lead`'s budget:, separate
   thread step [<name>] <done>/<total> [next] a thread records how far it is (inside a thread the name comes
                                              from $AGENTIC_THREAD), e.g. `thread step 4/7 parser tests`;
@@ -2609,7 +2609,7 @@ def budget_resume(ag, wins, now=None):
                     if now >= at and not any(cap_covers(b, n) for b in passed):
                         due.append((cid, n, at))
                         del paused[n]
-            waits = told.get("lifted") or {}                # their cap was raised or lifted: no reset to wait for
+            waits = told.get("lifted") or {}                # their cap was raised, lifted or has ended: no reset to wait for
             for n in [n for n in waits if not any(cap_covers(b, n) for b in passed)]:
                 due.append(("", n, waits.pop(n)))
             due = list({d[1]: d for d in due}.values())         # one message, also when two caps paused it
