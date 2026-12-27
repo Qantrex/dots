@@ -593,6 +593,8 @@ def cmd_check(args, at_end=False):
         st.pop("net_over", None)
     if over(st, path):
         return 0
+    if slept:                                         # the sleep was no idle time: whoever woke it gets the full wait
+        st["idle_since"] = None
     if hold and not told_reset(st, hold):
         if st.get("held_5h") != hold:
             log(f"every session idle, but the 5-hour window is used up and resets at "

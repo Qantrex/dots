@@ -212,6 +212,25 @@ class Night(unittest.TestCase):
                     self.night("check", at=9.5 * 3600 + 300)
                     self.assertNotIn("systemctl suspend", self.called())
 
+    def test_woken_after_the_end_before_the_first_check_ran(self):
+        self.env["NIGHT_ASLEEP"] = "100"
+        self.night()
+        self.sessions(busy=())
+        self.env["NIGHT_ASLEEP"] = str(100 + 9 * 3600)
+        self.night("end", at=9.5 * 3600)
+        self.assertNotIn("systemctl suspend", self.called())
+
+    def test_a_sleep_is_no_idle_time(self):
+        self.env["NIGHT_ASLEEP"] = "0"
+        self.night()
+        self.sessions(busy=())
+        self.night("check", at=1500)
+        self.env["NIGHT_ASLEEP"] = str(5 * 3600)                   # woken by hand at 04:00, the end is at 06:00
+        self.night("check", at=5.5 * 3600)
+        self.assertNotIn("systemctl suspend", self.called())
+        self.night("check", at=5.5 * 3600 + 1200)                  # 20 minutes awake and idle: now it sleeps
+        self.assertEqual(self.called()[-1], "systemctl suspend")
+
     def test_a_night_that_slept_before_its_end_still_ends_with_a_suspend(self):
         self.env["NIGHT_ASLEEP"] = "0"
         self.night()

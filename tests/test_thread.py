@@ -5006,13 +5006,43 @@ class BudgetPauseTest(unittest.TestCase):
         self.cap(self.now + 3600)                           # 23:00, the reset only at 02:00
         warn = self.t.budget_check("a", self.now)
         self.assertIn("once the cap ends at 23:00", warn)
-        self.assertNotIn("after the reset", warn)
+        self.assertNotIn("reset", warn)
         self.assertIn("once the cap ends at 23:00; leave them paused until then", self.told[0])
         self.run_resume(self.now + 3500)
         self.assertEqual(self.sent, [])                     # the cap still holds
         self.run_resume(self.now + 3700)
         self.run_resume(self.now + 4000)
         self.assertEqual(self.sent, ["a"])                  # once, long before the reset
+
+    def test_a_thread_still_wrapping_up_when_its_cap_ends_goes_on_at_a_later_watch(self):
+        self.reading(self.now, 85, self.now + 4 * 3600)
+        self.cap(self.now + 3600)
+        self.pause("a", "b")
+        asked = {"b"}                                       # b got a prompt since: it works again by itself
+        self.t.asked_in_pause = lambda fm, since, reset=0: fm["name"] in asked
+        self.t.read = lambda n: ({"name": n, "status": "running", "progress": "1/4 x"}, "")
+        self.t.live_state = lambda *a: "working"
+        self.run_resume(self.now + 3700)
+        self.assertEqual(self.sent, [])
+        self.t.live_state = lambda *a: "paused"
+        self.run_resume(self.now + 4000)
+        self.run_resume(self.now + 4300)
+        self.assertEqual(self.sent, ["a"])
+
+    def test_a_cap_file_that_cant_be_read_continues_nobody(self):
+        self.reading(self.now, 85, self.now + 4 * 3600)
+        self.cap(self.now + 3600)
+        self.pause("a")
+        with open(self.t.BUDGET) as f:
+            good = f.read()
+        with open(self.t.BUDGET, "w") as f:
+            f.write("{")
+        self.run_resume(self.now + 60)
+        self.assertEqual(self.sent, [])
+        with open(self.t.BUDGET, "w") as f:
+            f.write(good)
+        self.run_resume(self.now + 3700)
+        self.assertEqual(self.sent, ["a"])
 
     def test_a_step_of_another_thread_under_a_new_cap_keeps_the_pauses_of_the_ended_one(self):
         self.reading(self.now, 85, self.now + 4 * 3600)
@@ -5031,7 +5061,7 @@ class BudgetPauseTest(unittest.TestCase):
         self.pause("a")
         later = self.now + 3700
         self.cap(later + 86400, id="c2")
-        self.pause_at = self.t.budget_check("a", later)     # paused by both now
+        self.t.budget_check("a", later)     # paused by both now
         self.run_resume(later + 60)
         self.assertEqual(self.sent, [])
         self.run_resume(reset + 60)
@@ -5051,7 +5081,7 @@ class BudgetPauseTest(unittest.TestCase):
 
 
     @unittest.skipUnless(shutil.which("tmux"), "no tmux")
-    def test_a_pane_beside_the_active_one_is_in_front_but_not_one_hidden_by_a_zoom(self):
+    def test_only_the_active_pane_of_the_window_in_front_is_where_the_owner_works(self):
         # With a real tmux on a socket of its own: a stub can't tell whether tmux understands the format.
         tm = ["tmux", "-S", self.d + "/sock", "-f", "/dev/null"]
         env = dict(os.environ, TERM="xterm")
@@ -5073,11 +5103,7 @@ class BudgetPauseTest(unittest.TestCase):
             two = run("display", "-p", "-t", "x", "#{pane_id}").strip()
             self.assertNotEqual(one, two)
             self.assertTrue(self.t.pane_focused(two), "the active pane")
-            self.assertTrue(self.t.pane_focused(one), "the pane beside it")
-            self.assertFalse(self.t.pane_focused("%99"))
-            run("resize-pane", "-Z", "-t", two)
-            self.assertTrue(self.t.pane_focused(two))
-            self.assertFalse(self.t.pane_focused(one), "behind a zoomed pane nobody sees it")
+            self.assertFalse(self.t.pane_focused(one), "the pane beside it")
         finally:
             subprocess.run(tm + ["kill-server"], capture_output=True)
             p.kill()

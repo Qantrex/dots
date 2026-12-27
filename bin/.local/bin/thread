@@ -2393,8 +2393,10 @@ def budget_line(b, m, now=None):
     """One line: what the budget is, whom it limits and how close the meter is."""
     now = now or time.time()
     cap = f"cap only for {cap_who(b)}" if b.get("only") else "cap"
-    what = (f"{cap}: pause at {b['percent']:g} % of {METERS[b['meter']]} and resume at its reset, until "
-            f"{when_text(b['until'], now)}" if b.get("resume") else
+    first = m and b["until"] < m[b["meter"] + "_at"]            # the cap ends before the meter's reset
+    what = (f"{cap}: pause at {b['percent']:g} % of {METERS[b['meter']]} and resume "
+            f"{'when the cap ends' if first else 'at its reset'}, until {when_text(b['until'], now)}"
+            if b.get("resume") else
             f"{cap}: stop at {b['percent']:g} % of {METERS[b['meter']]} until {when_text(b['until'], now)}"
             if b["kind"] == "stop" else
             f"spend: up to {b['percent']:g} % of {METERS[b['meter']]} by {when_text(b['until'], now)}")
@@ -2435,6 +2437,8 @@ def goes_on(b, m, now):
 def ended_pauses(told, bs):
     """A cap whose time is over (none of `bs`, read under the lock) holds nobody any more: whom it paused goes on at
     the next `thread watch`, as after `budget off`, not only at a reset that may be days away (2026-12-27)."""
+    if not bs and os.path.exists(BUDGET) and not read_caps():
+        return                                      # the file can't be read: that is no end of a cap
     ids = {b.get("id") for b in bs}
     for cid in [c for c in told["caps"] if c not in ids]:
         names = (told["caps"][cid] or {}).pop("paused", None)
@@ -2620,7 +2624,11 @@ def budget_resume(ag, wins, now=None):
             fm = read(n)[0]
             st = steps(fm or {})
             ended = bool(st) and st[0] == st[1]
-            if fm is None or fm.get("origin") == "bare" or live_state(fm, ag, wins) == "working" \
+            working = fm is not None and fm.get("origin") != "bare" and live_state(fm, ag, wins) == "working"
+            if working and since.get(n) and not asked_in_pause(fm, since[n]):
+                again.append((cid, n, at))     # still wrapping up in the turn that was told to pause: at a later watch
+                continue
+            if fm is None or fm.get("origin") == "bare" or working \
                     or ended and (fm.get("status") == "archived"
                                   or not asked_in_pause(fm, since.get(n), at if cid else 0)):
                 continue                       # gone, a bare run, already working again, or finished with nothing waiting
@@ -2776,7 +2784,7 @@ def cmd_budget(args):
             or ((resume or only is not None) and kind != "stop"):
         sys.exit(BUDGET_USAGE)
     if resume and until and until.strip().lower() == "reset":
-        sys.exit("--resume continues the threads after the reset, so the cap has to last past it: give --until a "
+        sys.exit("--resume continues the threads after the reset, and the cap is there for the next window too: give --until a "
                  "time or a date (e.g. --until \"2026-12-10 23:00\"), not reset.")
     if pct.startswith("+"):
         if not m:
@@ -4693,24 +4701,19 @@ def foot_of(pid):
     return None
 
 
-# The panes of a client's window that can be seen: all of a split one, only the active one while it is zoomed.
-PANES_SEEN = "#{P:#{?#{&&:#{window_zoomed_flag},#{!:#{pane_active}}},,#{pane_id} }}"
-
-
 def pane_focused(pane):
-    """A tmux client shows the pane, also beside the active one of a split window (not when that one is zoomed), and
-    its foot window has the focus (as the stop hook's on_screen). No comma after #{pane_id}: in #{P:} it starts the
-    format of the active pane, which then never showed up (2026-12-27)."""
+    """The pane is the active one of a tmux client whose foot window has the focus: the owner works there (as the stop
+    hook's in_front). One beside it in a split window is only seen: its lines and questions go to the main chat."""
     if not pane:
         return False
     try:
         focused = str(json.loads(sh(["hyprctl", "activewindow", "-j"]) or "{}").get("pid") or "")
-        clients = sh(["tmux", "list-clients", "-F", "#{client_pid}:" + PANES_SEEN]).splitlines() if focused else []
+        clients = sh(["tmux", "list-clients", "-F", "#{client_pid}:#{pane_id}"]).split() if focused else []
     except (OSError, ValueError, AttributeError):
         return False
     for line in clients:
         cpid, _, cpane = line.partition(":")
-        if pane in cpane.split() and foot_of(cpid) == focused:
+        if pane == cpane and foot_of(cpid) == focused:
             return True
     return False
 
