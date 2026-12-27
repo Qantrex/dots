@@ -353,6 +353,39 @@ esac''')
         self.assertIn("3 older new events are left out here: `inbox list 33`", out)
         self.assertEqual(out.count("event "), 30)
 
+    def lines(self, rows):
+        """The inbox as it is: (days ago, level, text, shown)."""
+        with open(os.path.join(self.state, "inbox.jsonl"), "w") as f:
+            f.writelines(json.dumps({"ts": int(time.time() - d * 86400), "level": l, "source": "thread", "text": t,
+                                     "untrusted": False, "shown": s}) + "\n" for d, l, t, s in rows)
+
+    def test_an_unseen_needs_or_questions_line_outlives_the_seven_days(self):
+        self.lines([(9, "needs", "'a': needs: a login", False), (9, "questions", "'b': 2 questions", False),
+                    (9, "needs", "seen needs", True), (9, "info", "old info", False), (9, "done", "old done", False),
+                    (1, "info", "new info", False)])
+        self.run_inbox("collect")
+        kept = self.run_inbox("list", "50").stdout
+        for text, there in (("a login", True), ("2 questions", True), ("new info", True), ("seen needs", False),
+                            ("old info", False), ("old done", False)):
+            (self.assertIn if there else self.assertNotIn)(text, kept)
+        self.assertRegex(kept, r"(?m)^- \w+ \d+ \w+ \d\d:\d\d \[needs\]")        # with the date: "Tue 14:00" is this week
+        self.assertIn("a login", self.run_inbox("new").stdout)
+        self.run_inbox("collect")                                              # seen now: it goes
+        self.assertNotIn("a login", self.run_inbox("list", "50").stdout)
+
+    def test_an_unseen_needs_line_outlives_five_hundred_newer_ones(self):
+        self.lines([(5, "needs", "'a': needs: a login", False)] + [(1, "info", f"line {i}", True) for i in range(499)])
+        for i in range(2):
+            self.run_inbox("add", "info", "pc", f"more {i}")
+        self.assertIn("a login", self.run_inbox("new").stdout)
+
+    def test_new_shows_a_waiting_needs_line_older_than_the_thirty_newest(self):
+        self.lines([(9, "needs", "'a': needs: a login", False)] + [(1, "info", f"event {i}", False) for i in range(33)])
+        out = self.run_inbox("new").stdout
+        self.assertIn("a login", out)
+        self.assertIn("3 older new events are left out here", out)
+        self.assertEqual(out.count("event "), 30)
+
     def test_new_with_a_limit_keeps_the_rest_for_the_next_prompt(self):
         for i in range(12):
             self.run_inbox("add", "info", "pc", f"event {i:02d} " + "x" * 300)
