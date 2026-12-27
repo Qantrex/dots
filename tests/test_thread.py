@@ -4760,14 +4760,16 @@ class BudgetTest(WatchBase):
         self.e.run("budget", "off", "week")
         self.e.run("watch")
         self.assertEqual(typed()[3:], ["%0"])
-        self.meter(13, five=80)                                            # a cap whose time is over: nothing
-        self.assertIn("Budget pause", self.step("b"))
-        reset_passed()
+        self.meter(13, five=80)                                            # a cap whose time is over before the
+        self.assertIn("Budget pause", self.step("b"))                      # reset: whom it paused goes on then
         b = self.cap("5h")
         b["until"] = time.time() - 1
         json.dump({"caps": [b]}, open(self.file, "w"))
-        self.meter(13, five=1)
         self.e.run("watch")
+        self.assertEqual([l.split()[2] for l in open(sent) if "raised, lifted or has ended" in l], ["%1"])
+        self.assertIn("continued b with one message each", self.inbox()[-1])
+        self.e.run("watch")
+        self.assertEqual(len([l for l in open(sent) if "raised, lifted or has ended" in l]), 1)
         self.assertEqual(len(typed()), 4)
 
     def place(self, name, folder, vs=""):
@@ -4874,7 +4876,7 @@ class BudgetTest(WatchBase):
         def typed():
             self.e.run("watch")
             try:
-                return [l.split()[2] for l in open(sent) if "raised or lifted" in l]
+                return [l.split()[2] for l in open(sent) if "raised, lifted or has ended" in l]
             except OSError:
                 return []
         self.meter(13, five=55)
@@ -4998,6 +5000,43 @@ class BudgetPauseTest(unittest.TestCase):
         self.run_resume(reset + 360)          # next watch tick, all is well again
         self.assertEqual(self.sent, ["a", "b", "c"], "the pauses of b and c are gone for good")
         self.assertTrue([x for x in self.told if "`thread resume` of a" in x], self.told)
+
+    def test_a_pause_goes_on_when_its_cap_ends_before_the_reset(self):
+        self.reading(self.now, 85, self.now + 4 * 3600)
+        self.cap(self.now + 3600)                           # 23:00, the reset only at 02:00
+        warn = self.t.budget_check("a", self.now)
+        self.assertIn("once the cap ends at 23:00", warn)
+        self.assertNotIn("after the reset", warn)
+        self.assertIn("once the cap ends at 23:00; leave them paused until then", self.told[0])
+        self.run_resume(self.now + 3500)
+        self.assertEqual(self.sent, [])                     # the cap still holds
+        self.run_resume(self.now + 3700)
+        self.run_resume(self.now + 4000)
+        self.assertEqual(self.sent, ["a"])                  # once, long before the reset
+
+    def test_a_step_of_another_thread_under_a_new_cap_keeps_the_pauses_of_the_ended_one(self):
+        self.reading(self.now, 85, self.now + 4 * 3600)
+        self.cap(self.now + 3600)
+        self.pause("a")
+        later = self.now + 3700
+        self.cap(later + 86400, id="c2", percent=95)        # a new one, set after the first one's end
+        self.t.budget_check("b", later)                     # rewrites the record of the pauses
+        self.run_resume(later + 60)
+        self.assertEqual(self.sent, ["a"])
+
+    def test_a_new_cap_that_is_passed_holds_the_pauses_of_the_ended_one(self):
+        reset = self.now + 4 * 3600
+        self.reading(self.now, 85, reset)
+        self.cap(self.now + 3600)
+        self.pause("a")
+        later = self.now + 3700
+        self.cap(later + 86400, id="c2")
+        self.pause_at = self.t.budget_check("a", later)     # paused by both now
+        self.run_resume(later + 60)
+        self.assertEqual(self.sent, [])
+        self.run_resume(reset + 60)
+        self.run_resume(reset + 360)
+        self.assertEqual(self.sent, ["a"], "one message, not one per cap")
 
     def test_a_wrap_up_line_the_inbox_did_not_take_is_not_marked_told(self):
         s = {"boot": self.t.boot_id(), "until": self.now + 600, "note": ""}
