@@ -230,5 +230,16 @@ class MeterTest(unittest.TestCase):
         self.assertEqual(cu.meter_points(T0 + 60, T0 + 9000), 12)
 
 
+class DamagedLogTest(unittest.TestCase):
+    def test_zero_bytes_from_a_power_off_do_not_stop_the_reading(self):
+        cu = SourceFileLoader("cu_damaged", CU).load_module()
+        with tempfile.TemporaryDirectory() as d:
+            cu.LOG = os.path.join(d, "usage.log")
+            with open(cu.LOG, "wb") as f:
+                f.write(b"1000 1 9000 10 90000\n" + b"\0" * 90 + b"2000 2 9000 11 90000\n"
+                        + b"x 2 9000 11 90000\n" + b"3000 3 9000 12 90000\n")
+            self.assertEqual([r[0] for r in cu.read_log()], [1000.0, 2000.0, 3000.0])
+
+
 if __name__ == "__main__":
     unittest.main()

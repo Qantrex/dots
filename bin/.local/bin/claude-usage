@@ -327,10 +327,13 @@ def save_cache(c):
 def read_log():
     out = []
     try:
-        for line in open(LOG):
-            p = line.split()
-            if len(p) == 5:
-                out.append(tuple(float(x) if x else 0 for x in p))
+        for line in open(LOG, errors="replace"):
+            p = line.replace("\0", "").split()     # a power-off can leave a run of zero bytes in the log
+            try:
+                if len(p) == 5:
+                    out.append(tuple(float(x) for x in p))
+            except ValueError:
+                pass
     except OSError:
         pass
     return in_force(out)
