@@ -155,6 +155,9 @@ doctor)
         done <<<"$missing"
         [[ $(jq -r '.disableAllHooks // false' "$HOME/.claude/settings.json" 2>/dev/null) == true ]] &&
             echo "all hooks are off (disableAllHooks in ~/.claude/settings.json)"
+        # Without it, CI runs that a script starts are counted by nobody.
+        [[ -x $cc/bin/gh && ! $(type -P gh) -ef $cc/bin/gh ]] &&
+            echo "the CI guard isn't the first gh in PATH ($(type -P gh || echo none) is); $cc/agentic/setup.sh links it to ~/.local/bin/gh"
     else
         for h in main-start.sh main-prompt.sh session-track.sh thread-home-guard.sh thread-ask-guard.sh ask-guard.py ci-budget.sh; do
             grep -q "$h" "$HOME/.claude/settings.json" 2>/dev/null || echo "hook not registered in ~/.claude/settings.json: $h"

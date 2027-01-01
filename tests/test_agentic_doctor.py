@@ -40,9 +40,9 @@ class Doctor(unittest.TestCase):
         with open(os.path.join(self.home, ".claude", "settings.json"), "w") as f:
             json.dump(data, f)
 
-    def hooks(self):
+    def hooks(self, word="hook"):
         r = subprocess.run([AGENTIC, "doctor"], env=self.env, capture_output=True, text=True, timeout=30)
-        return [l for l in r.stdout.splitlines() if "hook" in l]
+        return [l for l in r.stdout.splitlines() if word in l]
 
     def test_a_guard_that_is_gone_is_named(self):
         self.script(os.path.join(self.cc, "hooks-missing.sh"), MISSING)
@@ -60,6 +60,16 @@ class Doctor(unittest.TestCase):
         self.assertIn("all hooks are off", self.hooks()[0])
         open(os.path.join(self.home, "broken"), "w").close()
         self.assertIn("can't compare the hooks", self.hooks()[0])
+
+    def test_a_ci_guard_that_is_not_the_first_gh_is_said(self):
+        said = lambda: [l for l in self.hooks("CI guard") if "isn't the first gh" in l]
+        self.script(os.path.join(self.cc, "hooks-missing.sh"), MISSING)
+        self.assertEqual(said(), [])                    # this machine has no such guard
+        os.makedirs(os.path.join(self.cc, "bin"))
+        self.script(os.path.join(self.cc, "bin", "gh"), "#!/bin/sh\n")
+        self.assertEqual(len(said()), 1)
+        os.symlink(os.path.join(self.cc, "bin", "gh"), os.path.join(self.home, ".local", "bin", "gh"))
+        self.assertEqual(said(), [])
 
     def test_without_the_config_repo_the_guards_are_looked_for_by_name(self):
         out = "\n".join(self.hooks())
