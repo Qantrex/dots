@@ -32,7 +32,11 @@ return {
     -- be LD_PRELOADed into spotify. The old config ran "spotify-adblock"
     -- directly, which is not a command -- Spotify never actually autostarted.
     -- Same Wayland flags as spotify.desktop, else it runs blurry under XWayland.
-    music       = scoped("spotify", "env LD_PRELOAD=/usr/lib/spotify-adblock.so spotify --enable-features=UseOzonePlatform,WaylandWindowDecorations --ozone-platform=wayland"),
+    -- Spotifast (a light native client, 2027-01-01) where it's installed, else Spotify as above. It waits for
+    -- the network like Vesktop below. The scope keeps the name "spotify", which `away` looks for.
+    music       = scoped("spotify", "sh -c 'if command -v spotifast >/dev/null; then "
+        .. "timeout 120 sh -c \"until getent ahosts api.spotify.com >/dev/null; do sleep 0.5; done\"; exec spotifast; fi; "
+        .. "exec env LD_PRELOAD=/usr/lib/spotify-adblock.so spotify --enable-features=UseOzonePlatform,WaylandWindowDecorations --ozone-platform=wayland'"),
     -- aerc runs in its own foot window with a fixed app-id, so a window rule
     -- can send it to its workspace without catching every other terminal.
     mail        = scoped("aerc", "foot --app-id=aerc aerc"),

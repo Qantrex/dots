@@ -46,7 +46,7 @@ hl.window_rule({
 
 hl.window_rule({
     name  = "music-to-its-workspace",
-    match = { class = "^([Ss]potify)$" },
+    match = { class = "^([Ss]potify|spotifast)$" },
 
     workspace = ws.music .. " silent",
 })
