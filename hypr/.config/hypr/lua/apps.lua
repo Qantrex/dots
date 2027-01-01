@@ -39,9 +39,10 @@ return {
     mailHelp    = "~/.config/scripts/aerc-cheatsheet.sh",
     -- Quick-ask Claude window (Sonnet) on a special workspace; see the script.
     ask         = "~/.config/scripts/claude-ask.sh",
-    -- Waits up to 30 s for DNS: at login Vesktop is faster than the network, loads an error page and shows
-    -- "Vesktop failed to start" (localStorage denied). Online, the check costs nothing.
-    chat        = scoped("vesktop", "sh -c 'timeout 30 sh -c \"until getent ahosts discord.com >/dev/null; do sleep 0.5; done\"; "
+    -- Waits up to 2 min for DNS: at login Vesktop is faster than the network, loads an error page and shows
+    -- "Vesktop failed to start" (localStorage denied). Online, the check costs nothing. 30 s was too short:
+    -- the address came 33 to 67 s after the link in the last boots, once it took 95 s until online (2027-01-01).
+    chat        = scoped("vesktop", "sh -c 'timeout 120 sh -c \"until getent ahosts discord.com >/dev/null; do sleep 0.5; done\"; "
         .. "exec vesktop --enable-features=WaylandWindowDecorations --ozone-platform-hint=auto'"),
 
     menu        = launcher("apps"),
